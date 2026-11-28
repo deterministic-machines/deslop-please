@@ -237,13 +237,17 @@ impl Resolver {
             InitExpr::StructLiteral(path) => self.type_from_path(module, env, path),
             InitExpr::Call(callee) => self.callee_return(module, env, callee),
             InitExpr::FieldChain { base, fields } => {
-                let ReceiverTarget::Type(mut ty) = self.eval_receiver(module, env, base)? else {
+                let ReceiverTarget::Type(ty) = self.eval_receiver(
+                    module,
+                    env,
+                    &ReceiverExpr::FieldChain {
+                        base: Box::new(base.clone()),
+                        fields: fields.clone(),
+                    },
+                )?
+                else {
                     return None;
                 };
-                for field in fields {
-                    let field = self.type_fields.get(&ty)?.get(field)?;
-                    ty = *self.field_types.get(field)?;
-                }
                 Some(ty)
             }
             InitExpr::Var(name) => env.get(name).copied(),
@@ -319,14 +323,26 @@ impl Resolver {
                 }
             }
             ReceiverExpr::FieldChain { base, fields } => {
-                let ReceiverTarget::Type(mut ty) = self.eval_receiver(module, env, base)? else {
-                    return None;
-                };
+                let mut current = self.eval_receiver(module, env, base)?;
                 for field in fields {
-                    let field = self.type_fields.get(&ty)?.get(field)?;
-                    ty = *self.field_types.get(field)?;
+                    current = match current {
+                        ReceiverTarget::Type(ty) => {
+                            let field = self.type_fields.get(&ty)?.get(field)?;
+                            ReceiverTarget::Type(*self.field_types.get(field)?)
+                        }
+                        ReceiverTarget::Module(node) => {
+                            let item = self.module_member(node, field)?;
+                            match self.items[item.index()].kind {
+                                ItemKind::Type => ReceiverTarget::Type(item),
+                                ItemKind::Module => {
+                                    ReceiverTarget::Module(self.items[item.index()].module?)
+                                }
+                                _ => return None,
+                            }
+                        }
+                    };
                 }
-                Some(ReceiverTarget::Type(ty))
+                Some(current)
             }
             ReceiverExpr::CallResult { callee } => self
                 .callee_return(module, env, callee)

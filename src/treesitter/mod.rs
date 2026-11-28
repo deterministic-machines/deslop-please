@@ -1,12 +1,12 @@
-//! The Tree-sitter backend: a Cargo or TypeScript workspace is read with
-//! `toml`, `serde_json`, and `tree-sitter` alone, without `cargo metadata`,
-//! `rust-analyzer`, or a TypeScript compiler, and resolved into the same
-//! [`Model`] the SCIP backend builds.
+//! The Tree-sitter backend: a Cargo, TypeScript, Go, or Python workspace is
+//! read with `toml`, `serde_json`, and `tree-sitter` alone, without `cargo
+//! metadata`, `rust-analyzer`, or a language toolchain, and resolved into the
+//! same [`Model`] the SCIP backend builds.
 //!
 //! The pipeline is the SCIP one in miniature: discovery walks the manifests
-//! and `mod` declarations into a module tree, extraction reads every file
-//! into a [`summary::FileSummary`] in parallel, and resolution turns the
-//! summaries into items, references and wrappers.
+//! and package or module declarations into a module tree, extraction reads
+//! every file into a [`summary::FileSummary`] in parallel, and resolution
+//! turns the summaries into items, references and wrappers.
 
 mod lang;
 mod query;
@@ -21,6 +21,8 @@ use crate::Error;
 use crate::configuration::Configuration;
 use crate::model::Model;
 use crate::treesitter::lang::Language;
+use crate::treesitter::lang::go::GoFrontend;
+use crate::treesitter::lang::python::PythonFrontend;
 use crate::treesitter::lang::rust::RustFrontend;
 use crate::treesitter::lang::typescript::TypeScriptFrontend;
 use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout};
@@ -39,7 +41,9 @@ pub fn build(
     let root = workspace_root(start);
     let rust = RustFrontend;
     let typescript = TypeScriptFrontend::new();
-    let all: [&dyn LanguageFrontend; 2] = [&rust, &typescript];
+    let go = GoFrontend;
+    let python = PythonFrontend;
+    let all: [&dyn LanguageFrontend; 4] = [&rust, &typescript, &go, &python];
     let frontends: Vec<&dyn LanguageFrontend> = all
         .into_iter()
         .filter(|frontend| {
@@ -49,7 +53,7 @@ pub fn build(
         .collect();
     if frontends.is_empty() {
         let asked = if languages.is_empty() {
-            "Rust or TypeScript".to_owned()
+            "Rust, TypeScript, Go or Python".to_owned()
         } else {
             languages
                 .iter()
@@ -91,7 +95,8 @@ fn frontend_of<'a>(
 
 /// The workspace root above `start`: the nearest directory holding a manifest,
 /// promoted to its enclosing workspace root of the same ecosystem (`[workspace]`
-/// in `Cargo.toml`, `pnpm-workspace.yaml`, or `"workspaces"` in `package.json`).
+/// in `Cargo.toml`, `pnpm-workspace.yaml` / `"workspaces"` in `package.json`,
+/// `go.work`, or `[tool.uv.workspace]` in `pyproject.toml`).
 fn workspace_root(start: &Path) -> PathBuf {
     for directory in start.ancestors() {
         if directory.join("Cargo.toml").is_file() {
@@ -117,6 +122,21 @@ fn workspace_root(start: &Path) -> PathBuf {
                 })
                 .map_or_else(|| directory.to_path_buf(), Path::to_path_buf);
         }
+        if directory.join("go.work").is_file() || directory.join("go.mod").is_file() {
+            return directory
+                .ancestors()
+                .find(|above| above.join("go.work").is_file())
+                .map_or_else(|| directory.to_path_buf(), Path::to_path_buf);
+        }
+        if ["pyproject.toml", "setup.py", "setup.cfg"]
+            .iter()
+            .any(|manifest| directory.join(manifest).is_file())
+        {
+            return directory
+                .ancestors()
+                .find(|above| declares_uv_workspace(&above.join("pyproject.toml")))
+                .map_or_else(|| directory.to_path_buf(), Path::to_path_buf);
+        }
     }
     start.to_path_buf()
 }
@@ -133,5 +153,18 @@ fn declares_js_workspace(manifest: &Path) -> bool {
     std::fs::read_to_string(manifest).is_ok_and(|text| {
         serde_json::from_str::<serde_json::Value>(&text)
             .is_ok_and(|value| value.get("workspaces").is_some())
+    })
+}
+
+/// Whether `manifest` is a `pyproject.toml` declaring `[tool.uv.workspace]`.
+fn declares_uv_workspace(manifest: &Path) -> bool {
+    std::fs::read_to_string(manifest).is_ok_and(|text| {
+        toml::from_str::<toml::Value>(&text).is_ok_and(|value| {
+            value
+                .get("tool")
+                .and_then(|tool| tool.get("uv"))
+                .and_then(|uv| uv.get("workspace"))
+                .is_some()
+        })
     })
 }

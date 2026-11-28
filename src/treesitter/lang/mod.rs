@@ -1,5 +1,7 @@
 //! Language frontend abstraction and workspace layout discovery types.
 
+pub mod go;
+pub mod python;
 pub mod rust;
 pub mod typescript;
 
@@ -68,7 +70,8 @@ pub enum ResolvedImport {
     },
 }
 
-/// Language frontend trait implemented by the Rust and TypeScript frontends.
+/// Language frontend trait implemented by the Rust, TypeScript, Go and Python
+/// frontends.
 pub trait LanguageFrontend: Sync {
     fn language(&self) -> Language;
 
@@ -99,4 +102,97 @@ pub trait LanguageFrontend: Sync {
         from_module: NodeId,
         import: &RawImport,
     ) -> Option<ResolvedImport>;
+}
+
+/// Whether `/`-separated `relative` matches any glob pattern (`*`, `?`, `**`).
+pub(crate) fn matches_any_glob(relative: &str, patterns: &[String]) -> bool {
+    let parts: Vec<&str> = relative.split('/').filter(|p| !p.is_empty()).collect();
+    patterns.iter().any(|pattern| {
+        let pat: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty()).collect();
+        path_glob_match(&pat, &parts)
+    })
+}
+
+/// Whether `/`-separated `relative` is excluded by any pattern or directory prefix.
+pub(crate) fn matches_any_exclude(relative: &str, excludes: &[String]) -> bool {
+    matches_any_glob(relative, excludes)
+        || excludes.iter().any(|pattern| {
+            !pattern.contains(['*', '?'])
+                && relative
+                    .strip_prefix(pattern.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+}
+
+fn path_glob_match(pattern: &[&str], path: &[&str]) -> bool {
+    match (pattern.first(), path.first()) {
+        (None, None) => true,
+        (Some(&"**"), _) => {
+            path_glob_match(&pattern[1..], path)
+                || (!path.is_empty() && path_glob_match(pattern, &path[1..]))
+        }
+        (Some(p), Some(s)) => wildcard_match(p, s) && path_glob_match(&pattern[1..], &path[1..]),
+        _ => false,
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut at, mut in_text) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while in_text < text.len() {
+        match pattern.get(at) {
+            Some('*') => {
+                star = Some(at);
+                mark = in_text;
+                at += 1;
+            }
+            Some('?') => {
+                at += 1;
+                in_text += 1;
+            }
+            Some(ch) if *ch == text[in_text] => {
+                at += 1;
+                in_text += 1;
+            }
+            _ => match star {
+                Some(star) => {
+                    at = star + 1;
+                    mark += 1;
+                    in_text = mark;
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[at..].iter().all(|ch| *ch == '*')
+}
+
+#[cfg(test)]
+pub(crate) struct TempWorkspace(PathBuf);
+
+#[cfg(test)]
+impl TempWorkspace {
+    pub(crate) fn new(name: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("deslop-ts-{name}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        Self(dir)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }

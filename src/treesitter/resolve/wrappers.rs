@@ -176,11 +176,10 @@ impl Resolver {
                         break;
                     }
                     any_write |= op.is_write;
-                    let implicit_object_ref = summary.language.objects_passed_by_ref()
-                        && self
-                            .field_type_exprs
-                            .get(&field)
-                            .is_some_and(|ty| !super::local_types::is_plain_data(ty));
+                    let implicit_object_ref = self
+                        .field_type_exprs
+                        .get(&field)
+                        .is_some_and(|ty| is_reference_field(summary.language, ty));
                     if candidate.takes_self_by_value {
                         if !lent.contains(&field) && !copied.contains(&field) {
                             copied.push(field);
@@ -202,7 +201,7 @@ impl Resolver {
                 let to_read = decl.self_is_shared_ref
                     && !any_write
                     && !candidate.lends_to_write
-                    && (!summary.language.objects_passed_by_ref() || lent.is_empty());
+                    && (summary.language == crate::model::Language::Rust || lent.is_empty());
                 self.wrappers.insert(
                     item,
                     Wrapper::Accessor {
@@ -233,7 +232,7 @@ impl Resolver {
         };
         if language.objects_passed_by_ref()
             && signature.return_type.is_none()
-            && signature.params.is_empty()
+            && signature.params.iter().all(|param| param.name == "self")
         {
             return true;
         }
@@ -351,6 +350,24 @@ const HANDED_OUT: [(&str, &str); 15] = [
     ("AtomicU64", "u64"),
     ("AtomicUsize", "usize"),
 ];
+
+/// Whether returning a field of type `ty` in `language` hands out a mutable
+/// reference to the field's backing state rather than a value copy.
+fn is_reference_field(language: crate::model::Language, ty: &TypeExpr) -> bool {
+    match language {
+        crate::model::Language::Rust => false,
+        crate::model::Language::TypeScript | crate::model::Language::Python => {
+            !super::local_types::is_plain_data(ty)
+        }
+        crate::model::Language::Go => {
+            ty.is_mut_ref
+                || matches!(
+                    ty.path.last().map(String::as_str),
+                    Some("slice" | "Map" | "chan")
+                )
+        }
+    }
+}
 
 fn peel_accessor_holder(ty: &TypeExpr) -> &TypeExpr {
     let mut current = ty;

@@ -9,7 +9,9 @@ use serde_json::Value;
 use super::is_source_file;
 use crate::Error;
 use crate::model::{NodeId, NodeKind};
-use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout};
+use crate::treesitter::lang::{
+    DiscoveredFile, Language, WorkspaceLayout, matches_any_exclude, matches_any_glob,
+};
 
 /// Directories never descended into, whatever `.gitignore` says.
 const SKIP_DIRECTORIES: &[&str] = &[
@@ -229,69 +231,6 @@ fn expand_patterns(
     found.sort();
     found.dedup();
     Ok(found)
-}
-
-fn matches_any_glob(relative: &str, patterns: &[String]) -> bool {
-    let parts: Vec<&str> = relative.split('/').filter(|p| !p.is_empty()).collect();
-    patterns.iter().any(|pattern| {
-        let pat: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty()).collect();
-        path_glob_match(&pat, &parts)
-    })
-}
-
-fn matches_any_exclude(relative: &str, excludes: &[String]) -> bool {
-    matches_any_glob(relative, excludes)
-        || excludes.iter().any(|pattern| {
-            !pattern.contains(['*', '?'])
-                && relative
-                    .strip_prefix(pattern.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        })
-}
-
-fn path_glob_match(pattern: &[&str], path: &[&str]) -> bool {
-    match (pattern.first(), path.first()) {
-        (None, None) => true,
-        (Some(&"**"), _) => {
-            path_glob_match(&pattern[1..], path)
-                || (!path.is_empty() && path_glob_match(pattern, &path[1..]))
-        }
-        (Some(p), Some(s)) => wildcard_match(p, s) && path_glob_match(&pattern[1..], &path[1..]),
-        _ => false,
-    }
-}
-
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
-    let (mut at, mut in_text) = (0usize, 0usize);
-    let (mut star, mut mark) = (None, 0usize);
-    while in_text < text.len() {
-        match pattern.get(at) {
-            Some('*') => {
-                star = Some(at);
-                mark = in_text;
-                at += 1;
-            }
-            Some('?') => {
-                at += 1;
-                in_text += 1;
-            }
-            Some(ch) if *ch == text[in_text] => {
-                at += 1;
-                in_text += 1;
-            }
-            _ => match star {
-                Some(star) => {
-                    at = star + 1;
-                    mark += 1;
-                    in_text = mark;
-                }
-                None => return false,
-            },
-        }
-    }
-    pattern[at..].iter().all(|ch| *ch == '*')
 }
 
 fn add_package(

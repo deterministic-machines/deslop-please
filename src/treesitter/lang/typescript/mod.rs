@@ -137,32 +137,7 @@ fn resolve_options() -> ResolveOptions {
     }
 }
 #[cfg(test)]
-struct TempWorkspace(std::path::PathBuf);
-
-#[cfg(test)]
-impl TempWorkspace {
-    fn new(name: &str) -> TempWorkspace {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("deslop-ts-{name}-{}-{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        TempWorkspace(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-#[cfg(test)]
-impl Drop for TempWorkspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use crate::treesitter::lang::TempWorkspace;
 
 #[cfg(test)]
 mod tests {
