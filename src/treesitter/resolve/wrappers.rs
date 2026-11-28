@@ -171,7 +171,7 @@ impl Resolver {
                         valid = false;
                         break;
                     };
-                    if !self.accessor_type_mentioned(decl, field) {
+                    if !self.accessor_type_mentioned(decl, field, summary.language) {
                         valid = false;
                         break;
                     }
@@ -223,6 +223,7 @@ impl Resolver {
         &self,
         decl: &crate::treesitter::summary::ItemDecl,
         field: ItemId,
+        language: crate::model::Language,
     ) -> bool {
         let Some(ty) = self.field_type_exprs.get(&field) else {
             return true;
@@ -230,6 +231,12 @@ impl Resolver {
         let Some(signature) = &decl.signature else {
             return false;
         };
+        if language.objects_passed_by_ref()
+            && signature.return_type.is_none()
+            && signature.params.is_empty()
+        {
+            return true;
+        }
         let written: Vec<&TypeExpr> = signature
             .params
             .iter()

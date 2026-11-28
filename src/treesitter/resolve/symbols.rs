@@ -131,6 +131,18 @@ impl Resolver {
                     self.module_default.insert(owner, item);
                 }
             }
+            for (local_name, exported_name) in &summary.export_aliases {
+                if let Some(&item) = self
+                    .module_decls
+                    .get(&default_owner)
+                    .and_then(|decls| decls.get(local_name))
+                {
+                    self.local_exports
+                        .entry(default_owner)
+                        .or_default()
+                        .insert(exported_name.clone(), item);
+                }
+            }
         }
         self.module_exports = self.local_exports.clone();
     }
@@ -174,11 +186,12 @@ impl Resolver {
                     Binding::Glob
                 } else if is_default {
                     let alias = match &import.kind {
+                        ImportKind::Default { alias } => alias.clone(),
                         ImportKind::Named { name, alias } => {
                             alias.clone().unwrap_or_else(|| name.clone())
                         }
                         ImportKind::Namespace { alias } => alias.clone(),
-                        ImportKind::Glob => continue,
+                        ImportKind::Glob | ImportKind::SideEffect => continue,
                     };
                     Binding::Default { alias }
                 } else {
@@ -195,6 +208,9 @@ impl Resolver {
                         (ImportKind::Named { name, alias }, None) => Binding::Namespace {
                             alias: alias.clone().unwrap_or_else(|| name.clone()),
                         },
+                        (ImportKind::Default { alias }, _) => Binding::Default {
+                            alias: alias.clone(),
+                        },
                         (ImportKind::Namespace { alias }, Some(resolved_name)) => Binding::Named {
                             name: resolved_name.clone(),
                             alias: (alias != resolved_name).then(|| alias.clone()),
@@ -203,6 +219,7 @@ impl Resolver {
                             alias: alias.clone(),
                         },
                         (ImportKind::Glob, _) => Binding::Glob,
+                        (ImportKind::SideEffect, _) => continue,
                     }
                 };
                 edges.push(ImportEdge {
@@ -253,7 +270,14 @@ impl Resolver {
                             }
                         }
                     }
-                    Binding::Namespace { .. } => {}
+                    Binding::Namespace { alias } => {
+                        if let Some(&module_item) = self.module_items.get(&edge.target) {
+                            exports
+                                .entry(edge.from)
+                                .or_default()
+                                .insert(alias.clone(), module_item);
+                        }
+                    }
                 }
             }
             let converged = exports == self.module_exports && defaults == self.module_default;

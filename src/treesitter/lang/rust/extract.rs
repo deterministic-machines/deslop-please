@@ -68,6 +68,7 @@ pub(crate) fn extract(
         lines: line_count(source),
         inline_modules: Vec::new(),
         imports: Vec::new(),
+        export_aliases: Vec::new(),
         decls: Vec::new(),
         refs: Vec::new(),
     };
@@ -650,6 +651,7 @@ impl Extractor<'_> {
             path_segments,
             kind,
             is_reexport,
+            raw_specifier: None,
         });
     }
 }
