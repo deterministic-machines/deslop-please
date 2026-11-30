@@ -93,6 +93,7 @@ fn decl(local: u32, name: &str, kind: ItemKind) -> ItemDecl {
         is_test: false,
         type_annotation: None,
         signature: None,
+        making: None,
         body_summary: None,
     }
 }
@@ -142,6 +143,7 @@ fn signature(params: &[(&str, Option<TypeExpr>)], ret: Option<TypeExpr>) -> Func
 
 fn reference(line: u32, holder: Option<u32>, kind: RawRefKind, access: AccessMode) -> RawRef {
     RawRef {
+        receiver_binding: None,
         line,
         scope: ModuleScope::FileRoot,
         holder: holder.map(LocalDeclId),

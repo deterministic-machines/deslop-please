@@ -287,6 +287,7 @@ impl Extractor<'_> {
             return;
         }
         self.summary.refs.push(RawRef {
+            receiver_binding: None,
             line: self.line(node),
             scope: self.scope.module_at(at),
             holder: self.scope.holder_at(at),
@@ -309,6 +310,7 @@ impl Extractor<'_> {
             return;
         }
         self.summary.refs.push(RawRef {
+            receiver_binding: None,
             line: self.line(node),
             scope: self.scope.module_at(at),
             holder: self.scope.holder_at(at),

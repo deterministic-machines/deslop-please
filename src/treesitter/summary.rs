@@ -2,6 +2,8 @@
 //! Contains zero Tree-sitter lifetimes or cross-file pointers so Stage 2 runs
 //! completely in parallel across files.
 
+use std::collections::BTreeMap;
+
 use crate::model::Language;
 use crate::model::{ItemKind, NodeId};
 
@@ -146,8 +148,41 @@ pub struct ItemDecl {
     pub type_annotation: Option<TypeExpr>,
     /// Signature for `Function`.
     pub signature: Option<FunctionSig>,
+    /// For a Go function without a receiver that returns a type written
+    /// without a package: how it makes what it returns.
+    pub making: Option<Making>,
     /// Body analysis summary for `Function`.
     pub body_summary: Option<FunctionBodySummary>,
+}
+
+/// The return paths of a Go function that might construct a package type.
+#[derive(Debug, Clone, Default)]
+pub struct Making {
+    /// Each result's type, when it is written without a package as `T`, `*T`
+    /// or `T[K]`.
+    pub results: Vec<Option<String>>,
+    /// What each `return` gives back, one for each result; nothing for a bare
+    /// `return`. Those of function literals are theirs.
+    pub returns: Vec<Vec<Made>>,
+    /// Initializers keyed by declaration offset. A reassignment or an address taken
+    /// prevents treating the initializer as the only possible value.
+    pub locals: BTreeMap<usize, Made>,
+}
+
+/// What made a value a Go function returns or binds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Made {
+    /// `T{..}`, `&T{..}` or `new(T)`, with `T` written without a package.
+    New(String),
+    /// Result `index` of a call of a function named without a package.
+    Call {
+        function: String,
+        index: usize,
+    },
+    /// Byte offset of the local declaration in this file.
+    Local(usize),
+    Nil,
+    Other,
 }
 
 /// Receiver of a member access or method call.
@@ -279,6 +314,8 @@ pub struct RawRef {
     pub line: u32,
     pub scope: ModuleScope,
     pub holder: Option<LocalDeclId>,
+    /// Declaration of the local through which Go code accesses this field.
+    pub receiver_binding: Option<usize>,
     pub kind: RawRefKind,
     pub access: AccessMode,
     pub is_test: bool,

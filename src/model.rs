@@ -318,6 +318,9 @@ pub struct Reference {
     /// writes the field nor reaches into it. For a call of an accessor,
     /// directly or through forwarders: the code reads so what it lends.
     pub copies: bool,
+    /// For a field: the code reaches it through a local its Go function made
+    /// a new value of the field's type for and returns, as a constructor does.
+    pub fresh: bool,
     pub test: bool,
 }
 
@@ -455,6 +458,7 @@ pub mod tests {
                 holder: Some(holder),
                 item,
                 copies: false,
+                fresh: false,
                 test: false,
             });
         }

@@ -501,6 +501,7 @@ impl Extractor<'_> {
             is_test: self.scope.is_test_at(range.start),
             type_annotation: None,
             signature: None,
+            making: None,
             body_summary: None,
         }
     }

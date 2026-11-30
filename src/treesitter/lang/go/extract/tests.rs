@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::model::Tree;
-use crate::treesitter::summary::{AccessMode, ImportKind, InitExpr, ReceiverExpr};
+use crate::treesitter::summary::{AccessMode, ImportKind, InitExpr, Made, ReceiverExpr};
 
 fn discovered(rel_path: &str, is_test: bool) -> DiscoveredFile {
     let module = Tree::new().root();
@@ -478,6 +478,86 @@ func (q *Queue) Run() {
     assert!(
         run.accessor_candidate.is_none(),
         "a write inside a function literal is not the method's own work"
+    );
+}
+
+#[test]
+fn constructor_results_follow_go_return_positions() {
+    let parsed = summary(
+        r#"
+package queue
+func wrapped() (q *Queue, err error) { return newQueue() }
+func withClosure(existing *Queue) *Queue {
+    q := new(Queue)
+    _ = func() *Queue { return existing }
+    return q
+}
+func batch() []*Queue { return nil }
+func (q *Queue) clone() *Queue { return q }
+"#,
+    );
+    let making = |name| decl(&parsed, name, ItemKind::Function).making.as_ref();
+    let wrapped = making("wrapped").unwrap();
+    let result = |index| Made::Call {
+        function: "newQueue".into(),
+        index,
+    };
+    assert_eq!(wrapped.returns, [vec![result(0), result(1)]]);
+    let closure = making("withClosure").unwrap();
+    let (&queue, origin) = closure.locals.first_key_value().unwrap();
+    assert_eq!(origin, &Made::New("Queue".into()));
+    assert_eq!(closure.returns, [vec![Made::Local(queue)]]);
+    assert!(making("batch").is_none());
+    assert!(making("clone").is_none());
+}
+
+#[test]
+fn a_local_that_can_be_replaced_cannot_prove_a_fresh_result() {
+    for statement in [
+        "b = existing",
+        "b, n := existing, 1; _ = n",
+        "replace(&b, existing)",
+    ] {
+        let source = format!(
+            "package p
+func build(existing *Body) *Body {{ b := new(Body); {statement}; return b }}"
+        );
+        let parsed = summary(&source);
+        let making = decl(&parsed, "build", ItemKind::Function)
+            .making
+            .as_ref()
+            .unwrap();
+        assert!(making.locals.is_empty(), "{statement}");
+    }
+}
+
+#[test]
+fn constructor_calls_respect_local_scope() {
+    let summary = summary(
+        r#"
+package queue
+
+func build(existing *Queue) *Queue {
+    if makeQueue := func() *Queue { return existing }; existing != nil {
+        return makeQueue()
+    }
+    return makeQueue()
+}
+"#,
+    );
+    let making = decl(&summary, "build", ItemKind::Function)
+        .making
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        making.returns,
+        [
+            vec![Made::Other],
+            vec![Made::Call {
+                function: "makeQueue".into(),
+                index: 0
+            }]
+        ]
     );
 }
 

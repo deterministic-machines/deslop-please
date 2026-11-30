@@ -30,6 +30,18 @@
 (short_var_declaration) @local
 (var_spec) @local_spec
 
+(parameter_declaration name: (identifier) @binding)
+(variadic_parameter_declaration name: (identifier) @binding)
+(type_parameter_declaration name: (identifier) @binding)
+(var_spec name: (identifier) @binding)
+(const_spec name: (identifier) @binding)
+(type_spec name: (type_identifier) @binding)
+(type_alias name: (type_identifier) @binding)
+(short_var_declaration left: (expression_list (identifier) @binding))
+(range_clause left: (expression_list (identifier) @binding) ":=")
+(receive_statement left: (expression_list (identifier) @binding) ":=")
+(type_switch_statement alias: (expression_list (identifier) @binding))
+
 ; --- Computation ------------------------------------------------------------
 (binary_expression) @computes
 (inc_statement) @computes

@@ -9,9 +9,12 @@
 //! what it is, not on how the struct keeps it. Neither is calling a method
 //! that passes the call on to a field, whose callers never see the field.
 //! Its insiders are its own definition and methods, wherever their `impl`
-//! blocks are, and the things in its tangle. Fields that syntax-only analysis
-//! cannot prove are kept inside their type (`may_escape`) do not count as
-//! kept, though they can still be reported as leaks when another field is kept.
+//! blocks are, and the things in its tangle. Go has no constructors, so a
+//! function of its package that returns a new value of it is one: where it
+//! fills that value, through a local it made the value in and returns, it is
+//! an insider too. Fields that syntax-only analysis cannot prove are kept
+//! inside their type (`may_escape`) do not count as kept, though they can
+//! still be reported as leaks when another field is kept.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -47,7 +50,9 @@ pub fn check(model: &Model, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnos
         };
         let tangle = graph.tangle_of[owner.index()];
         let insider = usage.user.is_some_and(|user| {
-            user == owner || (tangle.is_some() && graph.tangle_of[user.index()] == tangle)
+            user == owner
+                || (tangle.is_some() && graph.tangle_of[user.index()] == tangle)
+                || model.references[usage.reference].fresh
         });
         if !insider {
             outside.entry(usage.item).or_default().push(usage);

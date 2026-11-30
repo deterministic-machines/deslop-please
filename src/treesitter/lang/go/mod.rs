@@ -743,4 +743,233 @@ func Use(s *store.Service, m map[string]int, dst []string) []string {
             ]
         );
     }
+
+    #[test]
+    fn a_go_constructor_is_inside_the_type_of_the_value_it_makes_and_returns() {
+        let temp = TempWorkspace::new("go-constructor");
+        let root = temp.path();
+        write(root, "go.mod", "module example.com/shop\n");
+        write(
+            root,
+            "registry/registry.go",
+            r#"
+package registry
+
+import "errors"
+
+type Registry struct {
+	engines []string
+	ready   chan struct{}
+	paused  []string
+	state   []string
+	limit   int
+	Name    string
+	Owner   string
+}
+
+func New(limit int) (*Registry, error) {
+	if limit < 0 {
+		return nil, errors.New("negative limit")
+	}
+	r := &Registry{limit: limit}
+	r.engines = []string{"a"}
+	return r, nil
+}
+
+func (r *Registry) Full() bool {
+	return len(r.engines)+len(r.paused)+len(r.state) >= r.limit
+}
+
+func (r *Registry) Ready() chan struct{} {
+	return r.ready
+}
+
+func disable(r *Registry) *Registry {
+	r.paused = nil
+	return r
+}
+
+func Disabled(r *Registry) *Registry {
+	d := disable(r)
+	d.state = append(d.state, "off")
+	return d
+}
+"#,
+        );
+        write(
+            root,
+            "registry/body.go",
+            r#"
+package registry
+
+type Body struct {
+	created      int
+	usage        []int
+	reason       string
+	tag          string
+	fromCallback int
+	fromLocal    int
+	converted    int
+	reused       int
+	shared       int
+}
+
+func newBody() *Body {
+	b := new(Body)
+	b.created = 1
+	return b
+}
+
+func emptyBody() *Body {
+	return newBody()
+}
+
+func bodyFrom(usage []int) *Body {
+	b := emptyBody()
+	b.usage = usage
+	return b
+}
+
+func finishedBody(reason string) *Body {
+	b := bodyFrom(nil)
+	b.reason = reason
+	return b
+}
+
+func withCallback(newBody func() *Body) *Body {
+	return newBody()
+}
+
+func fromCallback(existing *Body) *Body {
+	b := withCallback(func() *Body { return existing })
+	b.fromCallback = 1
+	return b
+}
+
+func fromLocal(existing *Body) *Body {
+	newBody := func() *Body { return existing }
+	b := newBody()
+	b.fromLocal = 1
+	return b
+}
+
+func convert(existing *Body) *Body {
+	type newBody = *Body
+	var b *Body = newBody(existing)
+	b.converted = 1
+	return b
+}
+
+var body *Body
+
+func choose(reuse bool) *Body {
+	if reuse {
+		return body
+	}
+	body := newBody()
+	return body
+}
+
+func useChoice() *Body {
+	b := choose(true)
+	b.reused = 1
+	return b
+}
+
+func replace() *Body {
+	body.shared = 1
+	body := newBody()
+	body.usage = nil
+	return body
+}
+
+func circleA() *Body {
+	b := circleB()
+	b.tag = "circle"
+	return b
+}
+
+func circleB() *Body {
+	return circleA()
+}
+
+func (b *Body) Len() int {
+	return len(b.usage) + b.created + len(b.reason) + len(b.tag)
+}
+
+type Cache[K comparable] struct {
+	items map[K]int
+	limit int
+}
+
+func NewCache[K comparable](limit int) *Cache[K] {
+	c := &Cache[K]{limit: limit}
+	c.items = map[K]int{}
+	return c
+}
+
+func (c *Cache[K]) Full() bool {
+	return len(c.items) >= c.limit
+}
+"#,
+        );
+        write(
+            root,
+            "app/app.go",
+            r#"
+package app
+
+import "example.com/shop/registry"
+
+func Wrap() *registry.Registry {
+	r, _ := registry.New(1)
+	r.Name = "wrapped"
+	return r
+}
+
+func Wait(r *registry.Registry) {
+	r.Ready() <- struct{}{}
+}
+"#,
+        );
+        write(
+            root,
+            "adopt/adopt.go",
+            r#"
+package adopt
+
+import . "example.com/shop/registry"
+
+func Adopt() *Registry {
+	r := &Registry{}
+	r.Owner = "adopted"
+	return r
+}
+"#,
+        );
+        let model = build(root);
+        let diagnostics = lint::check(&model, None);
+        let mut leaks: Vec<&str> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.lint == Lint::FieldLeak)
+            .map(|diagnostic| diagnostic.key.as_str())
+            .collect();
+        leaks.sort_unstable();
+        assert_eq!(
+            leaks,
+            [
+                "example.com/shop/registry/Body::converted",
+                "example.com/shop/registry/Body::fromCallback",
+                "example.com/shop/registry/Body::fromLocal",
+                "example.com/shop/registry/Body::reused",
+                "example.com/shop/registry/Body::shared",
+                "example.com/shop/registry/Body::tag",
+                "example.com/shop/registry/Registry::Name",
+                "example.com/shop/registry/Registry::Owner",
+                "example.com/shop/registry/Registry::paused",
+                "example.com/shop/registry/Registry::ready",
+                "example.com/shop/registry/Registry::state",
+            ]
+        );
+    }
 }

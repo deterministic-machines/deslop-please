@@ -229,6 +229,7 @@ impl<'a, 't> Extractor<'a, 't> {
             is_test: self.file.is_test,
             type_annotation: None,
             signature: None,
+            making: None,
             body_summary: None,
         });
         id
@@ -265,6 +266,7 @@ impl<'a, 't> Extractor<'a, 't> {
     fn push_ref(&mut self, node: Node, kind: RawRefKind, access: AccessMode) {
         let holder = self.index.holder_at(node.start_byte());
         let reference = RawRef {
+            receiver_binding: None,
             line: node_line(node),
             scope: ModuleScope::FileRoot,
             holder,

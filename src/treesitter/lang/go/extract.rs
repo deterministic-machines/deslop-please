@@ -7,7 +7,7 @@
 //! receiver (`q`), so the extractor maps that name to `self`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -19,8 +19,8 @@ use crate::treesitter::lang::{DiscoveredFile, Language};
 use crate::treesitter::query::{CompiledQuery, ScopeIndex, line_count, node_line};
 use crate::treesitter::summary::{
     AccessMode, AccessorCandidate, AccessorFieldOp, CalleeExpr, FileSummary, ForwardingCandidate,
-    FunctionBodySummary, FunctionSig, ImportKind, ItemDecl, LocalBinding, LocalDeclId, ModuleScope,
-    ParamDecl, RawImport, RawRef, RawRefKind, ReceiverExpr, TypeExpr,
+    FunctionBodySummary, FunctionSig, ImportKind, ItemDecl, LocalBinding, LocalDeclId, Made,
+    Making, ModuleScope, ParamDecl, RawImport, RawRef, RawRefKind, ReceiverExpr, TypeExpr,
 };
 
 const QUERIES: &str = include_str!("queries.scm");
@@ -83,6 +83,7 @@ fn capture_bucket(name: &str) -> Option<&'static str> {
         "field" => "field",
         "interface_method" => "interface_method",
         "function_body" => "function_body",
+        "binding" => "binding",
         "local" => "local",
         "local_spec" => "local_spec",
         "computes" => "computes",
@@ -119,7 +120,7 @@ pub(super) fn summarize(file: &DiscoveredFile, source: &str) -> FileSummary {
     };
     let matches = collect_matches(&GO_QUERY, tree.root_node(), source);
     let mut extractor = Extractor {
-        syntax: Syntax::new(source),
+        syntax: Syntax::new(source, matches.nodes("binding")),
         file,
         summary: empty_summary(file, line_count(source)),
         index: ScopeIndex::new(),
@@ -202,6 +203,7 @@ impl<'a, 't> Extractor<'a, 't> {
             is_test: self.file.is_test,
             type_annotation: None,
             signature: None,
+            making: None,
             body_summary: None,
         });
         id
@@ -225,6 +227,13 @@ impl<'a, 't> Extractor<'a, 't> {
                 line: node_line(node),
                 scope: ModuleScope::FileRoot,
                 holder,
+                receiver_binding: match &kind {
+                    RawRefKind::MemberAccess {
+                        receiver: ReceiverExpr::Local(name),
+                        ..
+                    } => self.syntax.local_at(name, node.start_byte()),
+                    _ => None,
+                },
                 kind,
                 access,
                 is_test: self.file.is_test,
@@ -336,11 +345,13 @@ impl<'a, 't> Extractor<'a, 't> {
         };
         let name = self.syntax.text(name_node).to_owned();
         let signature = self.signature_of(node, None);
+        let making = self.making(node);
         let id = self.push_decl(name.clone(), ItemKind::Function, None);
         let exported = starts_uppercase(&name);
         let decl = self.decl_mut(id);
         decl.is_exported = exported;
         decl.signature = Some(signature);
+        decl.making = making;
         self.index.add_holder(node.byte_range(), id);
         if let Some(body) = node.child_by_field_name("body") {
             self.add_body(id, body);
@@ -927,6 +938,55 @@ impl<'a, 't> Extractor<'a, 't> {
         })
     }
 
+    /// How a function makes what it returns, if one of its results is a type
+    /// written without a package.
+    fn making(&self, node: Node) -> Option<Making> {
+        let result = node.child_by_field_name("result")?;
+        let results: Vec<Option<String>> = if result.kind() == "parameter_list" {
+            named_children(result)
+                .into_iter()
+                .flat_map(|parameter| {
+                    let ty = parameter
+                        .child_by_field_name("type")
+                        .and_then(|ty| self.syntax.local_type_name(ty));
+                    // `(a, b *T)` declares two results.
+                    let names = named_children(parameter)
+                        .into_iter()
+                        .filter(|child| child.kind() == "identifier")
+                        .count();
+                    std::iter::repeat_n(ty, names.max(1))
+                })
+                .collect()
+        } else {
+            vec![self.syntax.local_type_name(result)]
+        };
+        if results.iter().all(Option::is_none) {
+            return None;
+        }
+        let mut returns = Vec::new();
+        let mut locals = BTreeMap::new();
+        walk(node, false, &mut |child, in_literal| match child.kind() {
+            "return_statement" if !in_literal => {
+                returns.push(self.syntax.returned(child, results.len()));
+            }
+            "identifier" => {
+                if let Some((binding, made)) = self.syntax.bound_to(child) {
+                    locals
+                        .entry(binding)
+                        .and_modify(|origin| *origin = Made::Other)
+                        .or_insert(made);
+                }
+            }
+            _ => {}
+        });
+        locals.retain(|_, made| matches!(made, Made::New(_) | Made::Call { .. }));
+        Some(Making {
+            results,
+            returns,
+            locals,
+        })
+    }
+
     fn finish_bodies(&mut self) {
         for (id, body) in std::mem::take(&mut self.bodies) {
             let facts = self.facts.remove(&id).unwrap_or_default();
@@ -1094,5 +1154,16 @@ fn is_major_version(segment: &str) -> bool {
         .and_then(|digits| digits.parse::<u32>().ok())
         .is_some_and(|major| major >= 2)
 }
+
+/// `visit` each node from `node` down, saying whether it is inside a
+/// function literal below `node`.
+fn walk<'n>(node: Node<'n>, in_literal: bool, visit: &mut impl FnMut(Node<'n>, bool)) {
+    visit(node, in_literal);
+    let in_literal = in_literal || node.kind() == "func_literal";
+    for child in named_children(node) {
+        walk(child, in_literal, visit);
+    }
+}
+
 #[cfg(test)]
 mod tests;

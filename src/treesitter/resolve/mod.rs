@@ -5,9 +5,10 @@
 //! 1. module tree, files and items, plus the global symbol table and `impl`
 //!    binding (`symbols`),
 //! 2. reference resolution with per-function local type propagation
-//!    (`local_types`),
+//!    (`local_types`) and Go constructor analysis (`fresh`),
 //! 3. forwarder and accessor detection (`wrappers`).
 
+mod fresh;
 mod local_types;
 mod symbols;
 mod wrappers;

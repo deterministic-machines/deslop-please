@@ -31,6 +31,7 @@ impl Resolver {
     /// Pass 3b: resolve every `RawRef` to a workspace item, using the local
     /// types of the function that holds it.
     pub(super) fn resolve_references(&mut self, summaries: &[FileSummary]) {
+        let fresh_locals = self.fresh_locals(summaries);
         for (index, summary) in summaries.iter().enumerate() {
             let by_item: HashMap<ItemId, &ItemDecl> = summary
                 .decls
@@ -82,6 +83,11 @@ impl Resolver {
                     }
                     continue;
                 };
+                let field = &self.items[item.index()];
+                let fresh = holder
+                    .zip(raw.receiver_binding)
+                    .and_then(|key| fresh_locals.get(&key))
+                    .is_some_and(|&ty| field.kind == ItemKind::Field && field.parent == Some(ty));
                 self.references.push(Reference {
                     file: FileId::new(index),
                     line: raw.line,
@@ -89,6 +95,7 @@ impl Resolver {
                     holder,
                     item,
                     copies,
+                    fresh,
                     test,
                 });
                 self.accesses.push(raw.access);
