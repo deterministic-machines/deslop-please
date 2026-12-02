@@ -53,6 +53,9 @@ impl Resolver {
                 else {
                     continue;
                 };
+                if self.items[target.index()].kind == ItemKind::Function {
+                    self.items[item.index()].works = false;
+                }
                 if target == item || self.items[target.index()].kind != ItemKind::Function {
                     continue;
                 }
@@ -76,10 +79,10 @@ impl Resolver {
         item: ItemId,
         callee: &CalleeExpr,
     ) -> Option<ItemId> {
+        let env = self.local_env(index, decl, item);
         match callee {
-            CalleeExpr::Path(segments) => self.resolve_path(module, segments),
+            CalleeExpr::Path(segments) => self.resolve_path_in_env(module, &env, segments),
             CalleeExpr::Method { receiver, method } => {
-                let env = self.local_env(index, decl, item);
                 let crate::treesitter::resolve::local_types::ReceiverTarget::Type(ty) =
                     self.eval_receiver(module, &env, receiver)?
                 else {
@@ -115,7 +118,7 @@ impl Resolver {
     /// Whether following forwarders from `from` reaches `to`.
     fn forwarder_reaches(&self, from: ItemId, to: ItemId) -> bool {
         let mut at = from;
-        for _ in 0..1024 {
+        for _ in 0..self.items.len() {
             if at == to {
                 return true;
             }

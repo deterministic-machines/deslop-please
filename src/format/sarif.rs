@@ -11,13 +11,14 @@ use crate::lint::{Diagnostic, Lint, Location, Picture};
 const SCHEMA: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 const VERSION: &str = "2.1.0";
 
-const ALL_LINTS: [Lint; 6] = [
+const ALL_LINTS: [Lint; 7] = [
     Lint::ModuleCycle,
     Lint::Tangle,
     Lint::FieldLeak,
     Lint::ShallowModule,
     Lint::WideDirectory,
     Lint::LongFile,
+    Lint::PassThroughChain,
 ];
 
 pub fn render(diagnostics: &[Diagnostic]) -> String {
@@ -79,6 +80,7 @@ fn short_description(lint: Lint) -> &'static str {
         }
         Lint::WideDirectory => "A directory holds too many files and subdirectories",
         Lint::LongFile => "A source file exceeds the maximum line count",
+        Lint::PassThroughChain => "A function delegates through several forwarding layers",
     }
 }
 

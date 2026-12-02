@@ -205,6 +205,7 @@ impl<'a, 't> Extractor<'a, 't> {
 
     fn push_decl(
         &mut self,
+        line: Option<u32>,
         name: String,
         kind: ItemKind,
         parent: Option<LocalDeclId>,
@@ -213,6 +214,7 @@ impl<'a, 't> Extractor<'a, 't> {
             u32::try_from(self.summary.decls.len()).expect("fewer than 2^32 declarations"),
         );
         self.summary.decls.push(ItemDecl {
+            line,
             local_id: id,
             scope: ModuleScope::FileRoot,
             name,
@@ -332,7 +334,12 @@ impl<'a, 't> Extractor<'a, 't> {
             return;
         };
         let (exported, default) = self.export_flags(node);
-        let id = self.push_decl(self.syntax.property_name(name), ItemKind::Type, None);
+        let id = self.push_decl(
+            Some(node_line(node)),
+            self.syntax.property_name(name),
+            ItemKind::Type,
+            None,
+        );
         let decl = self.decl_mut(id);
         decl.is_exported = exported;
         decl.is_default_export = default;
@@ -348,6 +355,7 @@ impl<'a, 't> Extractor<'a, 't> {
             .map(|n| self.syntax.property_name(n))
             .filter(|n| !n.is_empty());
         let id = self.push_decl(
+            Some(node_line(node)),
             name.unwrap_or_else(|| "default".to_owned()),
             ItemKind::Type,
             None,
@@ -370,7 +378,7 @@ impl<'a, 't> Extractor<'a, 't> {
             Some(self.syntax.property_name(node))
         };
         if let Some(name) = name {
-            self.push_decl(name, ItemKind::Variant, Some(parent));
+            self.push_decl(Some(node_line(node)), name, ItemKind::Variant, Some(parent));
         }
     }
 
@@ -385,6 +393,7 @@ impl<'a, 't> Extractor<'a, 't> {
             .child_by_field_name("type")
             .and_then(|t| self.syntax.type_expression(t));
         let id = self.push_decl(
+            Some(node_line(node)),
             self.syntax.property_name(name),
             ItemKind::Field,
             Some(parent),
@@ -406,7 +415,12 @@ impl<'a, 't> Extractor<'a, 't> {
         let ty = node
             .child_by_field_name("type")
             .and_then(|t| self.syntax.type_expression(t));
-        let id = self.push_decl(self.text(pattern).to_owned(), ItemKind::Field, Some(parent));
+        let id = self.push_decl(
+            Some(node_line(node)),
+            self.text(pattern).to_owned(),
+            ItemKind::Field,
+            Some(parent),
+        );
         self.decl_mut(id).type_annotation = ty;
         self.index.add_holder(node.byte_range(), id);
     }
@@ -425,6 +439,7 @@ impl<'a, 't> Extractor<'a, 't> {
         };
         let signature = self.signature_of(node);
         let id = self.push_decl(
+            Some(node_line(node)),
             self.syntax.property_name(name),
             ItemKind::Function,
             Some(parent),
@@ -454,7 +469,7 @@ impl<'a, 't> Extractor<'a, 't> {
         }
         let (exported, exported_default) = self.export_flags(node);
         let signature = self.signature_of(node);
-        let id = self.push_decl(name, ItemKind::Function, None);
+        let id = self.push_decl(Some(node_line(node)), name, ItemKind::Function, None);
         let decl = self.decl_mut(id);
         decl.is_exported = exported || default;
         decl.is_default_export = exported_default || default;
@@ -485,6 +500,7 @@ impl<'a, 't> Extractor<'a, 't> {
                     if name_node.kind() == "identifier" {
                         let signature = self.signature_of(value);
                         let id = self.push_decl(
+                            Some(node_line(node)),
                             self.text(name_node).to_owned(),
                             ItemKind::Function,
                             None,
@@ -505,7 +521,7 @@ impl<'a, 't> Extractor<'a, 't> {
                 .child_by_field_name("type")
                 .and_then(|t| self.syntax.type_expression(t));
             for name in self.syntax.binding_names(name_node) {
-                let id = self.push_decl(name, ItemKind::Constant, None);
+                let id = self.push_decl(Some(node_line(node)), name, ItemKind::Constant, None);
                 let decl = self.decl_mut(id);
                 decl.is_exported = exported;
                 decl.is_default_export = default;

@@ -360,13 +360,26 @@ pub(super) fn single_call(body: Node) -> Option<Node> {
             match statement.kind() {
                 "return_statement" | "expression_statement" => statement
                     .named_child(0)
+                    .map(unawaited)
                     .filter(|e| e.kind() == "call_expression"),
                 _ => None,
             }
         }
-        "call_expression" => Some(body),
+        "call_expression" | "await_expression" => {
+            Some(unawaited(body)).filter(|e| e.kind() == "call_expression")
+        }
         _ => None,
     }
+}
+
+/// `f(x)` for `await f(x)`: awaiting a forwarded call still only forwards.
+fn unawaited(mut expression: Node) -> Node {
+    while expression.kind() == "await_expression"
+        && let Some(inner) = expression.named_child(0)
+    {
+        expression = inner;
+    }
+    expression
 }
 
 pub(super) fn is_declaration_name(node: Node) -> bool {

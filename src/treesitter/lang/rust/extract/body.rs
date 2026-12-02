@@ -727,6 +727,10 @@ impl Extractor<'_> {
 
     pub(super) fn emit_bodies(&mut self, functions: &[(LocalDeclId, Node<'_>)]) {
         for &(id, node) in functions {
+            // A trait's required method declares a signature and has no body.
+            if node.child_by_field_name("body").is_none() {
+                continue;
+            }
             let takes_self = self.takes_self.get(&id).copied().unwrap_or(false);
             let takes_self_by_value = self.self_by_value.get(&id).copied().unwrap_or(false);
             let computes = self.computes.contains(&id);
@@ -785,6 +789,11 @@ impl Extractor<'_> {
             [only] if is_expression(*only) => *only,
             _ => return None,
         };
+        // `return f(x);` and `f(x).await` forward as `f(x)` does.
+        let mut expression = expression;
+        while matches!(expression.kind(), "return_expression" | "await_expression") {
+            expression = expression.named_child(0)?;
+        }
         if expression.kind() != "call_expression" {
             return None;
         }

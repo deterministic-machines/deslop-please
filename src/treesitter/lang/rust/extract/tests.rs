@@ -386,7 +386,7 @@ fn commented(&self, x: u32) -> u32 {
         .expect("span forwards");
     assert_eq!(span.callee, CalleeExpr::Path(vec!["helper".to_owned()]));
     assert!(span.self_fields.is_empty());
-    for not_forwarding in ["bound", "added", "twice", "tail"] {
+    for not_forwarding in ["bound", "added", "twice"] {
         assert!(
             body(&summary, not_forwarding)
                 .forwarding_candidate
@@ -395,6 +395,8 @@ fn commented(&self, x: u32) -> u32 {
         );
     }
     assert!(body(&summary, "plain").forwarding_candidate.is_some());
+    // `return helper(x);` forwards as `helper(x)` does, as in the other frontends.
+    assert!(body(&summary, "tail").forwarding_candidate.is_some());
     assert_eq!(
         body(&summary, "commented")
             .forwarding_candidate

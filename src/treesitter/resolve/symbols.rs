@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use crate::model::{File, FileId, Item, ItemId, ItemKind, NodeId, NodeKind};
+use crate::model::{File, FileId, Item, ItemId, ItemKind, Language, NodeId, NodeKind};
 use crate::treesitter::lang::{LanguageFrontend, ResolvedImport, WorkspaceLayout};
 use crate::treesitter::summary::{FileSummary, ImportKind, ModuleScope, TypeExpr};
 
@@ -97,6 +97,13 @@ impl Resolver {
                     .unwrap_or(default_owner);
                 let item = ItemId::new(self.items.len());
                 self.items.push(Item {
+                    works: decl.body_summary.as_ref().is_some_and(|body| {
+                        body.forwarding_candidate
+                            .as_ref()
+                            .is_none_or(|call| !call.self_fields.is_empty())
+                    }),
+                    line: decl.line,
+                    test: decl.is_test,
                     name: decl.name.clone(),
                     owner,
                     module: None,
@@ -412,6 +419,7 @@ impl Resolver {
         let mut impl_self_types: HashMap<ItemId, ItemId> = HashMap::new();
         let mut impl_traits: HashMap<ItemId, Option<String>> = HashMap::new();
         let mut impl_is_trait: HashMap<ItemId, bool> = HashMap::new();
+        let mut impl_args: HashMap<ItemId, String> = HashMap::new();
         for (index, summary) in summaries.iter().enumerate() {
             for decl in &summary.decls {
                 if decl.kind != ItemKind::Impl {
@@ -449,6 +457,11 @@ impl Resolver {
                         .and_then(|ty| ty.path.last().cloned()),
                 );
                 impl_is_trait.insert(item, decl.trait_impl || decl.impl_trait.is_some());
+                if summary.language == Language::Rust
+                    && let Some(args) = decl.impl_target.as_ref().and_then(TypeExpr::written_args)
+                {
+                    impl_args.insert(item, args);
+                }
             }
         }
         for (index, summary) in summaries.iter().enumerate() {
@@ -478,7 +491,13 @@ impl Resolver {
                             continue;
                         };
                         self.items[item.index()].parent = Some(target);
-                        let type_name = self.items[target.index()].name.clone();
+                        // `impl Foo<u8>` and `impl Foo<u16>` may both define `run`:
+                        // name each as written, `Foo<u8>::run`.
+                        let type_name = format!(
+                            "{}{}",
+                            self.items[target.index()].name,
+                            impl_args.get(&parent).map_or("", String::as_str)
+                        );
                         let name = if is_trait {
                             let trait_name = impl_traits
                                 .get(&parent)
@@ -788,6 +807,9 @@ impl Resolver {
             }
             let item = ItemId::new(self.items.len());
             self.items.push(Item {
+                works: false,
+                line: None,
+                test: node.test,
                 name: node.name.clone(),
                 owner: node.parent.unwrap_or(root),
                 module: Some(id),

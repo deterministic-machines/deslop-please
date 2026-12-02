@@ -6,6 +6,7 @@
 mod cycles;
 mod layout;
 mod leaks;
+mod pass_through_chain;
 mod shallow;
 mod tangles;
 
@@ -30,6 +31,7 @@ pub enum Lint {
     ShallowModule,
     WideDirectory,
     LongFile,
+    PassThroughChain,
 }
 
 impl Lint {
@@ -41,6 +43,7 @@ impl Lint {
             Lint::ShallowModule => "shallow-module",
             Lint::WideDirectory => "wide-directory",
             Lint::LongFile => "long-file",
+            Lint::PassThroughChain => "pass-through-chain",
         }
     }
 
@@ -52,6 +55,7 @@ impl Lint {
             "shallow-module" => Some(Lint::ShallowModule),
             "wide-directory" => Some(Lint::WideDirectory),
             "long-file" => Some(Lint::LongFile),
+            "pass-through-chain" => Some(Lint::PassThroughChain),
             _ => None,
         }
     }
@@ -128,7 +132,8 @@ pub fn check(model: &Model, scope: Option<NodeId>) -> Vec<Diagnostic> {
     diagnostics.extend(leaks::check(model, &graph, scope));
     diagnostics.extend(shallow::check(model, &graph, scope));
     diagnostics.extend(layout::check(model, scope));
-    diagnostics.sort_by(|a, b| a.lint.cmp(&b.lint).then_with(|| a.key.cmp(&b.key)));
+    diagnostics.extend(pass_through_chain::check(model, scope));
+    diagnostics.sort_by(|a, b| (a.lint, &a.key, &a.location).cmp(&(b.lint, &b.key, &b.location)));
     diagnostics
 }
 

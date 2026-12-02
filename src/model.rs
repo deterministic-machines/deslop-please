@@ -261,6 +261,9 @@ pub struct File {
 
 #[derive(Debug)]
 pub struct Item {
+    pub works: bool,
+    pub line: Option<u32>,
+    pub test: bool,
     /// How its module writes it: `Ready`, `Ready::new`, `<u64 as Display>::fmt`.
     pub name: String,
     /// The module it is written in.
@@ -420,6 +423,9 @@ pub mod tests {
                 .iter()
                 .position(|file| file.module == owner);
             self.model.items.push(Item {
+                works: false,
+                line: None,
+                test: false,
                 name: name.into(),
                 owner,
                 module: None,

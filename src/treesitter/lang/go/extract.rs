@@ -179,6 +179,7 @@ struct Extractor<'a, 't> {
 impl<'a, 't> Extractor<'a, 't> {
     fn push_decl(
         &mut self,
+        line: Option<u32>,
         name: String,
         kind: ItemKind,
         parent: Option<LocalDeclId>,
@@ -187,6 +188,7 @@ impl<'a, 't> Extractor<'a, 't> {
             u32::try_from(self.summary.decls.len()).expect("fewer than 2^32 declarations"),
         );
         self.summary.decls.push(ItemDecl {
+            line,
             local_id: id,
             scope: ModuleScope::FileRoot,
             name,
@@ -282,7 +284,7 @@ impl<'a, 't> Extractor<'a, 't> {
             return;
         };
         let name = self.syntax.text(name).to_owned();
-        let id = self.push_decl(name.clone(), ItemKind::Type, None);
+        let id = self.push_decl(Some(node_line(node)), name.clone(), ItemKind::Type, None);
         let exported = starts_uppercase(&name);
         self.decl_mut(id).is_exported = exported;
         self.index.add_holder(node.byte_range(), id);
@@ -312,7 +314,12 @@ impl<'a, 't> Extractor<'a, 't> {
             names.push(embedded);
         }
         for name in names {
-            let id = self.push_decl(name.clone(), ItemKind::Field, Some(parent));
+            let id = self.push_decl(
+                Some(node_line(node)),
+                name.clone(),
+                ItemKind::Field,
+                Some(parent),
+            );
             let exported = starts_uppercase(&name);
             let decl = self.decl_mut(id);
             decl.is_exported = exported;
@@ -330,7 +337,12 @@ impl<'a, 't> Extractor<'a, 't> {
         };
         let name = self.syntax.text(name).to_owned();
         let signature = self.signature_of(node, None);
-        let id = self.push_decl(name.clone(), ItemKind::Function, Some(parent));
+        let id = self.push_decl(
+            Some(node_line(node)),
+            name.clone(),
+            ItemKind::Function,
+            Some(parent),
+        );
         let exported = starts_uppercase(&name);
         let decl = self.decl_mut(id);
         decl.is_exported = exported;
@@ -346,7 +358,12 @@ impl<'a, 't> Extractor<'a, 't> {
         let name = self.syntax.text(name_node).to_owned();
         let signature = self.signature_of(node, None);
         let making = self.making(node);
-        let id = self.push_decl(name.clone(), ItemKind::Function, None);
+        let id = self.push_decl(
+            Some(node_line(node)),
+            name.clone(),
+            ItemKind::Function,
+            None,
+        );
         let exported = starts_uppercase(&name);
         let decl = self.decl_mut(id);
         decl.is_exported = exported;
@@ -375,7 +392,7 @@ impl<'a, 't> Extractor<'a, 't> {
         let ty = receiver.ty;
         let name = self.syntax.text(name_node).to_owned();
         let impl_name = ty.path.last().cloned().unwrap_or_default();
-        let impl_id = self.push_decl(impl_name, ItemKind::Impl, None);
+        let impl_id = self.push_decl(Some(node_line(node)), impl_name, ItemKind::Impl, None);
         self.decl_mut(impl_id).impl_target = Some(ty.clone());
         let signature = self.signature_of(
             node,
@@ -384,7 +401,12 @@ impl<'a, 't> Extractor<'a, 't> {
                 ty: Some(ty),
             }),
         );
-        let id = self.push_decl(name.clone(), ItemKind::Function, Some(impl_id));
+        let id = self.push_decl(
+            Some(node_line(node)),
+            name.clone(),
+            ItemKind::Function,
+            Some(impl_id),
+        );
         let exported = starts_uppercase(&name);
         let decl = self.decl_mut(id);
         decl.is_exported = exported;
@@ -427,7 +449,7 @@ impl<'a, 't> Extractor<'a, 't> {
             .collect();
         for name in names {
             let exported = starts_uppercase(&name);
-            let id = self.push_decl(name, ItemKind::Constant, None);
+            let id = self.push_decl(Some(node_line(node)), name, ItemKind::Constant, None);
             let decl = self.decl_mut(id);
             decl.is_exported = exported;
             decl.type_annotation = ty.clone();

@@ -81,6 +81,10 @@ Deep modules hide the details from you and your agents, so you only need to care
 
 ![shallow-module: before, app calls 9 of the 15 functions of store; after, it calls new, load and summary, and the rest are hidden behind them](docs/shallow-module.svg)
 
+### pass-through-chain
+
+`quote → calculate → total` adds two forwarding calls before `total` does the work. The report names every step. A single forwarder, or a function that checks the input before it delegates, does not start a chain.
+
 ## License
 
 MIT

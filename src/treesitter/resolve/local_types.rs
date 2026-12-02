@@ -316,7 +316,7 @@ impl Resolver {
         self.resolve_type_expr(module, &TypeExpr::from_path(path.to_vec()))
     }
 
-    fn resolve_path_in_env(
+    pub(super) fn resolve_path_in_env(
         &self,
         module: NodeId,
         env: &TypeEnv,

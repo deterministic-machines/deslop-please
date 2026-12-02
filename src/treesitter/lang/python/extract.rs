@@ -12,7 +12,9 @@ use std::sync::LazyLock;
 
 use tree_sitter::{Node, Parser, Tree};
 
-use super::syntax::{Syntax, named_children, nodes_by_field, single_call, starts_uppercase};
+use super::syntax::{
+    Syntax, is_stub, named_children, nodes_by_field, single_call, starts_uppercase,
+};
 use crate::model::ItemKind;
 use crate::treesitter::lang::{DiscoveredFile, Language};
 use crate::treesitter::query::{CompiledQuery, ScopeIndex, line_count, node_line};
@@ -238,6 +240,7 @@ impl<'a, 't> Extractor<'a, 't> {
 
     fn push_decl(
         &mut self,
+        line: Option<u32>,
         name: String,
         kind: ItemKind,
         parent: Option<LocalDeclId>,
@@ -246,6 +249,7 @@ impl<'a, 't> Extractor<'a, 't> {
             u32::try_from(self.summary.decls.len()).expect("fewer than 2^32 declarations"),
         );
         self.summary.decls.push(ItemDecl {
+            line,
             local_id: id,
             scope: ModuleScope::FileRoot,
             name,
@@ -359,7 +363,7 @@ impl<'a, 't> Extractor<'a, 't> {
             return;
         };
         let name = self.text(name).to_owned();
-        let id = self.push_decl(name, ItemKind::Type, None);
+        let id = self.push_decl(Some(node_line(node)), name, ItemKind::Type, None);
         // Python has no private declarations: from mod import _foo is legal.
         self.decl_mut(id).is_exported = true;
         self.index.add_holder(node.byte_range(), id);
@@ -402,7 +406,7 @@ impl<'a, 't> Extractor<'a, 't> {
                 .params
                 .first()
                 .is_some_and(|param| param.name == "self");
-        let id = self.push_decl(name, ItemKind::Function, parent);
+        let id = self.push_decl(Some(node_line(node)), name, ItemKind::Function, parent);
         let decl = self.decl_mut(id);
         decl.is_exported = parent.is_none();
         decl.takes_self = takes_self;
@@ -433,7 +437,8 @@ impl<'a, 't> Extractor<'a, 't> {
                 let name = self.text(left).to_owned();
                 match holder.map(|id| (id, self.summary.decls[id.0 as usize].kind)) {
                     None => {
-                        let id = self.push_decl(name, ItemKind::Constant, None);
+                        let id =
+                            self.push_decl(Some(node_line(node)), name, ItemKind::Constant, None);
                         let decl = self.decl_mut(id);
                         decl.is_exported = true;
                         decl.type_annotation = ty;
@@ -571,7 +576,12 @@ impl<'a, 't> Extractor<'a, 't> {
             }
             return existing;
         }
-        let id = self.push_decl(name.clone(), ItemKind::Field, Some(class));
+        let id = self.push_decl(
+            value.map(node_line),
+            name.clone(),
+            ItemKind::Field,
+            Some(class),
+        );
         self.decl_mut(id).type_annotation = ty;
         self.fields.insert((class, name), id);
         if let Some(value) = value {
@@ -1007,8 +1017,13 @@ impl<'a, 't> Extractor<'a, 't> {
             } else {
                 None
             };
+            let stub = is_stub(body, self.syntax.source.as_bytes());
             let decl = &mut self.summary.decls[id.0 as usize];
             decl.self_is_shared_ref = self_is_shared_ref;
+            if stub {
+                // An abstract method's `...` stands for a body to come.
+                continue;
+            }
             decl.body_summary = Some(FunctionBodySummary {
                 locals: facts.locals,
                 computes,
@@ -1052,7 +1067,13 @@ impl<'a, 't> Extractor<'a, 't> {
         let function = call.child_by_field_name("function")?;
         let arguments = call.child_by_field_name("arguments")?;
         for argument in named_children(arguments) {
-            if argument.kind() != "identifier" || !params.iter().any(|p| p == self.text(argument)) {
+            // `x`, `name=x`, `*args` and `**kwargs` all pass a parameter on.
+            let value = match argument.kind() {
+                "keyword_argument" => argument.child_by_field_name("value")?,
+                "list_splat" | "dictionary_splat" => argument.named_child(0)?,
+                _ => argument,
+            };
+            if value.kind() != "identifier" || !params.iter().any(|p| p == self.text(value)) {
                 return None;
             }
         }

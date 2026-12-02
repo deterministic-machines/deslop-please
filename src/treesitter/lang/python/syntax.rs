@@ -422,7 +422,14 @@ pub(super) fn single_call(body: Node) -> Option<Node> {
                     let [only] = inner.as_slice() else {
                         return None;
                     };
-                    (only.kind() == "call").then_some(*only)
+                    let mut only = *only;
+                    // `return await f(x)` forwards as `return f(x)` does.
+                    while only.kind() == "await"
+                        && let Some(inner) = only.named_child(0)
+                    {
+                        only = inner;
+                    }
+                    (only.kind() == "call").then_some(only)
                 }
                 _ => None,
             }
@@ -430,6 +437,32 @@ pub(super) fn single_call(body: Node) -> Option<Node> {
         "call" => Some(body),
         _ => None,
     }
+}
+
+/// Whether a function body is only a placeholder for one to come: `...`,
+/// `pass` or `raise NotImplementedError`, after any docstring.
+pub(super) fn is_stub(body: Node, source: &[u8]) -> bool {
+    if body.kind() != "block" {
+        return false;
+    }
+    named_children(body)
+        .into_iter()
+        .filter(|statement| !is_docstring(*statement))
+        .all(|statement| match statement.kind() {
+            "pass_statement" => true,
+            "expression_statement" => matches!(
+                named_children(statement).as_slice(),
+                [only] if only.kind() == "ellipsis"
+            ),
+            "raise_statement" => statement.named_child(0).is_some_and(|raised| {
+                let raised = match raised.kind() {
+                    "call" => raised.child_by_field_name("function").unwrap_or(raised),
+                    _ => raised,
+                };
+                raised.utf8_text(source) == Ok("NotImplementedError")
+            }),
+            _ => false,
+        })
 }
 
 fn is_docstring(statement: Node) -> bool {
