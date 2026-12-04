@@ -130,8 +130,6 @@ pub struct Def {
     pub bounds: Vec<Type>,
     /// The attributes or decorators written on it.
     pub annotations: Vec<Node>,
-    /// The operation of a property that this function implements.
-    pub property: Option<Property>,
     /// The representation of an instance of this type.
     pub instances: Option<Sharing>,
     /// What is written in it and in no def inside it. `None`: not read.
@@ -157,17 +155,10 @@ impl Def {
             params: Vec::new(),
             bounds: Vec::new(),
             annotations: Vec::new(),
-            property: None,
             instances: None,
             body: None,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Property {
-    Getter,
-    Setter,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -307,28 +298,23 @@ pub enum Kind {
     Name,
     /// A local, a parameter or the receiver.
     Local,
+    /// A literal. A string with expressions to fill holds them.
     Lit,
-    /// A string with expressions to fill.
-    Template,
     /// A member of a value: a field, or a method named to be called. Its
     /// child is the value.
     Field,
-    /// An element of a value: the value, then the index.
+    /// An element or a subrange of a value: the value, then the index or
+    /// the bounds that were written.
     Index,
-    /// An element reached through the value's indexing protocol.
-    Lookup,
     /// What is called, then the arguments.
     Call,
     /// A value made by naming its type and its fields: an `Init` for each.
     New,
     /// One field of a `New`: its value.
     Init,
-    /// A write: where to, then what, when the value is explicit.
+    /// A write: where to, then what, when a value is given. A place
+    /// declared without a value and a place removed are writes of none.
     Assign,
-    /// A declaration of a place, with no value given.
-    Declare,
-    /// A removal: the place removed.
-    Remove,
     /// Places or values supplied together, for a write or a return.
     Group,
     /// A borrow, `&` or `&mut`, of the place.
@@ -341,8 +327,6 @@ pub enum Kind {
     Propagate,
     /// A value obtained after waiting for its computation.
     Await,
-    /// A subrange: the value, then the bounds that were written.
-    Slice,
     /// A type assertion that leaves the runtime value unchanged.
     View,
     /// A value expanded into several arguments or elements.
@@ -367,14 +351,12 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 31] = [
+    pub const ALL: [Kind; 26] = [
         Kind::Name,
         Kind::Local,
         Kind::Lit,
-        Kind::Template,
         Kind::Field,
         Kind::Index,
-        Kind::Lookup,
         Kind::Call,
         Kind::New,
         Kind::Init,
@@ -387,14 +369,11 @@ impl Kind {
         Kind::Loop,
         Kind::Closure,
         Kind::Op,
-        Kind::Declare,
-        Kind::Remove,
         Kind::Group,
         Kind::Address,
         Kind::Deref,
         Kind::Propagate,
         Kind::Await,
-        Kind::Slice,
         Kind::View,
         Kind::Spread,
         Kind::Bind,
@@ -406,10 +385,8 @@ impl Kind {
             Kind::Name => "name",
             Kind::Local => "local",
             Kind::Lit => "lit",
-            Kind::Template => "template",
             Kind::Field => "field",
             Kind::Index => "index",
-            Kind::Lookup => "lookup",
             Kind::Call => "call",
             Kind::New => "new",
             Kind::Init => "init",
@@ -422,14 +399,11 @@ impl Kind {
             Kind::Loop => "loop",
             Kind::Closure => "closure",
             Kind::Op => "op",
-            Kind::Declare => "declare",
-            Kind::Remove => "remove",
             Kind::Group => "group",
             Kind::Address => "address",
             Kind::Deref => "deref",
             Kind::Propagate => "propagate",
             Kind::Await => "await",
-            Kind::Slice => "slice",
             Kind::View => "view",
             Kind::Spread => "spread",
             Kind::Bind => "bind",

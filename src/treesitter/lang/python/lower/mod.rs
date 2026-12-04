@@ -317,18 +317,10 @@ impl<'s> Lowerer<'s> {
             first.receiver = true;
             first.passing = Some(ir::Passing::Object);
         }
-        let annotations: Vec<ir::Node> = decorated
+        let annotations = decorated
             .into_iter()
             .map(|decorator| self.expr(decorator))
             .collect();
-        let property =
-            annotations
-                .iter()
-                .find_map(|annotation| match (annotation.kind, annotation.name()) {
-                    (ir::Kind::Field | ir::Kind::Name, "setter") => Some(ir::Property::Setter),
-                    (ir::Kind::Name, "property") => Some(ir::Property::Getter),
-                    _ => None,
-                });
         let ty = node
             .child_by_field_name("return_type")
             .map(|ty| self.annotation(ty));
@@ -340,7 +332,6 @@ impl<'s> Lowerer<'s> {
         decl.def.exported = parent.is_none();
         decl.def.params = params;
         decl.def.annotations = annotations;
-        decl.def.property = property;
         decl.def.ty = ty;
         decl.def.body = body;
         decl.bindings = bindings;

@@ -599,7 +599,7 @@ impl Lowerer<'_, '_> {
                 if fields.is_empty() {
                     ir::Node::named(Kind::Lit, line, self.text(node))
                 } else {
-                    node_at(Kind::Template, line, "str", fields)
+                    node_at(Kind::Lit, line, "str", fields)
                 }
             }
             "member_expression" => self.member_field(node, true),
@@ -699,7 +699,7 @@ impl Lowerer<'_, '_> {
                 match operator {
                     "typeof" | "void" => node_at(Kind::Other, line, operator, parts),
                     "delete" => {
-                        let removal = node_at(Kind::Remove, line, operator, parts);
+                        let removal = node_at(Kind::Assign, line, operator, parts);
                         // The expression gives back whether the removal succeeded.
                         node_at(Kind::Op, line, operator, vec![removal])
                     }

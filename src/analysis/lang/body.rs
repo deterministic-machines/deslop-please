@@ -80,10 +80,7 @@ impl Function<'_> {
         let statement = match code.kind {
             Kind::Call => code,
             Kind::Block => {
-                let mut statements = code
-                    .children
-                    .iter()
-                    .filter(|node| !matches!(node.kind, Kind::Lit | Kind::Template));
+                let mut statements = code.children.iter().filter(|node| node.kind != Kind::Lit);
                 let statement = statements.next()?;
                 if statements.next().is_some() {
                     return None;

@@ -81,6 +81,14 @@ fn linting_the_written_ir_reports_what_linting_the_workspace_does() {
         let file = workspace.with_extension("ir");
         let file = file.to_str().unwrap();
         run(&workspace, &["--write-ir", file]);
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(!text.contains("\"property\":"), "{fixture} writes property");
+        for kind in ["template", "lookup", "slice", "declare", "remove"] {
+            assert!(
+                !text.contains(&format!("\"kind\":\"{kind}\"")),
+                "{fixture} writes {kind}"
+            );
+        }
         for format in [&[][..], &["--json"][..]] {
             let direct = run(&workspace, format);
             let mut arguments = vec!["--from-ir", file];

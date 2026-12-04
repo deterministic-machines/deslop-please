@@ -53,14 +53,9 @@ impl Methods {
 fn projects(parent: &Node, node: &Node) -> bool {
     match parent.kind {
         Kind::Group => true,
-        Kind::Field
-        | Kind::Index
-        | Kind::Lookup
-        | Kind::Slice
-        | Kind::Deref
-        | Kind::Propagate
-        | Kind::View
-        | Kind::Spread => first_of(parent, node),
+        Kind::Field | Kind::Index | Kind::Deref | Kind::Propagate | Kind::View | Kind::Spread => {
+            first_of(parent, node)
+        }
         _ => false,
     }
 }
@@ -83,10 +78,10 @@ fn places<'w, 'a>(
 /// The assignment whose target contains this place, if there is one.
 pub(super) fn assignment<'w>(node: &'w Node, above: &[&'w Node]) -> Option<&'w Node> {
     let (place, above) = places(node, above, false).last()?;
-    above.last().copied().filter(|parent| {
-        matches!(parent.kind, Kind::Assign | Kind::Declare | Kind::Remove)
-            && first_of(parent, place)
-    })
+    above
+        .last()
+        .copied()
+        .filter(|parent| parent.kind == Kind::Assign && first_of(parent, place))
 }
 
 /// Whether the code uses a part of the place and not the whole of it: a
@@ -95,7 +90,7 @@ pub(super) fn reaches_inside(node: &Node, above: &[&Node]) -> bool {
     places(node, above, true)
         .skip(1)
         .any(|(place, above)| match place.kind {
-            Kind::Index | Kind::Lookup | Kind::Slice => true,
+            Kind::Index => true,
             Kind::Field => !is_callee(place, above),
             _ => false,
         })
@@ -107,7 +102,7 @@ fn place_access(node: &Node, above: &[&Node], methods: &Methods) -> Option<Acces
     }
     let mut indexed = false;
     for (place, above) in places(node, above, false) {
-        indexed |= matches!(place.kind, Kind::Index | Kind::Lookup | Kind::Slice);
+        indexed |= place.kind == Kind::Index;
         let Some((&parent, outer)) = above.split_last() else {
             break;
         };

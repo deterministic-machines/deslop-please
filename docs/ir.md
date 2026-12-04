@@ -118,7 +118,6 @@ constant.
 | `implements` | for an `impl` block, and for what is written in one: the trait or interface it is written to satisfy, as a type |
 | `type` | a field's or constant's type; a function's return type; the type an `impl` block is for; what a type alias stands for |
 | `params` | a function's parameters in order, each with a `name`, its written `type`, and a `default` node for a value a call can leave out. A receiver is first and has `receiver` set. `passing` gives how the parameter receives its value when known |
-| `property` | `get` or `set` for a function declared as a property operation |
 | `instances` | how instances of a type are represented, using the values of a type's `sharing` |
 | `bounds` | the types its generic parameters, its bounds and its `where` clause name, and the supertypes a type is written to extend |
 | `annotations` | the attributes or decorators written on it, each a node |
@@ -195,18 +194,13 @@ runs first is deepest.
 |---|---|---|---|
 | `name` | a def named by its path | the path | the types written in the path: `Vec::<u32>::new` holds `u32` |
 | `local` | a local, a parameter or the receiver | its name | none |
-| `lit` | a literal | its text | none |
-| `template` | a string with expressions to fill | the string operator | the expressions |
+| `lit` | a literal, including a string with expressions to fill | its text or the string operator | the expressions or string parts, if any |
 | `field` | a member of a value: a field, or a method named to be called | the member | the value |
-| `index` | an element of a value | | the value, the index |
-| `lookup` | an element obtained through a value's indexing protocol | | the value, the index |
-| `slice` | a subrange of a value | the slicing operator | the value, then the bounds written |
+| `index` | an element or subrange of a value | the slicing operator when written | the value, then the index or the bounds written |
 | `call` | a call | | what is called, then the arguments |
 | `new` | a value made by naming its type and its fields | the type | an `init` for each field given; an `other` named `..` for a value the rest is taken from |
 | `init` | one field of a `new` | the field | its value |
-| `assign` | a write | | where to, then what when the source gives a value |
-| `declare` | a place declared without a value | | the place |
-| `remove` | a value or binding removed from a place | the removal operator | the place |
+| `assign` | a write, a declaration of a place, or a removal | the removal operator for a removal | the place, then the value when given |
 | `group` | places or values supplied together | | the parts |
 | `ref` | a borrow | `&` or `&mut` | the place |
 | `address` | a writable address taken | the address operator | the place |
@@ -236,8 +230,9 @@ call
 
 Grouping parentheses add no node. An assignment to several places has
 a `group` for its target. An assignment that also works out the new
-value has an `op` in its value position. An assignment in a loop can
-omit the value when the loop supplies it.
+value has an `op` in its value position. A declaration without a value
+and a removal have only the place. An assignment in a loop can omit the
+value when the loop supplies it.
 
 A `let` binds one name. A more complex pattern is a `bind` with a
 `let` for each name it binds. An arm of a `branch` that tests a pattern
@@ -269,9 +264,9 @@ only holds its parts.
   modules. A method is in an `impl` for its receiver's type. An embedded
   field is named for the last part of its type.
 - A receiver is a `local` whose name is the receiver parameter. A selector
-  is a `field`. `&x` takes a writable address, `*x` dereferences, and
-  `x[i:j]` slices. `T{..}` is a `new` when it names a type. `new(T)`
-  is a call.
+  is a `field`. `&x` takes a writable address and `*x` dereferences.
+  `x[i:j]` is an `index` named `[:]` holding `x`, `i` and `j`.
+  `T{..}` is a `new` when it names a type. `new(T)` is a call.
 - `a, b := f()` is a `bind` with one value and two bindings. `a, b = x, y`
   uses a `group` for each side. `++` and `--` work out the value an
   assignment writes. A range loop has `let` nodes for new names or an
@@ -291,18 +286,21 @@ only holds its parts.
   re-export imports.
 - A class or function in a module or a class body is a def. A class holds
   its bases as bounds. A local function is a closure bound by a `let`.
-  A method can declare `self` as its receiver and a property decorator can
-  give it a property operation. A module assignment can define a constant.
+  A method can declare `self` as its receiver. A module assignment can
+  define a constant.
   Class assignments and assignments to `self.x` can define fields.
 - A field's annotation gives its type. A parameter or a first value can
   supply the type when the annotation is absent. A method with one return
   of a receiver field and no field writes can use that field's type as its
   return type. Annotations of object types describe shared object values.
   A `|` annotation has form `union`.
-- Assignment patterns use groups of targets. An annotation alone is a
-  `declare`. A named expression is an `op` holding its `assign`. A
-  `for` writes its target each turn. `del` removes a place. A subscript
-  uses the indexing protocol and lowers to `lookup`.
+- Assignment patterns use groups of targets. An annotation alone is an
+  `assign` with only the place. A named expression is an `op` holding
+  its `assign`. A `for` writes its target each turn. `del` is an
+  `assign` named `del` with a group of targets and no value.
+- A subscript is an `index`. A slice used as a subscript is an `other`
+  named `:` holding its bounds. An f-string with expressions to fill is
+  a `lit` named `str` holding the expressions.
 - `with`, `try`, `raise` and `yield` are operations. `await` holds
   the value waited for. A comprehension is a loop.
 
@@ -314,14 +312,16 @@ only holds its parts.
 - Top-level declarations and declarations directly in a namespace become
   defs. An initializer of a constant is code in its file or namespace
   body. Class fields, methods and constructor parameter fields belong to
-  the class. Methods can have an object receiver and a property operation.
-  Enums have variants.
+  the class. Methods can have an object receiver. Enums have variants.
 - A name used as the base of a member through `import * as` is a namespace
   qualifier. `new X(a)` is a call of a constructor. A closure carries its
   written return type and bounds. A call can carry its type arguments.
+- A template literal with substitutions is a `lit` named `str` holding
+  the expressions.
 - A write through destructuring has a group of targets. `for .. of` binds
-  new names or writes existing places. `delete` removes a place and gives
-  back whether it succeeded. `try`, `throw` and `yield` are operations.
+  new names or writes existing places. `delete` is an `op` that gives
+  back whether it succeeded. It holds an `assign` named `delete` with
+  only the place. `try`, `throw` and `yield` are operations.
   `as`, `satisfies`, angle-bracket assertions and non-null assertions
   leave the runtime value unchanged and lower to `view`.
 - Array, tuple, union, intersection, optional and indexed access types
