@@ -13,7 +13,7 @@ use crate::model::{File, FileId, Item, ItemId, ItemKind, NodeId, NodeKind};
 use crate::treesitter::lang::{LanguageFrontend, ResolvedImport, WorkspaceLayout};
 use crate::treesitter::summary::{FileSummary, ImportKind, ModuleScope, TypeExpr};
 
-use super::{FileCtx, Resolver};
+use super::{CrateImports, FileCtx, Resolver};
 
 /// What a path segment names before it is turned into an item reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,8 @@ struct ImportEdge {
     reexport: bool,
     /// The import names a default-exported item; none in Rust.
     default: bool,
+    /// The root file of the Rust crate that writes the import.
+    crate_root: Option<String>,
 }
 
 enum Binding {
@@ -63,6 +65,19 @@ impl Resolver {
             let mut scopes = HashMap::new();
             scopes.insert(ModuleScope::FileRoot, module);
             register_inline_modules(layout, summary, module, &mut scopes);
+            let crate_root = layout.crate_roots.get(&summary.file_path).cloned();
+            if let Some(root) = &crate_root {
+                for &node in scopes.values() {
+                    self.node_crates
+                        .entry(node)
+                        .and_modify(|known| {
+                            if known.as_ref() != Some(root) {
+                                *known = None;
+                            }
+                        })
+                        .or_insert_with(|| Some(root.clone()));
+                }
+            }
             self.files.push(FileCtx {
                 entry: File {
                     path: summary.file_path.clone(),
@@ -72,6 +87,7 @@ impl Resolver {
                 },
                 benchmark: layout.benchmarks.contains(&summary.file_path),
                 discovered: found,
+                crate_root,
                 scopes,
                 decls: HashMap::new(),
             });
@@ -230,6 +246,7 @@ impl Resolver {
                     binding,
                     reexport: import.is_reexport,
                     default: is_default,
+                    crate_root: self.files[index].crate_root.clone(),
                 });
             }
         }
@@ -311,11 +328,19 @@ impl Resolver {
                         .entry(edge.from)
                         .or_default()
                         .insert(alias.clone(), edge.target);
+                    if let Some(imports) = self.crate_imports_mut(edge) {
+                        imports.namespaces.insert(alias.clone(), edge.target);
+                    }
                 }
                 Binding::Glob => {
                     let globs = self.module_globs.entry(edge.from).or_default();
                     if !globs.contains(&edge.target) {
                         globs.push(edge.target);
+                    }
+                    if let Some(imports) = self.crate_imports_mut(edge)
+                        && !imports.globs.contains(&edge.target)
+                    {
+                        imports.globs.push(edge.target);
                     }
                 }
                 Binding::Named { .. } => {}
@@ -327,11 +352,16 @@ impl Resolver {
                 let Binding::Named { name, alias } = &edge.binding else {
                     continue;
                 };
-                let Some(item) = self.visible_item(edge.from, edge.target, name, edge.default)
-                else {
+                let Some(item) = self.visible_item(edge, name) else {
                     continue;
                 };
                 let key = alias.clone().unwrap_or_else(|| name.clone());
+                if let Some(imports) = self.crate_imports_mut(edge)
+                    && imports.items.get(&key) != Some(&item)
+                {
+                    imports.items.insert(key.clone(), item);
+                    changed = true;
+                }
                 let entry = self.module_imports.entry(edge.from).or_default();
                 if entry.get(&key) != Some(&item) {
                     entry.insert(key, item);
@@ -349,28 +379,38 @@ impl Resolver {
         self.tree.ancestors(module).any(|node| node == ancestor)
     }
 
-    /// An item visible to `from` inside `target`: exported items, plus private
-    /// declarations and imports when `target` is an ancestor of `from` (as in
-    /// Rust's `use super::PrivateType`).
-    fn visible_item(
-        &self,
-        from: NodeId,
-        target: NodeId,
-        name: &str,
-        default: bool,
-    ) -> Option<ItemId> {
-        self.exported_item(target, name, default).or_else(|| {
+    /// The imports `edge`'s crate writes into the module that holds `edge`.
+    fn crate_imports_mut(&mut self, edge: &ImportEdge) -> Option<&mut CrateImports> {
+        let root = edge.crate_root.as_ref()?;
+        let imports = self.crate_imports.entry(edge.from).or_default();
+        Some(imports.entry(root.clone()).or_default())
+    }
+
+    /// The imports the crate `root` writes into `module`.
+    fn crate_imports_of(&self, module: NodeId, root: &str) -> Option<&CrateImports> {
+        self.crate_imports.get(&module)?.get(root)
+    }
+
+    /// An item `edge` can import from its target: exported items, plus private
+    /// declarations and imports when the target is an ancestor of the module
+    /// that holds `edge` (as in Rust's `use super::PrivateType`). In Rust, only
+    /// the imports `edge`'s own crate writes.
+    fn visible_item(&self, edge: &ImportEdge, name: &str) -> Option<ItemId> {
+        let (from, target) = (edge.from, edge.target);
+        self.exported_item(target, name, edge.default).or_else(|| {
             if !self.is_ancestor(target, from) {
                 return None;
             }
+            let imports = match &edge.crate_root {
+                Some(root) => self
+                    .crate_imports_of(target, root)
+                    .map(|imports| &imports.items),
+                None => self.module_imports.get(&target),
+            };
             self.module_decls
                 .get(&target)
                 .and_then(|decls| decls.get(name))
-                .or_else(|| {
-                    self.module_imports
-                        .get(&target)
-                        .and_then(|imports| imports.get(name))
-                })
+                .or_else(|| imports.and_then(|imports| imports.get(name)))
                 .copied()
         })
     }
@@ -647,7 +687,7 @@ impl Resolver {
                         target = next;
                         continue;
                     }
-                    match self.lookup_direct(node, segment)? {
+                    match self.lookup_through(module, node, segment)? {
                         Target::Module(next) => {
                             target = Target::Module(next);
                             item = None;
@@ -655,7 +695,7 @@ impl Resolver {
                         Target::Item(next) => item = Some(next),
                     }
                 }
-                Some(current) => item = Some(self.member_any(current, segment)?),
+                Some(current) => item = Some(self.member_any(module, current, segment)?),
             }
         }
         match item {
@@ -728,16 +768,59 @@ impl Resolver {
         None
     }
 
+    /// Look up a name a path written in `from` reaches through `module`. A Rust
+    /// module shows its declarations, child modules and `pub use` re-exports to
+    /// every path, and its other imports only to paths written in it or in its
+    /// descendants within the crate that writes them. A path written in a
+    /// package node that several crate roots share cannot tell which root it is
+    /// in, so it sees the imports of all of them, as an unqualified name does.
+    fn lookup_through(&self, from: NodeId, module: NodeId, name: &str) -> Option<Target> {
+        // Only Rust modules belong to a crate; Python's `pkg.X` reaches pkg's imports.
+        if !self.node_crates.contains_key(&module) {
+            return self.lookup_direct(module, name);
+        }
+        let inside = self.is_ancestor(module, from);
+        let imports = match self.node_crates.get(&from) {
+            Some(Some(root)) if inside => self.crate_imports_of(module, root),
+            Some(None) if inside => return self.lookup_direct(module, name),
+            _ => None,
+        };
+        if let Some(&node) = imports.and_then(|imports| imports.namespaces.get(name)) {
+            return Some(Target::Module(node));
+        }
+        if let Some(&item) = self
+            .module_decls
+            .get(&module)
+            .and_then(|decls| decls.get(name))
+            .or_else(|| imports.and_then(|imports| imports.items.get(name)))
+            .or_else(|| {
+                self.module_exports
+                    .get(&module)
+                    .and_then(|exports| exports.get(name))
+            })
+        {
+            return Some(Target::Item(item));
+        }
+        if let Some(node) = self.tree.find_child_by_name(module, name) {
+            return Some(Target::Module(node));
+        }
+        let globs = imports.map_or(&[][..], |imports| imports.globs.as_slice());
+        globs.iter().find_map(|glob| {
+            let item = self.module_exports.get(glob)?.get(name)?;
+            Some(Target::Item(*item))
+        })
+    }
+
     pub(super) fn package_root(&self, module: NodeId) -> NodeId {
         self.tree
             .package_of(module)
             .unwrap_or_else(|| self.tree.root())
     }
 
-    fn member_any(&self, item: ItemId, name: &str) -> Option<ItemId> {
+    fn member_any(&self, from: NodeId, item: ItemId, name: &str) -> Option<ItemId> {
         if self.items[item.index()].kind == ItemKind::Module {
             let module = self.items[item.index()].module?;
-            return match self.lookup_direct(module, name)? {
+            return match self.lookup_through(from, module, name)? {
                 Target::Item(id) => Some(id),
                 Target::Module(child) => self.module_items.get(&child).copied(),
             };

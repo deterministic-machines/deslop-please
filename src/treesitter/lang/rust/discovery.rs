@@ -465,9 +465,13 @@ fn package_modules(
     for target in &spec.roots {
         let walked = walker.layout.files.len();
         walker.walk_root(target);
+        let files = &walker.layout.files[walked..];
+        let paths: Vec<String> = files.iter().map(|file| file.rel_path.clone()).collect();
+        if let Some(root) = paths.first() {
+            let roots = paths.iter().map(|path| (path.clone(), root.clone()));
+            walker.layout.crate_roots.extend(roots);
+        }
         if target.target == Target::Bench {
-            let files = &walker.layout.files[walked..];
-            let paths = files.iter().map(|file| file.rel_path.clone());
             walker.layout.benchmarks.extend(paths);
         }
     }

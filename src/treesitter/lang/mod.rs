@@ -43,6 +43,9 @@ pub struct WorkspaceLayout {
     /// The files of benchmark targets, by workspace-relative path: test
     /// code whose work is to time what it runs.
     pub benchmarks: HashSet<String>,
+    /// By workspace-relative path, the root file of the Rust crate a file is
+    /// part of. A package's crate roots share its node but not their imports.
+    pub crate_roots: HashMap<String, String>,
 }
 
 impl WorkspaceLayout {
@@ -54,6 +57,7 @@ impl WorkspaceLayout {
             file_to_module: HashMap::new(),
             package_names: HashMap::new(),
             benchmarks: HashSet::new(),
+            crate_roots: HashMap::new(),
         }
     }
 }

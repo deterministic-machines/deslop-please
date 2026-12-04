@@ -65,6 +65,12 @@ struct Resolver {
     module_namespaces: HashMap<NodeId, HashMap<String, NodeId>>,
     /// Glob imports: modules whose exports are bound in a module's scope.
     module_globs: HashMap<NodeId, Vec<NodeId>>,
+    /// The imports of each Rust module, by the root file of the crate that
+    /// writes them: a package's crate roots share its node but not their imports.
+    crate_imports: HashMap<NodeId, HashMap<String, CrateImports>>,
+    /// The root file of the Rust crate whose code a node holds, or `None` for a
+    /// package node that several crate roots share.
+    node_crates: HashMap<NodeId, Option<String>>,
     /// Fields of a type, by name.
     type_fields: HashMap<ItemId, HashMap<String, ItemId>>,
     /// Variants of an enum, by name.
@@ -100,12 +106,22 @@ struct UnresolvedMember {
     is_call: bool,
 }
 
+/// The names one crate imports into one of its modules.
+#[derive(Default)]
+struct CrateImports {
+    items: HashMap<String, ItemId>,
+    namespaces: HashMap<String, NodeId>,
+    globs: Vec<NodeId>,
+}
+
 struct FileCtx {
     entry: File,
     /// A benchmark's, which times what it runs as its work.
     benchmark: bool,
     /// Index of the matching `DiscoveredFile` in the layout.
     discovered: Option<usize>,
+    /// The root file of the Rust crate the file is part of.
+    crate_root: Option<String>,
     scopes: HashMap<ModuleScope, NodeId>,
     /// `LocalDeclId` to `ItemId` for this file.
     decls: HashMap<LocalDeclId, ItemId>,
@@ -156,6 +172,8 @@ impl Resolver {
             module_imports: HashMap::new(),
             module_namespaces: HashMap::new(),
             module_globs: HashMap::new(),
+            crate_imports: HashMap::new(),
+            node_crates: HashMap::new(),
             type_fields: HashMap::new(),
             type_variants: HashMap::new(),
             type_methods: HashMap::new(),
