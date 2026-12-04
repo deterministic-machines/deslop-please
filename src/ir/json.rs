@@ -18,23 +18,80 @@ use super::{
     Workspace,
 };
 
-/// `workspace` as the text of a file.
-pub fn write(workspace: &Workspace) -> String {
-    let mut out = json!({"version": workspace.version, "producer": workspace.producer}).to_string();
-    out.push('\n');
-    for file in &workspace.files {
-        out.push_str(&json!({"file": file_value(file)}).to_string());
-        out.push('\n');
-    }
-    for def in &workspace.defs {
-        out.push_str(&json!({"def": def_value(def)}).to_string());
-        out.push('\n');
-    }
-    out
+/// The most brackets a line nests in. A node with children is two of them,
+/// so this is code about four thousand deep: past what anyone writes, and a
+/// third of what the lints can follow down on a thread's own stack.
+const MOST_NESTED: usize = 8_192;
+
+/// The room reading and writing get: twice what the deepest line takes in a
+/// debug build. Both go a level deeper for each bracket, and a thread's own
+/// stack is spent a few hundred nodes down.
+const ROOM: usize = 64 << 20;
+
+/// Runs `work` on a thread with [`ROOM`] to go deep in.
+fn with_room<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(ROOM)
+            .spawn_scoped(scope, work)
+            .expect("a thread to read or write on")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
-/// The value one line holds, however deep the code in it nests.
+/// `workspace` as the text of a file.
+pub fn write(workspace: &Workspace) -> String {
+    with_room(|| {
+        let header = json!({"version": workspace.version, "producer": workspace.producer});
+        let mut out = header.to_string();
+        out.push('\n');
+        for file in &workspace.files {
+            out.push_str(&json!({"file": file_value(file)}).to_string());
+            out.push('\n');
+        }
+        for def in &workspace.defs {
+            out.push_str(&json!({"def": def_value(def)}).to_string());
+            out.push('\n');
+        }
+        out
+    })
+}
+
+/// How many brackets deep `line` nests, outside its strings.
+fn nesting(line: &str) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    let (mut quoted, mut escaped) = (false, false);
+    for byte in line.bytes() {
+        if quoted {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => quoted = true,
+            b'{' | b'[' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// The value one line holds, as deep as [`MOST_NESTED`] lets its code nest.
 fn parse(line: &str) -> Result<Value, String> {
+    let depth = nesting(line);
+    if depth > MOST_NESTED {
+        return Err(format!("nested {depth} deep, more than {MOST_NESTED}"));
+    }
+    // The reader's own limit is a tenth of that; the check above stands in.
     let mut deserializer = serde_json::Deserializer::from_str(line);
     deserializer.disable_recursion_limit();
     let mut values = deserializer.into_iter::<Value>();
@@ -53,6 +110,10 @@ fn parse(line: &str) -> Result<Value, String> {
 
 /// The workspace a file's `text` holds, or why it holds none.
 pub fn read(text: &str) -> Result<Workspace, String> {
+    with_room(|| read_lines(text))
+}
+
+fn read_lines(text: &str) -> Result<Workspace, String> {
     let mut lines = text
         .lines()
         .enumerate()

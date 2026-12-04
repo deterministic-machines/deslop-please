@@ -341,9 +341,10 @@ for each file and one for each def, in order:
 
 A def, a file, a type and a node are objects with the fields this document
 names; `in` and `type` are spelled so. A type's `args` and a node's
-`children` are arrays of the same objects, nested as deep as the code is,
-so a reader sets no limit on how deep a line nests. A field that is empty,
-false or absent is left out. Unknown optional type forms, qualifier values,
+`children` are arrays of the same objects, nested as deep as the code is.
+A line nests at most 8,192 brackets deep, which is code about four thousand
+deep; a reader refuses a deeper one. A field that is empty, false or absent
+is left out. Unknown optional type forms, qualifier values,
 passing modes and representations give no information. The IR is well
 formed when each
 def's symbol is its own, every `in`, `of` and file's `module` names a def of
