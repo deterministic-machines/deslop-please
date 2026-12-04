@@ -10,11 +10,20 @@ An opinionated linter to remove sloppy code. It follows [*A Philosophy of Softwa
 **deep** modules, **narrow** interfaces. 
 
 
+### Install
+
+Bash:
+```bash
+curl -fsSL https://raw.githubusercontent.com/deterministic-machines/deslop-please/main/install.sh | sh
+```
+
+Cargo:
 ```bash
 cargo install deslop-please
-# or, without Rust, a prebuilt binary for Linux or Apple Silicon:
-curl -fsSL https://raw.githubusercontent.com/deterministic-machines/deslop-please/main/install.sh | sh
-# or with Nix:
+```
+
+Nix:
+```bash
 nix run github:deterministic-machines/deslop-please
 ```
 
