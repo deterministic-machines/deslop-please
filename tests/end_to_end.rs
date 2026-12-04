@@ -568,6 +568,50 @@ fn a_long_file_and_a_wide_directory_are_reported_until_they_are_split() {
         keys(&workspace),
         ["long-file src/kinds.rs", "wide-directory src/socket/"]
     );
+
+    let ignored = run(&workspace, &["--ignore=wide-directory"]);
+    assert_eq!(ignored.code, Some(1));
+    assert!(ignored.stdout.contains("error[long-file]"));
+    assert!(!ignored.stdout.contains("error[wide-directory]"));
+
+    let json = run(&workspace, &["--ignore", "wide-directory", "--json"]);
+    assert_eq!(json.code, Some(1));
+    let value: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+    assert_eq!(value["count"], 1);
+    assert_eq!(value["diagnostics"][0]["lint"], "long-file");
+
+    let sarif = run(
+        &workspace,
+        &["--ignore", "wide-directory,long-file", "--sarif"],
+    );
+    assert_eq!(sarif.code, Some(0));
+    let value: serde_json::Value = serde_json::from_str(&sarif.stdout).unwrap();
+    assert_eq!(value["runs"][0]["results"], serde_json::json!([]));
+
+    let ignored_both = run(
+        &workspace,
+        &["--ignore", "wide-directory", "--ignore", "long-file"],
+    );
+    assert_eq!(ignored_both.code, Some(0));
+    assert_eq!(ignored_both.stdout.trim(), format!("{TOOL}: ok"));
+    assert_eq!(
+        configured_keys(&workspace, &["--ignore", "wide-directory"]),
+        ["long-file src/kinds.rs"]
+    );
+
+    let allow = workspace.with_extension("allow");
+    std::fs::write(&allow, "wide-directory src/no-longer-present/\n").unwrap();
+    let allowed = run(
+        &workspace,
+        &[
+            "--allow",
+            allow.to_str().unwrap(),
+            "--ignore",
+            "wide-directory,long-file",
+        ],
+    );
+    assert_eq!(allowed.code, Some(0));
+    assert_eq!(allowed.stdout.trim(), format!("{TOOL}: ok"));
 }
 
 #[test]

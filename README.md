@@ -62,6 +62,16 @@ deslop-please --update-allow .deslop-please.allow
 deslop-please --allow .deslop-please.allow 
 ```
 
+To ignore every result from a lint, name it with `--ignore`:
+
+```bash
+deslop-please --ignore wide-directory
+deslop-please --ignore wide-directory,long-file
+```
+
+You can also repeat `--ignore`. Ignored results are left out of text, JSON,
+SARIF, and `--update-allow` output, and do not affect the exit status.
+
 ### Add to your `AGENTS.md`
 
 ```markdown
