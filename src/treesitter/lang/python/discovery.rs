@@ -9,7 +9,7 @@ use ignore::WalkBuilder;
 use toml::Value;
 
 use crate::Error;
-use crate::model::NodeKind;
+use crate::tree::NodeKind;
 use crate::treesitter::lang::{
     DiscoveredFile, Language, WorkspaceLayout, matches_any_exclude, matches_any_glob,
 };
@@ -367,7 +367,7 @@ fn relative_path(base: &Path, path: &Path) -> String {
 
 /// The module node a workspace-relative path resolved to, if any.
 #[cfg(test)]
-fn module_of(layout: &WorkspaceLayout, path: &str) -> crate::model::NodeId {
+fn module_of(layout: &WorkspaceLayout, path: &str) -> crate::tree::NodeId {
     *layout
         .file_to_module
         .get(path)

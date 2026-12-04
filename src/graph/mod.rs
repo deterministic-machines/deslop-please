@@ -13,7 +13,7 @@ mod components;
 
 pub use components::circles;
 
-use crate::model::{ItemId, ItemKind, Model, NodeId, Reference, Wrapper};
+use crate::analysis::{ItemId, ItemKind, NodeId, Program, Reference, Wrapper};
 
 pub struct Graph {
     /// By [`ThingId`].
@@ -44,7 +44,7 @@ pub struct Thing {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Use {
-    /// The reference, by its place in the model's.
+    /// The reference, by its place in the program's.
     pub reference: usize,
     /// The thing whose code holds the reference: the function, type,
     /// field or constant it is in, or that one's type.
@@ -59,9 +59,9 @@ pub struct Use {
 }
 
 impl Graph {
-    pub fn new(model: &Model) -> Graph {
-        let (things, thing_of) = things(model);
-        let uses = uses(model, &thing_of);
+    pub fn new(program: &Program) -> Graph {
+        let (things, thing_of) = things(program);
+        let uses = uses(program, &thing_of);
         let mut knows: Vec<Vec<usize>> = vec![Vec::new(); things.len()];
         for usage in &uses {
             if let (Some(user), Some(used)) = (usage.user, thing_of[usage.item.index()])
@@ -92,24 +92,26 @@ impl Graph {
 
 /// Each thing, and the thing each item is part of: the item at the top of its
 /// chain of parents, if that is a non-test type, function or constant.
-fn things(model: &Model) -> (Vec<Thing>, Vec<Option<ThingId>>) {
-    let tree = &model.tree;
+fn things(program: &Program) -> (Vec<Thing>, Vec<Option<ThingId>>) {
+    let tree = &program.tree;
     let counted = |id: ItemId| {
-        let item = &model.items[id.index()];
+        let item = &program.items[id.index()];
         item.kind != ItemKind::Module
             && !tree.is_test(item.owner)
-            && item.file.is_none_or(|file| !model.files[file.index()].test)
+            && item
+                .file
+                .is_none_or(|file| !program.files[file.index()].test)
     };
     let mut things = Vec::new();
-    let mut of_root: Vec<Option<ThingId>> = vec![None; model.items.len()];
-    let mut thing_of = vec![None; model.items.len()];
+    let mut of_root: Vec<Option<ThingId>> = vec![None; program.items.len()];
+    let mut thing_of = vec![None; program.items.len()];
     for (index, part) in thing_of.iter_mut().enumerate() {
         let id = ItemId::new(index);
         let mut root = id;
-        while let Some(parent) = model.items[root.index()].parent {
+        while let Some(parent) = program.items[root.index()].parent {
             root = parent;
         }
-        let item = &model.items[root.index()];
+        let item = &program.items[root.index()];
         let is_thing = matches!(
             item.kind,
             ItemKind::Type | ItemKind::Function | ItemKind::Constant
@@ -130,16 +132,16 @@ fn things(model: &Model) -> (Vec<Thing>, Vec<Option<ThingId>>) {
 }
 
 /// The uses of non-test code, seen through wrappers.
-fn uses(model: &Model, thing_of: &[Option<ThingId>]) -> Vec<Use> {
-    let is_wrapper = |id: ItemId| model.wrappers.contains_key(&id);
+fn uses(program: &Program, thing_of: &[Option<ThingId>]) -> Vec<Use> {
+    let is_wrapper = |id: ItemId| program.wrappers.contains_key(&id);
     let mut uses = Vec::new();
-    for (index, reference) in model.references.iter().enumerate() {
+    for (index, reference) in program.references.iter().enumerate() {
         if reference.test || reference.holder.is_some_and(is_wrapper) {
             continue;
         }
         let user = reference.holder.and_then(|holder| thing_of[holder.index()]);
         let through = Some(reference.item).filter(|&item| is_wrapper(item));
-        for (item, copies) in behind(model, reference) {
+        for (item, copies) in behind(program, reference) {
             if thing_of[item.index()].is_some() {
                 uses.push(Use {
                     reference: index,
@@ -159,11 +161,11 @@ fn uses(model: &Model, thing_of: &[Option<ThingId>]) -> Vec<Use> {
 /// the fields it calls on: its callers call the function behind it and never
 /// see them. What an accessor lends is only read where the code that calls
 /// it only reads it.
-fn behind(model: &Model, reference: &Reference) -> Vec<(ItemId, bool)> {
+fn behind(program: &Program, reference: &Reference) -> Vec<(ItemId, bool)> {
     let mut used = Vec::new();
     let mut at = reference.item;
     loop {
-        match model.wrappers.get(&at) {
+        match program.wrappers.get(&at) {
             Some(Wrapper::Forwarder { target, fields }) => {
                 used.extend(fields.iter().map(|&field| (field, true)));
                 at = *target;
@@ -205,7 +207,7 @@ impl TangleId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::tests::Sample;
+    use crate::analysis::tests::Sample;
 
     #[test]
     fn a_method_written_anywhere_is_part_of_its_type_and_things_that_use_each_other_are_a_tangle() {
@@ -218,7 +220,7 @@ mod tests {
         let spawn = sample.member(tasks, a, "Tasks::spawn", ItemKind::Function);
         sample.refer(fire, tasks);
         sample.refer(spawn, timers);
-        let graph = Graph::new(&sample.model);
+        let graph = Graph::new(&sample.program);
         let of_fire = graph.thing_of[fire.index()].unwrap();
         assert_eq!(graph.things[of_fire.index()].item, timers);
         assert_eq!(graph.things[of_fire.index()].home, b);
@@ -247,14 +249,14 @@ mod tests {
             target: getter,
             fields: vec![field],
         };
-        sample.model.wrappers.insert(getter, accessor);
-        sample.model.wrappers.insert(forwarder, forwarding);
+        sample.program.wrappers.insert(getter, accessor);
+        sample.program.wrappers.insert(forwarder, forwarding);
         sample.refer(getter, items);
         sample.refer(forwarder, field);
         sample.refer(forwarder, getter);
         let report = sample.item(b, "report", ItemKind::Function);
         sample.refer(report, forwarder);
-        let graph = Graph::new(&sample.model);
+        let graph = Graph::new(&sample.program);
         let used: Vec<(ItemId, Option<ItemId>)> =
             graph.uses.iter().map(|u| (u.item, u.through)).collect();
         assert_eq!(used, [(field, Some(forwarder)), (items, Some(forwarder))]);

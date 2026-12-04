@@ -72,6 +72,17 @@ deslop-please --ignore wide-directory,long-file
 You can also repeat `--ignore`. Ignored results are left out of text, JSON,
 SARIF, and `--update-allow` output, and do not affect the exit status.
 
+### Bring your own frontend
+
+The lints read an IR of the workspace, not the source. Write it out instead
+of linting, or lint one another tool wrote; [docs/ir.md](docs/ir.md)
+describes it:
+
+```bash
+deslop-please --write-ir workspace.ir.jsonl
+deslop-please --from-ir workspace.ir.jsonl
+```
+
 ### Add to your `AGENTS.md`
 
 ```markdown

@@ -7,17 +7,19 @@
 use std::collections::BTreeMap;
 
 use super::{Diagnostic, Lint, Tie, circle_report, counted, in_scope, listed};
+use crate::analysis::{ItemKind, NodeId, NodeKind, Program, Tree};
 use crate::graph::circles;
-use crate::model::{ItemKind, Model, NodeId, NodeKind, Tree};
 
-pub fn check(model: &Model, scope: Option<NodeId>) -> Vec<Diagnostic> {
-    let tree = &model.tree;
+pub fn check(program: &Program, scope: Option<NodeId>) -> Vec<Diagnostic> {
+    let tree = &program.tree;
     // By parent, the ties between its children.
     let mut ties: BTreeMap<NodeId, BTreeMap<(NodeId, NodeId), Tie>> = BTreeMap::new();
-    for reference in model.references.iter().filter(|r| !r.test) {
-        let item = &model.items[reference.item.index()];
+    for reference in program.references.iter().filter(|r| !r.test) {
+        let item = &program.items[reference.item.index()];
         let test = tree.is_test(item.owner)
-            || item.file.is_some_and(|file| model.files[file.index()].test);
+            || item
+                .file
+                .is_some_and(|file| program.files[file.index()].test);
         if item.kind == ItemKind::Module || test {
             continue;
         }
@@ -26,7 +28,7 @@ pub fn check(model: &Model, scope: Option<NodeId>) -> Vec<Diagnostic> {
                 .or_default()
                 .entry((user, used))
                 .or_default()
-                .add(model, reference.item, reference, user);
+                .add(program, reference.item, reference, user);
         }
     }
     let mut diagnostics = Vec::new();
@@ -42,7 +44,7 @@ pub fn check(model: &Model, scope: Option<NodeId>) -> Vec<Diagnostic> {
         for circle in circles(&uses) {
             let members: Vec<NodeId> = circle.into_iter().map(|at| children[at]).collect();
             if members.iter().any(|&member| in_scope(tree, scope, member)) {
-                diagnostics.push(diagnostic(model, parent, &members, &ties));
+                diagnostics.push(diagnostic(program, parent, &members, &ties));
             }
         }
     }
@@ -64,12 +66,12 @@ fn siblings(tree: &Tree, a: NodeId, b: NodeId) -> Option<(NodeId, NodeId, NodeId
 }
 
 fn diagnostic(
-    model: &Model,
+    program: &Program,
     parent: NodeId,
     members: &[NodeId],
     ties: &BTreeMap<(NodeId, NodeId), Tie>,
 ) -> Diagnostic {
-    let tree = &model.tree;
+    let tree = &program.tree;
     let name = |module: NodeId| tree.node(module).name.clone();
     let mut names: Vec<String> = members.iter().map(|&member| name(member)).collect();
     names.sort();
@@ -80,7 +82,7 @@ fn diagnostic(
         .filter(|((user, used), _)| members.contains(user) && members.contains(used))
         .map(|(&(user, used), tie)| ((name(user), name(used)), tie))
         .collect();
-    let (location, ties, picture) = circle_report(model, "uses", "module", members.len(), inside);
+    let (location, ties, picture) = circle_report(program, "uses", "module", members.len(), inside);
     let mut notes = vec![format!("members: {}", listed(&names))];
     notes.extend(ties);
     Diagnostic {
@@ -100,11 +102,11 @@ fn diagnostic(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::tests::Sample;
     use crate::lint::{Location, Picture, Step};
-    use crate::model::tests::Sample;
 
     fn keys(sample: &Sample) -> Vec<String> {
-        check(&sample.model, None)
+        check(&sample.program, None)
             .into_iter()
             .map(|d| d.key)
             .collect()
@@ -121,7 +123,7 @@ mod tests {
         sample.refer(open, stream);
         assert_eq!(keys(&sample), Vec::<String>::new());
         sample.refer(check_limit, limit);
-        let diagnostics = check(&sample.model, None);
+        let diagnostics = check(&sample.program, None);
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].key, "p::kinds,p::socket");
         assert_eq!(

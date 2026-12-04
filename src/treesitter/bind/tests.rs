@@ -1,0 +1,690 @@
+//! What binding names, on small workspaces: inline modules, imports through
+//! re-exports, globs and namespaces, `impl` blocks, the types of locals,
+//! forwarders and accessors, the fields code only reads, and the fields
+//! that may escape.
+
+use std::path::Path;
+
+use crate::analysis::{ItemId, ItemKind, Program, Reference, Wrapper};
+use crate::configuration::Configuration;
+use crate::treesitter::lang::rust::RustFrontend;
+use crate::treesitter::lang::typescript::TypeScriptFrontend;
+use crate::treesitter::lang::{LanguageFrontend, TempWorkspace, WorkspaceLayout};
+
+fn write(root: &Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("a file is in a directory"))
+            .expect("create the directory");
+        std::fs::write(path, text).expect("write the file");
+    }
+}
+
+/// What the lints read of a workspace of `files`, read by `frontends`.
+fn program_with(files: &[(&str, &str)], frontends: &[&dyn LanguageFrontend]) -> Program {
+    let temp = TempWorkspace::new("bind");
+    let root = temp.path();
+    write(root, files);
+    let configuration = Configuration::default();
+    let mut layout = WorkspaceLayout::new(root.to_path_buf());
+    for frontend in frontends {
+        frontend
+            .discover(root, &configuration, &mut layout)
+            .expect("discovery succeeds");
+    }
+    let lowered = layout
+        .files
+        .iter()
+        .map(|file| {
+            let frontend = frontends
+                .iter()
+                .find(|frontend| frontend.language() == file.language)
+                .expect("a frontend reads the file");
+            let source = std::fs::read_to_string(&file.abs_path).expect("read source");
+            frontend.lower_file(file, &source, &configuration)
+        })
+        .collect();
+    crate::analysis::analyze(&super::bind(layout, lowered, frontends))
+}
+
+/// One crate, `p`, of `files` below its root.
+fn rust(files: &[(&str, &str)]) -> Program {
+    let mut all = vec![(
+        "Cargo.toml",
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+    )];
+    all.extend_from_slice(files);
+    program_with(&all, &[&RustFrontend])
+}
+
+fn item(program: &Program, name: &str) -> ItemId {
+    program
+        .items
+        .iter()
+        .position(|item| item.name == name)
+        .map(ItemId::new)
+        .unwrap_or_else(|| panic!("no item `{name}`"))
+}
+
+/// The member `name` of the type `parent`.
+fn member(program: &Program, parent: &str, name: &str) -> ItemId {
+    let parent = program
+        .items
+        .iter()
+        .position(|item| item.name == parent && item.kind == ItemKind::Type)
+        .map(ItemId::new)
+        .unwrap_or_else(|| panic!("no type `{parent}`"));
+    program
+        .items
+        .iter()
+        .position(|item| item.parent == Some(parent) && item.name.rsplit("::").next() == Some(name))
+        .map(ItemId::new)
+        .unwrap_or_else(|| panic!("no member `{name}`"))
+}
+
+/// The references written in the file at `path`, in the order written.
+fn written_in<'p>(program: &'p Program, path: &str) -> Vec<&'p Reference> {
+    program
+        .references
+        .iter()
+        .filter(|reference| program.files[reference.file.index()].path == path)
+        .collect()
+}
+
+/// The references to any of `items`, in the order written.
+fn to<'p>(program: &'p Program, items: &[ItemId]) -> Vec<&'p Reference> {
+    program
+        .references
+        .iter()
+        .filter(|reference| items.contains(&reference.item))
+        .collect()
+}
+
+#[test]
+fn inline_modules_are_registered_and_test_modules_marked() {
+    let program = rust(&[
+        ("src/lib.rs", "pub mod outer;\n"),
+        (
+            "src/outer.rs",
+            "pub struct Queue;\nmod tests {\n    mod helpers {\n        pub fn helper() {}\n    }\n}\n",
+        ),
+    ]);
+    let file = program
+        .files
+        .iter()
+        .find(|file| file.path == "src/outer.rs")
+        .expect("the file is read");
+    assert_eq!(file.lines, 6);
+    let outer = file.module;
+    let tests = program
+        .tree
+        .find_child_by_name(outer, "tests")
+        .expect("the tests module is registered");
+    assert!(
+        program.tree.node(tests).test,
+        "a `tests` module is test code"
+    );
+    let helpers = program
+        .tree
+        .find_child_by_name(tests, "helpers")
+        .expect("nested inline modules are registered");
+    assert!(program.tree.is_test(helpers), "test code is inherited");
+    let modules: Vec<_> = program
+        .items
+        .iter()
+        .filter(|item| item.kind == ItemKind::Module)
+        .filter_map(|item| item.module)
+        .collect();
+    assert!(modules.contains(&outer));
+    assert!(modules.contains(&tests));
+    assert_eq!(
+        program.items[item(&program, "helper").index()].owner,
+        helpers
+    );
+}
+
+#[test]
+fn reexport_chains_reach_the_original_definition() {
+    let program = rust(&[
+        ("src/lib.rs", "mod a;\nmod b;\nmod c;\n"),
+        ("src/a.rs", "pub struct Queue;\n"),
+        ("src/b.rs", "pub use crate::a::Queue as Q;\n"),
+        ("src/c.rs", "use crate::b::Q;\npub fn take(_q: Q) {}\n"),
+    ]);
+    let queue = item(&program, "Queue");
+    let items: Vec<ItemId> = written_in(&program, "src/c.rs")
+        .iter()
+        .map(|reference| reference.item)
+        .collect();
+    assert_eq!(items, [queue], "the re-exported name is the original");
+}
+
+#[test]
+fn glob_reexports_are_transparent() {
+    let program = rust(&[
+        ("src/lib.rs", "mod a;\nmod b;\nmod c;\n"),
+        ("src/a.rs", "pub struct Queue;\n"),
+        ("src/b.rs", "pub use crate::a::*;\n"),
+        ("src/c.rs", "use crate::b::*;\npub fn take(_q: Queue) {}\n"),
+    ]);
+    let items: Vec<ItemId> = written_in(&program, "src/c.rs")
+        .iter()
+        .map(|reference| reference.item)
+        .collect();
+    assert_eq!(items, [item(&program, "Queue")]);
+}
+
+#[test]
+fn namespace_imports_reach_the_exported_item() {
+    let program = rust(&[
+        ("src/lib.rs", "mod a;\nmod c;\n"),
+        ("src/a.rs", "pub struct Queue;\n"),
+        (
+            "src/c.rs",
+            "use crate::a as ns;\npub fn take(_q: ns::Queue, _s: String) {}\n",
+        ),
+    ]);
+    let items: Vec<ItemId> = written_in(&program, "src/c.rs")
+        .iter()
+        .map(|reference| reference.item)
+        .collect();
+    assert_eq!(
+        items,
+        [item(&program, "Queue")],
+        "a name outside the workspace names nothing"
+    );
+}
+
+#[test]
+fn impl_blocks_bind_methods_to_their_target_type() {
+    let program = rust(&[(
+        "src/lib.rs",
+        r#"
+use std::fmt::{self, Display};
+use std::sync::Arc;
+pub struct Queue;
+impl Queue {
+    pub fn push(&self) {}
+}
+impl Display for Queue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) }
+}
+pub fn handle(q: Option<Arc<Queue>>) {
+    q.push();
+}
+"#,
+    )]);
+    let queue = item(&program, "Queue");
+    let block = program
+        .items
+        .iter()
+        .find(|item| item.kind == ItemKind::Impl)
+        .expect("the inherent impl block exists");
+    assert_eq!(block.parent, Some(queue));
+    let push = item(&program, "Queue::push");
+    assert_eq!(program.items[push.index()].parent, Some(queue));
+    assert!(program.items[push.index()].takes_self);
+    let fmt = &program.items[item(&program, "<Queue as Display>::fmt").index()];
+    assert_eq!(fmt.parent, Some(queue));
+    assert!(fmt.trait_impl);
+    let handle = item(&program, "handle");
+    assert!(
+        to(&program, &[push])
+            .iter()
+            .any(|reference| reference.holder == Some(handle)),
+        "a call on a parameter of a wrapped type names the method"
+    );
+}
+
+#[test]
+fn local_types_follow_params_returns_calls_and_field_chains() {
+    let program = rust(&[(
+        "src/lib.rs",
+        r#"
+use std::sync::Arc;
+pub struct Queue { inner: Inner, q_items: Vec<u32> }
+pub struct Inner { items: Vec<u32> }
+fn make() -> Option<Arc<Queue>> { None }
+fn handle(q: Option<Arc<Queue>>) {
+    let made = make();
+    let inner = q.inner;
+    q.inner.items.push(1);
+    let _ = q.q_items;
+    made.q_items.push(2);
+    inner.items.push(3);
+}
+"#,
+    )]);
+    let inner_items = member(&program, "Inner", "items");
+    let queue_items = member(&program, "Queue", "q_items");
+    let found: Vec<(ItemId, bool)> = to(&program, &[inner_items, queue_items])
+        .iter()
+        .map(|reference| (reference.item, reference.copies))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (inner_items, false),
+            (queue_items, true),
+            (queue_items, false),
+            (inner_items, false),
+        ]
+    );
+}
+
+#[test]
+fn forwarders_resolve_targets_and_guard_cycles() {
+    let program = rust(&[(
+        "src/lib.rs",
+        "pub fn alpha() { beta() }\npub fn beta() { alpha() }\n",
+    )]);
+    let alpha = item(&program, "alpha");
+    let beta = item(&program, "beta");
+    assert_eq!(program.wrappers.len(), 1, "a cycle closes exactly once");
+    assert_eq!(
+        program.wrappers.get(&alpha),
+        Some(&Wrapper::Forwarder {
+            target: beta,
+            fields: Vec::new(),
+        })
+    );
+    assert!(!program.wrappers.contains_key(&beta));
+}
+
+#[test]
+fn forwarders_record_the_fields_of_self_they_call_on() {
+    let program = rust(&[(
+        "src/lib.rs",
+        r#"
+pub struct Inner;
+impl Inner { pub fn push(&self) {} }
+pub struct Queue { inner: Inner }
+impl Queue { pub fn push(&self) { self.inner.push() } }
+"#,
+    )]);
+    assert_eq!(
+        program.wrappers.get(&item(&program, "Queue::push")),
+        Some(&Wrapper::Forwarder {
+            target: item(&program, "Inner::push"),
+            fields: vec![member(&program, "Queue", "inner")],
+        })
+    );
+}
+
+#[test]
+fn accessors_classify_lent_copied_and_read_only_fields() {
+    let program = rust(&[(
+        "src/lib.rs",
+        r#"
+pub struct Item;
+pub struct Queue { items: Vec<Item>, count: u32, label: String }
+pub trait Counted { fn trait_method(&self) -> u32; }
+impl Queue {
+    pub fn get_items(&self) -> &[Item] { self.items.as_slice() }
+    pub fn set_count(&mut self, value: u32) { self.count = value; }
+    pub fn label_copy(&self) -> &str { &self.label }
+    pub fn computing(&self) -> u32 { self.items.len() as u32 + 1 }
+    pub fn mismatched(&self) -> bool { self.items.as_ref() }
+}
+impl Counted for Queue {
+    fn trait_method(&self) -> u32 { self.count }
+}
+pub fn outsider(q: Queue) {
+    let _ = q.get_items().clone();
+    q.get_items()[0];
+    let _ = q.label;
+}
+"#,
+    )]);
+    let items = member(&program, "Queue", "items");
+    let count = member(&program, "Queue", "count");
+    let label = member(&program, "Queue", "label");
+    let getter = item(&program, "Queue::get_items");
+    assert_eq!(
+        program.wrappers.get(&getter),
+        Some(&Wrapper::Accessor {
+            lent: vec![items],
+            copied: Vec::new(),
+            to_read: true,
+        })
+    );
+    assert_eq!(
+        program.wrappers.get(&item(&program, "Queue::set_count")),
+        Some(&Wrapper::Accessor {
+            lent: vec![count],
+            copied: Vec::new(),
+            to_read: false,
+        })
+    );
+    assert_eq!(
+        program.wrappers.get(&item(&program, "Queue::label_copy")),
+        Some(&Wrapper::Accessor {
+            lent: Vec::new(),
+            copied: vec![label],
+            to_read: true,
+        })
+    );
+    for rejected in [
+        "Queue::computing",
+        "<Queue as Counted>::trait_method",
+        "Queue::mismatched",
+    ] {
+        assert!(
+            !program.wrappers.contains_key(&item(&program, rejected)),
+            "`{rejected}` is no accessor"
+        );
+    }
+    let copies: Vec<bool> = to(&program, &[getter, label])
+        .iter()
+        .filter(|reference| reference.holder == Some(item(&program, "outsider")))
+        .map(|reference| reference.copies)
+        .collect();
+    assert_eq!(
+        copies,
+        [true, false, true],
+        "a read call of a lending getter, a call that works on what it lends, a read of a plain field"
+    );
+}
+
+#[test]
+fn shared_borrows_and_method_calls_copy_only_plain_fields() {
+    let program = rust(&[(
+        "src/lib.rs",
+        r#"
+pub struct Inner;
+pub struct Queue { count: u32, flag: bool, name: String, bytes: Vec<u8>, items: Vec<Inner>, inner: Inner, maybe: Option<u32> }
+pub fn outsider(q: Queue) {
+    let _ = &q.count;
+    let _ = &q.bytes;
+    let _ = &q.items;
+    let _ = &q.inner;
+    let _ = &q.name;
+    let _ = &q.maybe;
+    let _ = q.count.pow(2);
+    let _ = q.name.len();
+    let _ = q.bytes.len();
+    let _ = q.items.len();
+    let _ = q.flag.then_some(1);
+    let _ = q.maybe.is_some();
+}
+"#,
+    )]);
+    let fields: Vec<ItemId> = ["count", "flag", "name", "bytes", "items", "inner", "maybe"]
+        .iter()
+        .map(|name| member(&program, "Queue", name))
+        .collect();
+    let copies: Vec<bool> = to(&program, &fields)
+        .iter()
+        .map(|reference| reference.copies)
+        .collect();
+    assert_eq!(
+        copies,
+        [
+            true, true, false, false, true, true, true, false, false, false, true, false
+        ]
+    );
+}
+
+#[test]
+fn accessor_lent_plain_fields_decide_shared_borrow_and_method_call_copies() {
+    let program = rust(&[(
+        "src/lib.rs",
+        r#"
+pub struct Item;
+pub struct Queue { count: u32, name: String, items: Vec<Item> }
+impl Queue {
+    pub fn count_ref(&self) -> RwLockReadGuard<'_, u32> { self.count.read() }
+    pub fn name_ref(&self) -> RwLockReadGuard<'_, String> { self.name.read() }
+    pub fn items_ref(&self) -> &[Item] { self.items.as_ref() }
+}
+pub fn outsider(q: Queue) {
+    let _ = &q.count_ref();
+    let _ = q.count_ref().pow(2);
+    q.count_ref()[0];
+    let _ = &q.name_ref();
+    let _ = q.name_ref().len();
+    let _ = &q.items_ref();
+    let _ = q.items_ref().len();
+    let _ = q.items_ref().clone();
+}
+"#,
+    )]);
+    let getters: Vec<ItemId> = ["Queue::count_ref", "Queue::name_ref", "Queue::items_ref"]
+        .iter()
+        .map(|name| item(&program, name))
+        .collect();
+    for getter in &getters {
+        assert!(
+            matches!(
+                program.wrappers.get(getter),
+                Some(Wrapper::Accessor { to_read: true, .. })
+            ),
+            "`{}` is an accessor that lends to read",
+            program.items[getter.index()].name
+        );
+    }
+    let copies: Vec<bool> = to(&program, &getters)
+        .iter()
+        .map(|reference| reference.copies)
+        .collect();
+    assert_eq!(copies, [true, true, false, true, false, false, false, true]);
+}
+
+#[test]
+fn shared_borrow_accessors_copy_plain_fields_and_lend_non_plain_fields() {
+    let program = rust(&[(
+        "src/lib.rs",
+        r#"
+pub struct Item;
+pub struct Queue { bytes: Vec<u8>, items: Vec<Item> }
+impl Queue {
+    pub fn bytes_ref(&self) -> &Vec<u8> { &self.bytes }
+    pub fn items_ref(&self) -> &Vec<Item> { &self.items }
+}
+"#,
+    )]);
+    assert_eq!(
+        program.wrappers.get(&item(&program, "Queue::bytes_ref")),
+        Some(&Wrapper::Accessor {
+            lent: Vec::new(),
+            copied: vec![member(&program, "Queue", "bytes")],
+            to_read: true,
+        })
+    );
+    assert_eq!(
+        program.wrappers.get(&item(&program, "Queue::items_ref")),
+        Some(&Wrapper::Accessor {
+            lent: vec![member(&program, "Queue", "items")],
+            copied: Vec::new(),
+            to_read: true,
+        })
+    );
+}
+
+#[test]
+fn each_file_binds_its_imports_as_its_language_does() {
+    let program = program_with(
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod core;\nuse crate::core::Thing;\npub fn f(_t: Thing) {}\n",
+            ),
+            ("src/core.rs", "pub struct Thing;\n"),
+            ("package.json", r#"{"name":"web"}"#),
+            (
+                "web/a.ts",
+                "import { Thing } from './b';\nexport function f(t: Thing) {}\n",
+            ),
+            ("web/b.ts", "export class Thing {}\n"),
+        ],
+        &[&RustFrontend, &TypeScriptFrontend::new()],
+    );
+    let named = |path: &str| -> Vec<String> {
+        written_in(&program, path)
+            .iter()
+            .map(|reference| {
+                let item = &program.items[reference.item.index()];
+                let file = item
+                    .file
+                    .map(|file| program.files[file.index()].path.clone());
+                format!("{} {}", item.name, file.unwrap_or_default())
+            })
+            .collect()
+    };
+    assert_eq!(named("src/lib.rs"), ["Thing src/core.rs"]);
+    assert_eq!(named("web/a.ts"), ["Thing web/b.ts"]);
+}
+
+#[test]
+fn self_return_types_resolve_to_the_enclosing_type() {
+    let program = rust(&[(
+        "src/lib.rs",
+        r#"
+pub struct Stack { levels: Vec<u32> }
+impl Stack {
+    pub fn new() -> Self { todo!() }
+    pub fn maybe() -> Option<Self> { None }
+    pub fn via_self() { let s = Self::new(); s.levels.push(1); }
+}
+pub fn user() {
+    let s = Stack::new();
+    s.levels.push(1);
+    let m = Stack::maybe();
+    m.levels.push(2);
+}
+"#,
+    )]);
+    assert_eq!(
+        to(&program, &[member(&program, "Stack", "levels")]).len(),
+        3
+    );
+}
+
+#[test]
+fn type_aliases_expand_for_field_and_method_resolution() {
+    let program = rust(&[(
+        "src/lib.rs",
+        r#"
+pub struct SchedulingState;
+impl SchedulingState { pub fn state_here(&self) {} }
+pub type Scheduling = SchedulingState;
+pub type Scheduling2 = Scheduling;
+pub struct Thread { scheduling: Scheduling2 }
+impl Thread { pub fn state(&self) { self.scheduling.state_here() } }
+"#,
+    )]);
+    assert_eq!(
+        program.wrappers.get(&item(&program, "Thread::state")),
+        Some(&Wrapper::Forwarder {
+            target: item(&program, "SchedulingState::state_here"),
+            fields: vec![member(&program, "Thread", "scheduling")],
+        })
+    );
+}
+
+#[test]
+fn cross_crate_trait_impls_do_not_attach_to_foreign_types() {
+    let program = program_with(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"foreign\", \"local\"]\nresolver = \"3\"\n",
+            ),
+            (
+                "foreign/Cargo.toml",
+                "[package]\nname = \"foreign\"\nversion = \"0.1.0\"\n",
+            ),
+            ("foreign/src/lib.rs", "pub struct Entry;\n"),
+            (
+                "local/Cargo.toml",
+                "[package]\nname = \"local\"\nversion = \"0.1.0\"\n\n[dependencies]\nforeign = { path = \"../foreign\" }\n",
+            ),
+            (
+                "local/src/lib.rs",
+                "use foreign::Entry;\nimpl From<u32> for Entry {\n    fn from(_: u32) -> Self { Entry }\n}\n",
+            ),
+        ],
+        &[&RustFrontend],
+    );
+    let from = program
+        .items
+        .iter()
+        .find(|item| item.kind == ItemKind::Function && item.name.ends_with("from"))
+        .expect("the trait's method is an item");
+    assert_eq!(from.parent, None);
+    assert!(from.trait_impl);
+}
+
+#[test]
+fn child_module_imports_private_ancestor_types() {
+    let program = rust(&[
+        ("src/lib.rs", "mod socket;\n"),
+        ("src/socket/mod.rs", "mod options;\nstruct Socket;\n"),
+        (
+            "src/socket/options.rs",
+            "use crate::socket::Socket;\nimpl Socket {\n    fn flag(&self) {}\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        program.items[item(&program, "Socket::flag").index()].parent,
+        Some(item(&program, "Socket"))
+    );
+}
+
+#[test]
+fn transparent_methods_preserve_the_peeled_receiver_type() {
+    let program = rust(&[(
+        "src/lib.rs",
+        r#"
+pub struct Ends { top: u32 }
+pub struct Walk { ends: Option<Ends> }
+impl Walk {
+    pub fn next(&mut self) {
+        let e = self.ends.as_mut();
+        let _ = e.top;
+    }
+}
+"#,
+    )]);
+    assert_eq!(to(&program, &[member(&program, "Ends", "top")]).len(), 1);
+}
+
+#[test]
+fn escaping_fields_are_public_ones_and_ones_unplaced_code_may_reach() {
+    let program = rust(&[
+        ("src/lib.rs", "mod ring;\nmod other;\n"),
+        (
+            "src/ring.rs",
+            r#"
+pub struct Queue { pub pub_f: u32, extent: u32, limit: u32, owners: u32 }
+impl Queue {
+    pub fn get_owners(&self) -> u32 { self.owners }
+}
+fn outsider_same(unknown: Thing) {
+    let _ = unknown.extent;
+}
+"#,
+        ),
+        (
+            "src/other.rs",
+            r#"
+fn outsider_other(unknown: Thing) {
+    let _ = unknown.limit;
+    unknown.get_owners();
+}
+"#,
+        ),
+    ]);
+    let escapes = |name: &str| program.items[member(&program, "Queue", name).index()].may_escape;
+    assert!(escapes("pub_f"), "a public field");
+    assert!(
+        escapes("extent"),
+        "named by an access no def answers in its module"
+    );
+    assert!(!escapes("limit"), "named so only in another module");
+    assert!(escapes("owners"), "lent by a getter an unplaced call names");
+}

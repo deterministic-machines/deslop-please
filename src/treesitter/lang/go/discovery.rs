@@ -12,7 +12,7 @@ use ignore::WalkBuilder;
 
 use super::is_source_file;
 use crate::Error;
-use crate::model::NodeKind;
+use crate::tree::NodeKind;
 use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout};
 
 /// Directories never descended into, whatever `.gitignore` says.

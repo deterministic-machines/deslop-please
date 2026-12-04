@@ -19,8 +19,9 @@ pkg-fmt = "tgz"
 bin-dir = "{ bin }{ binary-ext }"
 
 [dependencies]
-# JSON/SARIF diagnostic output and JS/TS manifest parsing (`package.json`, `tsconfig.json`).
-serde_json = "1.0.154"
+# JSON/SARIF diagnostic output, JS/TS manifest parsing (`package.json`,
+# `tsconfig.json`), and the IR file, whose code nests as deep as its source.
+serde_json = { version = "1.0.154", features = ["unbounded_depth"] }
 
 # Manifest parsing, parallel Tree-sitter extraction, `.gitignore`-respecting
 # walks, `tsconfig` path resolution, and language grammars.

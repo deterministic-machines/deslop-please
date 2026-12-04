@@ -14,8 +14,8 @@ use tree_sitter::{Node, Parser};
 
 use crate::Error;
 use crate::configuration::Configuration;
-use crate::model::NodeId;
-use crate::model::NodeKind;
+use crate::tree::NodeId;
+use crate::tree::NodeKind;
 use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout};
 
 use super::cfg::{self, CfgContext};
@@ -444,9 +444,13 @@ fn package_modules(
     spec: &PackageSpec,
     configuration: &Configuration,
 ) {
-    let package = layout
-        .tree
-        .child(layout.tree.root(), NodeKind::Package, &spec.crate_name);
+    let top = layout.tree.root();
+    let package = layout.tree.child_with_lang(
+        top,
+        NodeKind::Package,
+        &spec.crate_name,
+        Some(Language::Rust),
+    );
     layout.package_names.insert(spec.name.clone(), package);
     layout
         .package_names

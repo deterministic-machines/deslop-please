@@ -2,11 +2,14 @@
 //! workspaces: enforces deep modules and narrow interfaces.
 
 mod allow;
+mod analysis;
 mod configuration;
 mod format;
 mod graph;
+mod ir;
+mod language;
 mod lint;
-mod model;
+mod tree;
 mod treesitter;
 
 use std::fmt;
@@ -15,8 +18,8 @@ use std::process::ExitCode;
 
 use allow::AllowList;
 use configuration::Configuration;
+use language::Language;
 use lint::Lint;
-use model::Language;
 
 pub const TOOL: &str = env!("CARGO_BIN_NAME");
 
@@ -52,6 +55,10 @@ struct Options {
     /// Lint classes to leave out of the results.
     ignored_lints: Vec<Lint>,
     configuration: Configuration,
+    /// Write the workspace's IR here instead of linting it.
+    write_ir: Option<PathBuf>,
+    /// Lint the IR this file holds instead of reading a workspace.
+    from_ir: Option<PathBuf>,
 }
 
 fn usage() -> String {
@@ -61,7 +68,7 @@ usage: {TOOL} [crate_or_mod] [--allow <path>] [--update-allow <path>]
        [--ignore <lint>]
        [--lang <rust|typescript|go|python>] [--target <triple>]
        [-F, --features <features>] [--all-features] [--no-default-features]
-       [--json | --sarif]
+       [--json | --sarif] [--write-ir <path> | --from-ir <path>]
 
 Runs the lints (module-cycle, tangle, field-leak, shallow-module,
 wide-directory, long-file, time-in-test) on the Rust, TypeScript/JavaScript,
@@ -79,6 +86,10 @@ options:
                                reads every language found
   --json                       write diagnostics as JSON to stdout
   --sarif                      write diagnostics as SARIF 2.1.0 to stdout
+  --write-ir <path>            write the workspace's IR to <path> (see
+                               docs/ir.md) instead of linting it
+  --from-ir <path>             lint the IR in <path> instead of reading the
+                               workspace
   -V, --version                print the version and exit
   -h, --help                   print this help and exit
 
@@ -100,7 +111,7 @@ A flag's value is the next word, or follows `=`: `--target=<triple>`.
 }
 
 /// The flags, and whether each takes a value. `-F` is `--features`.
-const FLAGS: [(&str, bool); 10] = [
+const FLAGS: [(&str, bool); 12] = [
     ("--allow", true),
     ("--update-allow", true),
     ("--ignore", true),
@@ -111,6 +122,8 @@ const FLAGS: [(&str, bool); 10] = [
     ("--no-default-features", false),
     ("--json", false),
     ("--sarif", false),
+    ("--write-ir", true),
+    ("--from-ir", true),
 ];
 
 /// Reads the command line as cargo reads its own: a flag's value is the next
@@ -126,6 +139,8 @@ fn parse_arguments(arguments: &[String]) -> Result<Options, String> {
         languages: Vec::new(),
         ignored_lints: Vec::new(),
         configuration: Configuration::default(),
+        write_ir: None,
+        from_ir: None,
     };
     let mut given = Vec::new();
     let mut words = arguments.iter().map(String::as_str).peekable();
@@ -216,8 +231,33 @@ fn parse_arguments(arguments: &[String]) -> Result<Options, String> {
                 }
                 options.format = OutputFormat::Sarif;
             }
+            "--write-ir" | "--from-ir" => {
+                if value.is_empty() {
+                    return Err(format!("'{flag}' needs a path"));
+                }
+                let path = Some(PathBuf::from(value));
+                if flag == "--write-ir" {
+                    options.write_ir = path;
+                } else {
+                    options.from_ir = path;
+                }
+            }
             _ => unreachable!("{flag} has no meaning"),
         }
+    }
+    if options.write_ir.is_some() && options.from_ir.is_some() {
+        return Err("'--write-ir' and '--from-ir' cannot be given together".to_owned());
+    }
+    // An IR file is read as written: what reads a workspace has no say in it.
+    if options.from_ir.is_some()
+        && let Some(flag) = given.iter().find(|flag| {
+            matches!(
+                **flag,
+                "--lang" | "--target" | "--features" | "--all-features" | "--no-default-features"
+            )
+        })
+    {
+        return Err(format!("'--from-ir' and '{flag}' cannot be given together"));
     }
     if options.allow.is_some() && options.update_allow.is_some() {
         return Err("'--allow' and '--update-allow' cannot be given together".to_owned());
@@ -283,18 +323,53 @@ fn main() -> ExitCode {
     }
 }
 
+/// The IR the file at `path` holds, when it is one this reader takes.
+fn read_ir(path: &std::path::Path) -> Result<ir::Workspace, Error> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
+    let workspace = ir::read(&text).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
+    let problems = ir::validate(&workspace);
+    if let Some(first) = problems.first() {
+        return Err(Error::new(format!(
+            "{}: {first}{}",
+            path.display(),
+            match problems.len() {
+                1 => String::new(),
+                more => format!(" (and {} more problems)", more - 1),
+            }
+        )));
+    }
+    Ok(workspace)
+}
+
 fn run(options: Options) -> Result<bool, Error> {
     let directory = std::env::current_dir()
         .map_err(|e| Error::new(format!("cannot read current directory: {e}")))?;
-    let model = treesitter::build(&directory, &options.configuration, &options.languages)?;
+    if let Some(path) = &options.write_ir {
+        let workspace = treesitter::ir(&directory, &options.configuration, &options.languages)?;
+        std::fs::write(path, ir::write(&workspace))
+            .map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?;
+        eprintln!(
+            "{TOOL}: wrote the IR of {} files and {} defs to {}",
+            workspace.files.len(),
+            workspace.defs.len(),
+            path.display()
+        );
+        return Ok(true);
+    }
+    let workspace = match &options.from_ir {
+        Some(path) => read_ir(path)?,
+        None => treesitter::ir(&directory, &options.configuration, &options.languages)?,
+    };
+    let program = analysis::analyze(&workspace);
     let scope = match &options.scope {
         Some(query) => Some(
-            lint::resolve_node(&model, query)
+            lint::resolve_node(&program, query)
                 .ok_or_else(|| Error::new(format!("{query}: no such crate or module")))?,
         ),
         None => None,
     };
-    let mut all = lint::check(&model, scope);
+    let mut all = lint::check(&program, scope);
     all.retain(|diagnostic| !options.ignored_lints.contains(&diagnostic.lint));
 
     if let Some(path) = options.update_allow {
