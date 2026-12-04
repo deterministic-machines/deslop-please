@@ -16,7 +16,7 @@ use crate::Error;
 use crate::configuration::Configuration;
 use crate::tree::NodeId;
 use crate::tree::NodeKind;
-use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout};
+use crate::treesitter::lang::{DiscoveredFile, Language, ModuleDeclaration, WorkspaceLayout};
 
 use super::cfg::{self, CfgContext};
 
@@ -551,7 +551,14 @@ impl Walker<'_> {
             language: Language::Rust,
             is_test: test_context,
         });
-        self.walk_scope(tree.root_node(), module, scope, base, test_context, &source);
+        self.walk_scope(
+            tree.root_node(),
+            module,
+            scope,
+            base,
+            test_context,
+            (&relative, &source),
+        );
     }
 
     fn walk_scope(
@@ -561,8 +568,9 @@ impl Walker<'_> {
         directory: PathBuf,
         base: PathBuf,
         test_context: bool,
-        source: &str,
+        file: (&str, &str),
     ) {
+        let (relative, source) = file;
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             if child.kind() != "mod_item" {
@@ -573,12 +581,20 @@ impl Walker<'_> {
             if !cfg.built() {
                 continue;
             }
-            let Some(name) = child
-                .child_by_field_name("name")
-                .and_then(|name| name.utf8_text(source.as_bytes()).ok())
-            else {
+            let Some(token) = child.child_by_field_name("name") else {
                 continue;
             };
+            let Ok(name) = token.utf8_text(source.as_bytes()) else {
+                continue;
+            };
+            let declaration = (!token.is_missing()).then(|| {
+                let point = token.start_position();
+                ModuleDeclaration {
+                    file: relative.to_owned(),
+                    line: point.row as u32 + 1,
+                    column: point.column as u32 + 1,
+                }
+            });
             let only_for_tests = cfg::implies_test_attrs(&attributes);
             let built_normal = cfg.built() && !only_for_tests && !test_context;
             let built_test = cfg.test;
@@ -593,14 +609,14 @@ impl Walker<'_> {
                     let built_normal = cfg.built() && !inner_test && !test_context;
                     let built_test = cfg.test && inner_cfg.test;
                     let inner = self.layout.tree.child(module, NodeKind::Module, name);
-                    self.record(inner, built_normal, built_test);
+                    self.record(inner, built_normal, built_test, declaration);
                     self.walk_scope(
                         body,
                         inner,
                         directory.join(name),
                         base.join(name),
                         test_context || inner_test,
-                        source,
+                        file,
                     );
                 }
                 None => {
@@ -618,7 +634,7 @@ impl Walker<'_> {
                         continue;
                     };
                     let inner = self.layout.tree.child(module, NodeKind::Module, name);
-                    self.record(inner, built_normal, built_test);
+                    self.record(inner, built_normal, built_test, declaration);
                     let scope = module_directory(&candidate, false);
                     let file_base = candidate.parent().unwrap_or(&base).to_path_buf();
                     self.walk_file(candidate, inner, scope, file_base, test_context);
@@ -627,10 +643,21 @@ impl Walker<'_> {
         }
     }
 
-    fn record(&mut self, module: NodeId, normal: bool, test: bool) {
+    fn record(
+        &mut self,
+        module: NodeId,
+        normal: bool,
+        test: bool,
+        declaration: Option<ModuleDeclaration>,
+    ) {
         let flags = self.flags.entry(module).or_default();
         flags.normal |= normal;
         flags.test |= test;
+        self.layout
+            .module_declarations
+            .entry(module)
+            .and_modify(|location| *location = None)
+            .or_insert(declaration);
     }
 
     fn finish(&mut self) {

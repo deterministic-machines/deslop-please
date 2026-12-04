@@ -33,6 +33,7 @@ use crate::treesitter::lowered::{Decl, Import, ImportKind, InlineModule, Lowered
 
 use super::cfg::{self, CfgContext};
 use super::discovery::is_test_module;
+use types::path_token;
 
 thread_local! {
     static PARSER: RefCell<tree_sitter::Parser> = RefCell::new({
@@ -69,6 +70,7 @@ pub(crate) fn lower(file: &DiscoveredFile, source: &str, configuration: &Configu
         locals: HashSet::new(),
         offset: 0,
         line_offset: 0,
+        column_offset: 0,
         in_macro: false,
         dry: false,
     };
@@ -92,9 +94,10 @@ struct Lowerer<'s> {
     /// What the def being lowered calls its locals: its parameters, and
     /// every name a pattern in it binds, wherever in it.
     locals: HashSet<String>,
-    /// Byte offset and rows of the text being read: a macro's arguments.
+    /// Where the text being parsed starts in the file.
     offset: usize,
     line_offset: u32,
+    column_offset: usize,
     /// Reading a macro's arguments: nothing there is an item or an import.
     in_macro: bool,
     /// Lowering a value for a binding, not for the body: nothing found is
@@ -128,6 +131,31 @@ impl Lowerer<'_> {
         (node.start_position().row as u32)
             .saturating_add(1)
             .saturating_add(self.line_offset)
+    }
+
+    fn column(&self, node: Node<'_>) -> Option<u32> {
+        if node.is_missing() {
+            return None;
+        }
+        let start = node.start_position();
+        let offset = if start.row == 0 {
+            self.column_offset
+        } else {
+            0
+        };
+        u32::try_from(start.column + offset + 1).ok()
+    }
+
+    fn named_node(
+        &self,
+        kind: Kind,
+        syntax: Node<'_>,
+        token: Option<Node<'_>>,
+        name: &str,
+    ) -> ir::Node {
+        let mut node = ir::Node::named(kind, self.line(token.unwrap_or(syntax)), name);
+        node.column = token.and_then(|token| self.column(token));
+        node
     }
 
     fn bytes(&self) -> &[u8] {
@@ -245,7 +273,8 @@ impl Lowerer<'_> {
     /// The def `node` writes, under `parent`: its index among the file's.
     fn decl(&mut self, node: Node<'_>, parent: Option<usize>) -> Option<usize> {
         let kind = def_kind(node.kind())?;
-        let name = match node.child_by_field_name("name") {
+        let token = node.child_by_field_name("name");
+        let name = match token {
             Some(name) => self.text(name).to_owned(),
             None if kind == DefKind::Impl => String::new(),
             None => return None,
@@ -253,7 +282,8 @@ impl Lowerer<'_> {
         let test = self.at.test || self.marked_test(node, None);
         let mut def = ir::Def::new(String::new(), kind, name.clone());
         def.file = Some(self.out.path.clone());
-        def.line = self.line(node);
+        def.line = self.line(token.unwrap_or(node));
+        def.column = token.and_then(|token| self.column(token));
         def.test = test;
         def.exported = kind == DefKind::Variant || has_visibility(node);
         def.annotations = self.annotations(node);
@@ -559,7 +589,7 @@ impl Lowerer<'_> {
         let line = self.line(attribute);
         let path = attribute.named_child(0);
         let name = path.map(|path| self.text(path)).unwrap_or_default();
-        let mut callee = ir::Node::named(Kind::Name, line, name);
+        let mut callee = self.named_node(Kind::Name, attribute, path.and_then(path_token), name);
         if path.is_some_and(|path| path.kind() == "scoped_identifier") {
             callee.symbol = ask();
         }

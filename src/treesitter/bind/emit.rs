@@ -389,6 +389,11 @@ impl Binder {
                             _ => Some(ir::Node::new(Kind::Block, line).with(bodies)),
                         };
                     }
+                    if let Some(Some(at)) = self.layout.module_declarations.get(&module) {
+                        def.file = Some(at.file.clone());
+                        def.line = at.line;
+                        def.column = Some(at.column);
+                    }
                     def
                 }
                 (None, Some(mut def)) => {

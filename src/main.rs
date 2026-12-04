@@ -9,6 +9,7 @@ mod graph;
 mod ir;
 mod language;
 mod lint;
+mod scip;
 mod tree;
 mod treesitter;
 
@@ -59,6 +60,8 @@ struct Options {
     write_ir: Option<PathBuf>,
     /// Lint the IR this file holds instead of reading a workspace.
     from_ir: Option<PathBuf>,
+    /// Fill Rust symbols from this SCIP index.
+    symbols: Option<PathBuf>,
 }
 
 fn usage() -> String {
@@ -69,6 +72,7 @@ usage: {TOOL} [crate_or_mod] [--allow <path>] [--update-allow <path>]
        [--lang <rust|typescript|go|python>] [--target <triple>]
        [-F, --features <features>] [--all-features] [--no-default-features]
        [--json | --sarif] [--write-ir <path> | --from-ir <path>]
+       [--symbols <index.scip>]
 
 Runs the lints (module-cycle, tangle, field-leak, shallow-module,
 wide-directory, long-file, time-in-test) on the Rust, TypeScript/JavaScript,
@@ -90,6 +94,7 @@ options:
                                docs/ir.md) instead of linting it
   --from-ir <path>             lint the IR in <path> instead of reading the
                                workspace
+  --symbols <index.scip>       fill Rust symbols in the IR from a SCIP index
   -V, --version                print the version and exit
   -h, --help                   print this help and exit
 
@@ -111,7 +116,7 @@ A flag's value is the next word, or follows `=`: `--target=<triple>`.
 }
 
 /// The flags, and whether each takes a value. `-F` is `--features`.
-const FLAGS: [(&str, bool); 12] = [
+const FLAGS: [(&str, bool); 13] = [
     ("--allow", true),
     ("--update-allow", true),
     ("--ignore", true),
@@ -124,6 +129,7 @@ const FLAGS: [(&str, bool); 12] = [
     ("--sarif", false),
     ("--write-ir", true),
     ("--from-ir", true),
+    ("--symbols", true),
 ];
 
 /// Reads the command line as cargo reads its own: a flag's value is the next
@@ -141,6 +147,7 @@ fn parse_arguments(arguments: &[String]) -> Result<Options, String> {
         configuration: Configuration::default(),
         write_ir: None,
         from_ir: None,
+        symbols: None,
     };
     let mut given = Vec::new();
     let mut words = arguments.iter().map(String::as_str).peekable();
@@ -231,15 +238,15 @@ fn parse_arguments(arguments: &[String]) -> Result<Options, String> {
                 }
                 options.format = OutputFormat::Sarif;
             }
-            "--write-ir" | "--from-ir" => {
+            "--write-ir" | "--from-ir" | "--symbols" => {
                 if value.is_empty() {
                     return Err(format!("'{flag}' needs a path"));
                 }
                 let path = Some(PathBuf::from(value));
-                if flag == "--write-ir" {
-                    options.write_ir = path;
-                } else {
-                    options.from_ir = path;
+                match flag {
+                    "--write-ir" => options.write_ir = path,
+                    "--from-ir" => options.from_ir = path,
+                    _ => options.symbols = path,
                 }
             }
             _ => unreachable!("{flag} has no meaning"),
@@ -345,8 +352,24 @@ fn read_ir(path: &std::path::Path) -> Result<ir::Workspace, Error> {
 fn run(options: Options) -> Result<bool, Error> {
     let directory = std::env::current_dir()
         .map_err(|e| Error::new(format!("cannot read current directory: {e}")))?;
+    let mut workspace = match &options.from_ir {
+        Some(path) => read_ir(path)?,
+        None => treesitter::ir(&directory, &options.configuration, &options.languages)?,
+    };
+    if let Some(path) = &options.symbols {
+        let bytes = std::fs::read(path)
+            .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
+        let index =
+            scip::read(&bytes).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
+        let counts = scip::fill(&mut workspace, &index).ok_or_else(|| {
+            Error::new(format!(
+                "{}: no SCIP documents match the workspace's Rust files",
+                path.display()
+            ))
+        })?;
+        eprintln!("{TOOL}: {counts}");
+    }
     if let Some(path) = &options.write_ir {
-        let workspace = treesitter::ir(&directory, &options.configuration, &options.languages)?;
         std::fs::write(path, ir::write(&workspace))
             .map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?;
         eprintln!(
@@ -357,10 +380,6 @@ fn run(options: Options) -> Result<bool, Error> {
         );
         return Ok(true);
     }
-    let workspace = match &options.from_ir {
-        Some(path) => read_ir(path)?,
-        None => treesitter::ir(&directory, &options.configuration, &options.languages)?,
-    };
     let program = analysis::analyze(&workspace);
     let scope = match &options.scope {
         Some(query) => Some(
@@ -531,6 +550,19 @@ mod tests {
     }
 
     #[test]
+    fn the_lock_workspace_fills_the_same_symbols_after_an_ir_round_trip() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/symbols/locks");
+        let mut lowered =
+            treesitter::ir(&fixture, &Configuration::default(), &[Language::Rust]).unwrap();
+        let mut reopened = ir::read(&ir::write(&lowered)).unwrap();
+        let bytes = std::fs::read(fixture.join("index.scip")).unwrap();
+        let index = scip::read(&bytes).unwrap();
+        let counts = scip::fill(&mut lowered, &index).unwrap();
+        assert_eq!(scip::fill(&mut reopened, &index), Some(counts));
+        assert_eq!(reopened, lowered);
+    }
+
+    #[test]
     fn two_targets_are_an_error() {
         let two = [
             "--target",
@@ -566,6 +598,9 @@ mod tests {
             &["--json", "--update-allow", "a"],
             &["--sarif", "--update-allow", "a"],
             &["--sarif=true"],
+            &["--symbols"],
+            &["--symbols="],
+            &["--symbols", "a.scip", "--symbols=b.scip"],
             &["--release"],
             &["-p", "my-crate"],
             &["my-crate", "other-crate"],

@@ -184,6 +184,7 @@ fn def_value(def: &Def) -> Value {
     if def.line != 0 {
         map.insert("line".into(), json!(def.line));
     }
+    put_column(&mut map, def.column);
     put_flag(&mut map, "test", def.test);
     put_flag(&mut map, "exported", def.exported);
     if let Some(instances) = def.instances {
@@ -218,6 +219,7 @@ fn read_def(value: &Value) -> Result<Def, String> {
         of: string(value, "of"),
         file: string(value, "file"),
         line: number(value, "line"),
+        column: optional_number(value, "column"),
         language: string(value, "language"),
         test: flag(value, "test"),
         exported: flag(value, "exported"),
@@ -281,6 +283,7 @@ fn type_value(ty: &Type) -> Value {
     }
     put_list(&mut map, "args", ty.args.iter().map(type_value));
     map.insert("line".into(), json!(ty.line));
+    put_column(&mut map, ty.column);
     Value::Object(map)
 }
 
@@ -302,6 +305,7 @@ fn read_type(value: &Value) -> Result<Type, String> {
             .transpose()?,
         args: list(value, "args", read_type)?,
         line: number(value, "line"),
+        column: optional_number(value, "column"),
     })
 }
 
@@ -309,6 +313,7 @@ fn node_value(node: &Node) -> Value {
     let mut map = Map::new();
     map.insert("kind".into(), json!(node.kind.name()));
     map.insert("line".into(), json!(node.line));
+    put_column(&mut map, node.column);
     if let Some(name) = &node.name {
         map.insert("name".into(), json!(name));
     }
@@ -333,6 +338,7 @@ fn read_node(value: &Value) -> Result<Node, String> {
     Ok(Node {
         kind: Kind::parse(&string(value, "kind").unwrap_or_default()),
         line: number(value, "line"),
+        column: optional_number(value, "column"),
         name: string(value, "name"),
         symbol: string(value, "symbol"),
         ty: value.get("type").map(read_type).transpose()?,
@@ -351,6 +357,12 @@ fn put_flag(map: &mut Map<String, Value>, key: &str, set: bool) {
     }
 }
 
+fn put_column(map: &mut Map<String, Value>, column: Option<u32>) {
+    if let Some(column) = column {
+        map.insert("column".into(), json!(column));
+    }
+}
+
 fn put_list(map: &mut Map<String, Value>, key: &str, values: impl Iterator<Item = Value>) {
     let values: Vec<Value> = values.collect();
     if !values.is_empty() {
@@ -363,11 +375,14 @@ fn string(value: &Value, key: &str) -> Option<String> {
 }
 
 fn number(value: &Value, key: &str) -> u32 {
+    optional_number(value, key).unwrap_or(0)
+}
+
+fn optional_number(value: &Value, key: &str) -> Option<u32> {
     value
         .get(key)
         .and_then(Value::as_u64)
         .and_then(|number| u32::try_from(number).ok())
-        .unwrap_or(0)
 }
 
 fn flag(value: &Value, key: &str) -> bool {
