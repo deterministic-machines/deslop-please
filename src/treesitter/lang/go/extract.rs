@@ -15,7 +15,7 @@ use tree_sitter::{Node, Parser, Tree};
 
 use super::syntax::{Syntax, named_children, starts_uppercase};
 use crate::model::ItemKind;
-use crate::treesitter::lang::{DiscoveredFile, Language};
+use crate::treesitter::lang::{DiscoveredFile, Language, last_argument, written_zero};
 use crate::treesitter::query::{CompiledQuery, ScopeIndex, line_count, node_line};
 use crate::treesitter::summary::{
     AccessMode, AccessorCandidate, AccessorFieldOp, CalleeExpr, FileSummary, ForwardingCandidate,
@@ -201,6 +201,7 @@ impl<'a, 't> Extractor<'a, 't> {
             self_is_shared_ref: false,
             holds_nothing: false,
             is_test: self.file.is_test,
+            clock_paused: false,
             type_annotation: None,
             signature: None,
             making: None,
@@ -237,6 +238,8 @@ impl<'a, 't> Extractor<'a, 't> {
                 kind,
                 access,
                 is_test: self.file.is_test,
+                last_argument_zero: last_argument(node)
+                    .is_some_and(|argument| written_zero(self.syntax.text(argument))),
             },
         ));
     }

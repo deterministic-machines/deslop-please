@@ -38,6 +38,7 @@ pub fn draw(picture: &Picture, paint: &Paint) -> Vec<String> {
             length,
             most,
         } => bars(&[(label, *length, true)], *most, paint),
+        Picture::Calls { test, calls } => clock_calls(test, calls, paint),
     };
     lines
         .into_iter()
@@ -135,6 +136,26 @@ fn spread(
         ));
     }
     lines.extend(others.iter().map(|other| format!("  {other}")));
+    lines
+}
+
+/// The test, then an arm from it to each call of the clock, with how many
+/// times it makes it.
+fn clock_calls(test: &str, calls: &[(usize, String)], paint: &Paint) -> Vec<String> {
+    let digits = calls
+        .iter()
+        .map(|(count, _)| count.to_string().len())
+        .max()
+        .unwrap_or(0);
+    let mut lines = vec![test.to_owned()];
+    for (index, (count, call)) in calls.iter().enumerate() {
+        let arm = if index + 1 == calls.len() {
+            "┗━▶"
+        } else {
+            "┣━▶"
+        };
+        lines.push(format!("  {} {count:>digits$}  {call}", paint.error(arm)));
+    }
     lines
 }
 
@@ -258,6 +279,25 @@ mod tests {
                 "    shows  ███████│█████████████████████████████████⋯ 50",
                 "    hides  ███    │ 3",
                 "    Store  ███████│██ 9",
+            ]
+        );
+    }
+
+    #[test]
+    fn each_call_of_the_clock_hangs_off_the_test_with_how_many_times() {
+        let picture = Picture::Calls {
+            test: "p::tests::waits".into(),
+            calls: vec![
+                (12, "std::thread::sleep".into()),
+                (1, "std::time::Instant::now".into()),
+            ],
+        };
+        assert_eq!(
+            plain(&picture),
+            [
+                "    p::tests::waits",
+                "      ┣━▶ 12  std::thread::sleep",
+                "      ┗━▶  1  std::time::Instant::now",
             ]
         );
     }

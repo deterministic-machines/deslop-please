@@ -54,6 +54,7 @@ deslop-please --allow .deslop-please.allow
 -  Errors flagged by `deslop-please` must be fixed from first principles, don't do mechanical moves to hide them.
     - `module-cycle` & `tangle`: what is the indented layer of abstraction? Which module should be at which layer?
     - `field-leak` & `shallow-module`: Why we have these fields/functions at all? What are the patterns of use? Can they be hidden behind a narrow interface? Don't fix each leak one at a time, fix them holistically.
+    - `time-in-test`: what is the test waiting for? Wait for that itself, or pass the clock in and let the test set it.
     - Draw a diagram to help user understand the before and proposed after structure.
 ```
 
@@ -80,6 +81,12 @@ Deep modules hide the details from you and your agents, so you only need to care
 
 
 ![shallow-module: before, app calls 9 of the 15 functions of store; after, it calls new, load and summary, and the rest are hidden behind them](docs/shallow-module.svg)
+
+### time-in-test
+
+A test that sleeps or reads the clock is guessing at a timing the interface doesn't tell it.
+
+![time-in-test: before, the test drains starts its work and sleeps 100 ms, hoping the work is done; after, it joins the thread the work runs on and waits exactly as long as the work takes](docs/time-in-test.svg)
 
 ## License
 

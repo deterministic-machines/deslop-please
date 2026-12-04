@@ -144,6 +144,9 @@ pub struct ItemDecl {
     pub self_is_shared_ref: bool,
     pub holds_nothing: bool,
     pub is_test: bool,
+    /// A test whose runtime starts with its clock paused:
+    /// `#[tokio::test(start_paused = true)]`.
+    pub clock_paused: bool,
     /// Declared type for `Field` or `Constant`.
     pub type_annotation: Option<TypeExpr>,
     /// Signature for `Function`.
@@ -319,4 +322,7 @@ pub struct RawRef {
     pub kind: RawRefKind,
     pub access: AccessMode,
     pub is_test: bool,
+    /// What it names is called, and the call's last argument is written as
+    /// zero: `sleep(0)`, `setTimeout(done, 0)`, `Duration::ZERO`.
+    pub last_argument_zero: bool,
 }

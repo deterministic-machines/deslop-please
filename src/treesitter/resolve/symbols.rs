@@ -70,6 +70,7 @@ impl Resolver {
                     test: is_test,
                     lines: summary.lines,
                 },
+                benchmark: layout.benchmarks.contains(&summary.file_path),
                 discovered: found,
                 scopes,
                 decls: HashMap::new(),

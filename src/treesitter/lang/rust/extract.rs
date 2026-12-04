@@ -327,6 +327,17 @@ impl Extractor<'_> {
         name.is_some_and(is_test_module) || cfg::marks_test(&attributes, &self.context)
     }
 
+    /// Whether a test's attribute starts its runtime with the clock paused:
+    /// `#[tokio::test(start_paused = true)]`.
+    fn starts_paused(&self, node: Node<'_>) -> bool {
+        cfg::attributes_of(node, self.source.as_bytes())
+            .iter()
+            .filter(|attribute| attribute.is_test())
+            .filter_map(|attribute| attribute.args.as_deref())
+            .flat_map(|arguments| arguments.split(','))
+            .any(|argument| argument.split_whitespace().collect::<String>() == "start_paused=true")
+    }
+
     // --------------------------------------------------------------- scopes
 
     fn register_modules(&mut self, modules: &[Node<'_>]) {
@@ -412,6 +423,7 @@ impl Extractor<'_> {
                     item.takes_self = takes_self;
                     item.self_is_shared_ref = shared;
                     item.signature = Some(self.signature(node, &params));
+                    item.clock_paused = self.starts_paused(node);
                     item.trait_impl = item
                         .parent_decl
                         .is_some_and(|parent| self.summary.decls[parent.0 as usize].trait_impl);
@@ -499,6 +511,7 @@ impl Extractor<'_> {
             self_is_shared_ref: false,
             holds_nothing: false,
             is_test: self.scope.is_test_at(range.start),
+            clock_paused: false,
             type_annotation: None,
             signature: None,
             making: None,

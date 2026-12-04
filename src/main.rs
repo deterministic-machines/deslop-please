@@ -59,9 +59,9 @@ usage: {TOOL} [crate_or_mod] [--allow <path>] [--update-allow <path>]
        [-F, --features <features>] [--all-features] [--no-default-features]
        [--json | --sarif]
 
-Runs architectural lints (module-cycle, tangle, field-leak, shallow-module,
-wide-directory, long-file) on the Rust, TypeScript/JavaScript, Go and Python
-workspace.
+Runs the lints (module-cycle, tangle, field-leak, shallow-module,
+wide-directory, long-file, time-in-test) on the Rust, TypeScript/JavaScript,
+Go and Python workspace.
 
 options:
   <crate_or_mod>               check only one crate, package, or module

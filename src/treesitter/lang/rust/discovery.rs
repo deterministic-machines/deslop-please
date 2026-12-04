@@ -112,7 +112,17 @@ struct PackageSpec {
 /// One file a target compiles as a crate root.
 struct Root {
     path: PathBuf,
-    is_test: bool,
+    target: Target,
+}
+
+/// What a target is built for. A file that is the root of two targets is
+/// the first's of them.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Target {
+    Normal,
+    Test,
+    /// Test code whose work is to time what it runs.
+    Bench,
 }
 
 fn package_spec(directory: &Path, manifest: &Value) -> Option<PackageSpec> {
@@ -124,14 +134,14 @@ fn package_spec(directory: &Path, manifest: &Value) -> Option<PackageSpec> {
         .filter(|name| !name.is_empty())
         .map_or_else(|| name.replace('-', "_"), str::to_owned);
     let mut roots = Vec::new();
-    let mut add = |path: PathBuf, is_test: bool| add_root(&mut roots, path, is_test);
+    let mut add = |path: PathBuf, target: Target| add_root(&mut roots, path, target);
     // Library root.
     match lib.and_then(|lib| lib.get("path")).and_then(Value::as_str) {
-        Some(path) => add(directory.join(path), false),
+        Some(path) => add(directory.join(path), Target::Normal),
         None => {
             let default = directory.join("src/lib.rs");
             if lib.is_some() || default.is_file() {
-                add(default, false);
+                add(default, Target::Normal);
             }
         }
     }
@@ -140,17 +150,17 @@ fn package_spec(directory: &Path, manifest: &Value) -> Option<PackageSpec> {
         for bin in bins {
             let bin_name = bin.get("name").and_then(Value::as_str).unwrap_or(&name);
             match bin.get("path").and_then(Value::as_str) {
-                Some(path) => add(directory.join(path), false),
+                Some(path) => add(directory.join(path), Target::Normal),
                 None => {
                     if bin_name == name && directory.join("src/main.rs").is_file() {
-                        add(directory.join("src/main.rs"), false);
+                        add(directory.join("src/main.rs"), Target::Normal);
                     }
                     for candidate in [
                         directory.join(format!("src/bin/{bin_name}.rs")),
                         directory.join(format!("src/bin/{bin_name}/main.rs")),
                     ] {
                         if candidate.is_file() {
-                            add(candidate, false);
+                            add(candidate, Target::Normal);
                         }
                     }
                 }
@@ -159,10 +169,10 @@ fn package_spec(directory: &Path, manifest: &Value) -> Option<PackageSpec> {
     }
     let main = directory.join("src/main.rs");
     if main.is_file() {
-        add(main, false);
+        add(main, Target::Normal);
     }
     for candidate in bin_files(&directory.join("src/bin")) {
-        add(candidate, false);
+        add(candidate, Target::Normal);
     }
     // The build script, whose `#[path]` modules are part of the package too.
     match manifest
@@ -172,15 +182,15 @@ fn package_spec(directory: &Path, manifest: &Value) -> Option<PackageSpec> {
         Some(Value::Boolean(true)) => {
             let build = directory.join("build.rs");
             if build.is_file() {
-                add(build, false);
+                add(build, Target::Normal);
             }
         }
         Some(Value::Boolean(false)) => {}
-        Some(Value::String(path)) => add(directory.join(path), false),
+        Some(Value::String(path)) => add(directory.join(path), Target::Normal),
         _ => {
             let build = directory.join("build.rs");
             if build.is_file() {
-                add(build, false);
+                add(build, Target::Normal);
             }
         }
     }
@@ -188,24 +198,27 @@ fn package_spec(directory: &Path, manifest: &Value) -> Option<PackageSpec> {
     if let Some(examples) = manifest.get("example").and_then(Value::as_array) {
         for example in examples {
             if let Some(path) = example.get("path").and_then(Value::as_str) {
-                add(directory.join(path), false);
+                add(directory.join(path), Target::Normal);
             }
         }
     }
     for candidate in bin_files(&directory.join("examples")) {
-        add(candidate, false);
+        add(candidate, Target::Normal);
     }
     // Integration tests and benches, named by the manifest or found in `tests/` and `benches/`.
-    for (section, folder) in [("test", "tests"), ("bench", "benches")] {
+    for (section, folder, kind) in [
+        ("test", "tests", Target::Test),
+        ("bench", "benches", Target::Bench),
+    ] {
         if let Some(targets) = manifest.get(section).and_then(Value::as_array) {
             for target in targets {
                 if let Some(path) = target.get("path").and_then(Value::as_str) {
-                    add(directory.join(path), true);
+                    add(directory.join(path), kind);
                 }
             }
         }
         for candidate in bin_files(&directory.join(folder)) {
-            add(candidate, true);
+            add(candidate, kind);
         }
     }
     Some(PackageSpec {
@@ -216,15 +229,15 @@ fn package_spec(directory: &Path, manifest: &Value) -> Option<PackageSpec> {
     })
 }
 
-fn add_root(roots: &mut Vec<Root>, path: PathBuf, is_test: bool) {
+fn add_root(roots: &mut Vec<Root>, path: PathBuf, target: Target) {
     if !path.is_file() {
         return;
     }
     if let Some(existing) = roots.iter_mut().find(|root| root.path == path) {
-        existing.is_test &= is_test;
+        existing.target = existing.target.min(target);
         return;
     }
-    roots.push(Root { path, is_test });
+    roots.push(Root { path, target });
 }
 
 /// `dir/*.rs` and `dir/*/main.rs`, sorted.
@@ -450,7 +463,13 @@ fn package_modules(
         parser: parser(),
     };
     for target in &spec.roots {
+        let walked = walker.layout.files.len();
         walker.walk_root(target);
+        if target.target == Target::Bench {
+            let files = &walker.layout.files[walked..];
+            let paths = files.iter().map(|file| file.rel_path.clone());
+            walker.layout.benchmarks.extend(paths);
+        }
     }
     walker.finish();
 }
@@ -488,7 +507,7 @@ impl Walker<'_> {
             self.package,
             scope,
             base,
-            target.is_test,
+            target.target != Target::Normal,
         );
     }
 

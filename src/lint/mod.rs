@@ -1,8 +1,10 @@
 //! The lints. `module-cycle` reads which modules use which, by where code is
 //! written; `tangle`, `field-leak` and `shallow-module` read the graph of
 //! which things know which, wherever they are written; `wide-directory` and
-//! `long-file` read how the files are laid out.
+//! `long-file` read how the files are laid out; `time-in-test` reads which
+//! tests use the real clock.
 
+mod clocks;
 mod cycles;
 mod layout;
 mod leaks;
@@ -30,6 +32,7 @@ pub enum Lint {
     ShallowModule,
     WideDirectory,
     LongFile,
+    TimeInTest,
 }
 
 impl Lint {
@@ -41,6 +44,7 @@ impl Lint {
             Lint::ShallowModule => "shallow-module",
             Lint::WideDirectory => "wide-directory",
             Lint::LongFile => "long-file",
+            Lint::TimeInTest => "time-in-test",
         }
     }
 
@@ -52,6 +56,7 @@ impl Lint {
             "shallow-module" => Some(Lint::ShallowModule),
             "wide-directory" => Some(Lint::WideDirectory),
             "long-file" => Some(Lint::LongFile),
+            "time-in-test" => Some(Lint::TimeInTest),
             _ => None,
         }
     }
@@ -108,6 +113,12 @@ pub enum Picture {
         length: usize,
         most: usize,
     },
+    /// A test, and what it calls of the clock, with how many times, most
+    /// first.
+    Calls {
+        test: String,
+        calls: Vec<(usize, String)>,
+    },
 }
 
 /// A member of a circle, and its tie to the next one.
@@ -128,6 +139,7 @@ pub fn check(model: &Model, scope: Option<NodeId>) -> Vec<Diagnostic> {
     diagnostics.extend(leaks::check(model, &graph, scope));
     diagnostics.extend(shallow::check(model, &graph, scope));
     diagnostics.extend(layout::check(model, scope));
+    diagnostics.extend(clocks::check(model, scope));
     diagnostics.sort_by(|a, b| a.lint.cmp(&b.lint).then_with(|| a.key.cmp(&b.key)));
     diagnostics
 }

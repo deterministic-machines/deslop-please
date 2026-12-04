@@ -15,6 +15,7 @@ use super::syntax::{
     OVERWRITES, PASSES, is_expression, return_lends_to_write, return_points, unwrap_argument,
 };
 use super::{Extractor, Nodes, RefSite, parse_rust};
+use crate::treesitter::lang::{last_argument, written_zero};
 
 /// Standard Rust collection, Option, Result, and Iterator combinators whose
 /// single-argument closure receives the receiver's peeled inner/element type.
@@ -294,6 +295,7 @@ impl Extractor<'_> {
             kind: RawRefKind::Path(path),
             access,
             is_test: self.scope.is_test_at(at),
+            last_argument_zero: self.last_argument_zero(node),
         });
     }
 
@@ -321,7 +323,13 @@ impl Extractor<'_> {
             },
             access,
             is_test: self.scope.is_test_at(at),
+            last_argument_zero: self.last_argument_zero(node),
         });
+    }
+
+    /// Whether `callee` is called with a last argument written as zero.
+    fn last_argument_zero(&self, callee: Node<'_>) -> bool {
+        last_argument(callee).is_some_and(|argument| written_zero(self.text(argument)))
     }
 
     /// Record how a method's body reaches one of its own fields.

@@ -29,7 +29,8 @@ pub(super) enum ReceiverTarget {
 
 impl Resolver {
     /// Pass 3b: resolve every `RawRef` to a workspace item, using the local
-    /// types of the function that holds it.
+    /// types of the function that holds it, and keep the calls of the real
+    /// clock among those in test code that none answers.
     pub(super) fn resolve_references(&mut self, summaries: &[FileSummary]) {
         let fresh_locals = self.fresh_locals(summaries);
         for (index, summary) in summaries.iter().enumerate() {
@@ -44,6 +45,7 @@ impl Resolver {
                 })
                 .collect();
             let mut envs: HashMap<ItemId, TypeEnv> = HashMap::new();
+            let mut clocks = Vec::new();
             for raw in &summary.refs {
                 let from = self.scope_of(index, &raw.scope);
                 let holder = raw
@@ -64,6 +66,9 @@ impl Resolver {
                     || self.tree.is_test(from)
                     || holder.is_some_and(|holder| self.test_items.contains(&holder));
                 let Some((item, copies)) = self.resolve_raw_ref(index, raw, &env) else {
+                    if test && !self.benchmark(index, holder) {
+                        clocks.extend(super::clock::found(summary, raw, holder));
+                    }
                     if !test
                         && let RawRefKind::MemberAccess {
                             receiver,
@@ -100,6 +105,7 @@ impl Resolver {
                 });
                 self.accesses.push(raw.access);
             }
+            self.keep_real_clocks(index, summary, clocks);
         }
     }
 

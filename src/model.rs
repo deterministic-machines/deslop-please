@@ -1,7 +1,8 @@
 //! The plain model the graph is built from: the hierarchy of packages and
 //! modules ([`Tree`]), the workspace's files, the items they define and what
 //! each is written for, every reference from code to an item outside import
-//! declarations, and the functions that only wrap others.
+//! declarations, the functions that only wrap others, and the calls by which
+//! tests use the real clock.
 
 use std::collections::HashMap;
 
@@ -241,6 +242,8 @@ pub struct Model {
     pub references: Vec<Reference>,
     /// What each wrapper hands on. No chain of forwarders loops.
     pub wrappers: HashMap<ItemId, Wrapper>,
+    /// Every call in test code that waits on the real clock or reads it.
+    pub clock_uses: Vec<ClockUse>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -322,6 +325,20 @@ pub struct Reference {
     /// a new value of the field's type for and returns, as a constructor does.
     pub fresh: bool,
     pub test: bool,
+}
+
+/// A call in test code that waits for real time to pass or reads the real
+/// clock: one of the language's own, outside the workspace, with no fake
+/// clock put in its place.
+#[derive(Debug)]
+pub struct ClockUse {
+    pub file: FileId,
+    pub line: u32,
+    /// The innermost item whose definition holds it; `None` outside any.
+    pub holder: Option<ItemId>,
+    /// What it calls, as its language names it: `std::thread::sleep`,
+    /// `time.Sleep`, `Date.now`.
+    pub call: &'static str,
 }
 
 /// A function that adds nothing of its own.

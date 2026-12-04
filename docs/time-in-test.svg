@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 320" width="800" height="320" role="img" aria-label="time-in-test: before, the test drains starts its work and sleeps 100 ms, hoping the work is done; after, it joins the thread the work runs on and waits exactly as long as the work takes">
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; fill: #1f2328; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .small { font-size: 12px; }
+    .code { font-size: 11px; }
+    .muted { fill: #656d76; }
+    .bold { font-weight: 600; }
+    .canvas { fill: #ffffff; stroke: #d0d7de; }
+    .panel { fill: #f6f8fa; }
+    .mod { fill: #ffffff; stroke: #8c959f; stroke-width: 1.2; }
+    .box { fill: none; stroke: #afb8c1; stroke-width: 1.2; }
+    .private { fill: #ffffff; stroke: #8c959f; stroke-width: 1.2; stroke-dasharray: 4 3; }
+    .tree { stroke: #afb8c1; stroke-width: 1.5; fill: none; }
+    .edge { stroke: #57606a; stroke-width: 1.5; fill: none; }
+    .thin { stroke: #8c959f; stroke-width: 1.2; fill: none; }
+    .bad { stroke: #cf222e; stroke-width: 1.8; fill: none; }
+    .good { stroke: #1a7f37; stroke-width: 2; fill: none; }
+    .badtext { fill: #cf222e; }
+    .goodtext { fill: #1a7f37; }
+    .badbox { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.2; }
+    .goodbox { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.2; }
+    .tip-n { fill: #57606a; } .tip-t { fill: #8c959f; } .tip-b { fill: #cf222e; } .tip-g { fill: #1a7f37; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #e6edf3; }
+      .muted { fill: #8d96a0; }
+      .canvas { fill: #0d1117; stroke: #30363d; }
+      .panel { fill: #161b22; }
+      .mod, .private { fill: #0d1117; stroke: #6e7681; }
+      .box, .tree { stroke: #484f58; }
+      .edge { stroke: #8d96a0; }
+      .thin { stroke: #6e7681; }
+      .bad { stroke: #f85149; }
+      .good { stroke: #3fb950; }
+      .badtext { fill: #f85149; }
+      .goodtext { fill: #3fb950; }
+      .badbox { fill: #3c1618; stroke: #f85149; }
+      .goodbox { fill: #12261e; stroke: #3fb950; }
+      .tip-n { fill: #8d96a0; } .tip-t { fill: #6e7681; } .tip-b { fill: #f85149; } .tip-g { fill: #3fb950; }
+    }
+  </style>
+  <defs>
+    <marker id="n" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="tip-n"/></marker>
+    <marker id="t" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="tip-t"/></marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="tip-b"/></marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="tip-g"/></marker>
+  </defs>
+  <rect class="canvas" x="0.5" y="0.5" width="799" height="319" rx="8"/>
+  <rect class="panel" x="10" y="10" width="380" height="300" rx="6"/>
+  <rect class="panel" x="410" y="10" width="380" height="300" rx="6"/>
+  <rect class="badbox" x="22" y="20" width="64" height="22" rx="11"/>
+  <text class="bold small badtext" x="54" y="35" text-anchor="middle">Before</text>
+  <rect class="goodbox" x="422" y="20" width="56" height="22" rx="11"/>
+  <text class="bold small goodtext" x="450" y="35" text-anchor="middle">After</text>
+  <!-- Before -->
+  <rect class="box" x="25" y="60" width="195" height="235" rx="6"/>
+  <text class="mono muted" x="35" y="78">tests</text>
+  <rect class="box" x="245" y="60" width="130" height="235" rx="6"/>
+  <text class="mono muted" x="255" y="78">std::thread</text>
+  <path class="thin" d="M206.5,150.3 L264.0,133.5" marker-end="url(#t)"/>
+  <path class="bad" d="M206.5,199.7 L264.0,216.5" marker-end="url(#b)"/>
+  <rect class="mod" x="267.0" y="107.0" width="86.0" height="26" rx="5"/>
+  <text class="mono" x="310.0" y="124" text-anchor="middle">spawn()</text>
+  <rect class="badbox" x="38.5" y="141.5" width="167.0" height="67" rx="5"/>
+  <text class="mono bold badtext" x="122.0" y="157.5" text-anchor="middle">drains()</text>
+  <text class="mono code muted" x="122.0" y="172.5" text-anchor="middle">spawn(drain)</text>
+  <text class="mono code muted" x="122.0" y="187.5" text-anchor="middle">sleep(100ms)</text>
+  <text class="mono code muted" x="122.0" y="202.5" text-anchor="middle">assert!(q.is_empty())</text>
+  <rect class="badbox" x="267.0" y="217.0" width="86.0" height="26" rx="5"/>
+  <text class="mono badtext" x="310.0" y="234" text-anchor="middle">sleep()</text>
+  <text class="small muted" x="375" y="35" text-anchor="end">drains sleeps, and hopes the work is done</text>
+  <!-- After -->
+  <rect class="box" x="425" y="60" width="195" height="235" rx="6"/>
+  <text class="mono muted" x="435" y="78">tests</text>
+  <rect class="box" x="645" y="60" width="130" height="235" rx="6"/>
+  <text class="mono muted" x="655" y="78">std::thread</text>
+  <path class="thin" d="M606.5,150.3 L664.0,133.5" marker-end="url(#t)"/>
+  <path class="good" d="M606.5,199.7 L664.0,216.5" marker-end="url(#g)"/>
+  <rect class="mod" x="667.0" y="107.0" width="86.0" height="26" rx="5"/>
+  <text class="mono" x="710.0" y="124" text-anchor="middle">spawn()</text>
+  <rect class="mod" x="438.5" y="149.0" width="167.0" height="52" rx="5"/>
+  <text class="mono bold" x="522.0" y="165.0" text-anchor="middle">drains()</text>
+  <text class="mono code muted" x="522.0" y="180.0" text-anchor="middle">spawn(drain).join()</text>
+  <text class="mono code muted" x="522.0" y="195.0" text-anchor="middle">assert!(q.is_empty())</text>
+  <rect class="goodbox" x="667.0" y="217.0" width="86.0" height="26" rx="5"/>
+  <text class="mono goodtext" x="710.0" y="234" text-anchor="middle">join()</text>
+  <text class="small muted" x="775" y="35" text-anchor="end">drains waits until the work is done</text>
+</svg>

@@ -5,7 +5,7 @@ pub mod python;
 pub mod rust;
 pub mod typescript;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::Error;
@@ -40,6 +40,9 @@ pub struct WorkspaceLayout {
     pub file_to_module: HashMap<String, NodeId>,
     /// Map from package name (and crate-normalized snake_case name for Rust) to package `NodeId`.
     pub package_names: HashMap<String, NodeId>,
+    /// The files of benchmark targets, by workspace-relative path: test
+    /// code whose work is to time what it runs.
+    pub benchmarks: HashSet<String>,
 }
 
 impl WorkspaceLayout {
@@ -50,6 +53,7 @@ impl WorkspaceLayout {
             files: Vec::new(),
             file_to_module: HashMap::new(),
             package_names: HashMap::new(),
+            benchmarks: HashSet::new(),
         }
     }
 }
@@ -102,6 +106,41 @@ pub trait LanguageFrontend: Sync {
         from_module: NodeId,
         import: &RawImport,
     ) -> Option<ResolvedImport>;
+}
+
+/// The last argument `callee` is called with, when it is called: a call's
+/// `function` and `arguments` fields, as every grammar here names them.
+pub(crate) fn last_argument(callee: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let call = callee.parent()?;
+    if call.child_by_field_name("function")?.id() != callee.id() {
+        return None;
+    }
+    let arguments = call.child_by_field_name("arguments")?;
+    let mut cursor = arguments.walk();
+    arguments
+        .named_children(&mut cursor)
+        .filter(|argument| !argument.kind().contains("comment"))
+        .last()
+}
+
+/// Whether an argument is written as zero, in any of the languages: `0`,
+/// `0.0`, `0u64`, `Duration::ZERO`, or a call of one such, as
+/// `Duration::from_millis(0)` is.
+pub(crate) fn written_zero(text: &str) -> bool {
+    let text = text.trim();
+    if text == "ZERO" || text.ends_with("::ZERO") || text.ends_with(".ZERO") {
+        return true;
+    }
+    if let Some((_, inner)) = text.strip_suffix(')').and_then(|call| call.split_once('(')) {
+        return written_zero(inner);
+    }
+    // A number's digits end where its suffix starts: `0u64`, `0.0f32`, `0n`.
+    let digits = text
+        .split(|c: char| c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or_default()
+        .replace('_', "");
+    digits.contains('0') && digits.chars().all(|c| c == '0' || c == '.')
 }
 
 /// Whether `/`-separated `relative` matches any glob pattern (`*`, `?`, `**`).
@@ -194,5 +233,39 @@ impl TempWorkspace {
 impl Drop for TempWorkspace {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::written_zero;
+
+    #[test]
+    fn a_wait_of_zero_is_written_as_a_zero_or_a_call_of_one() {
+        for zero in [
+            "0",
+            "0.0",
+            "0u64",
+            "0_000",
+            ".0",
+            "Duration::ZERO",
+            "std::time::Duration::ZERO",
+            "Duration::from_millis(0)",
+            "Duration::from_secs_f64(0.0)",
+        ] {
+            assert!(written_zero(zero), "{zero}");
+        }
+        for more in [
+            "10",
+            "0.5",
+            "1e-3",
+            "period",
+            "Duration::from_millis(10)",
+            "10 * time.Millisecond",
+            "() => {}",
+            "done",
+        ] {
+            assert!(!written_zero(more), "{more}");
+        }
     }
 }

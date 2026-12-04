@@ -7,7 +7,11 @@
 //! 2. reference resolution with per-function local type propagation
 //!    (`local_types`) and Go constructor analysis (`fresh`),
 //! 3. forwarder and accessor detection (`wrappers`).
+//!
+//! The second pass also keeps the calls by which tests use the real clock
+//! (`clock`).
 
+mod clock;
 mod fresh;
 mod local_types;
 mod symbols;
@@ -18,7 +22,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::model::{File, Item, ItemId, Model, NodeId, Reference, Tree, Wrapper};
+use crate::model::{ClockUse, File, Item, ItemId, Model, NodeId, Reference, Tree, Wrapper};
 use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout};
 use crate::treesitter::summary::{AccessMode, FileSummary, LocalDeclId, ModuleScope, TypeExpr};
 
@@ -86,6 +90,7 @@ struct Resolver {
     /// Unresolved non-test member accesses outside `self`, used to veto `kept`
     /// conservatively when Tree-sitter cannot prove no outsider touches a field.
     unresolved_members: Vec<UnresolvedMember>,
+    clock_uses: Vec<ClockUse>,
 }
 
 struct UnresolvedMember {
@@ -97,6 +102,8 @@ struct UnresolvedMember {
 
 struct FileCtx {
     entry: File,
+    /// A benchmark's, which times what it runs as its work.
+    benchmark: bool,
     /// Index of the matching `DiscoveredFile` in the layout.
     discovered: Option<usize>,
     scopes: HashMap<ModuleScope, NodeId>,
@@ -130,6 +137,7 @@ impl Resolver {
             items: resolver.items,
             references: resolver.references,
             wrappers: resolver.wrappers,
+            clock_uses: resolver.clock_uses,
         }
     }
     fn new() -> Resolver {
@@ -160,6 +168,7 @@ impl Resolver {
             test_items: HashSet::new(),
             package_names: HashMap::new(),
             unresolved_members: Vec::new(),
+            clock_uses: Vec::new(),
         }
     }
 
