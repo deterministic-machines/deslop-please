@@ -27,7 +27,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
       - id: version
@@ -69,7 +69,7 @@ jobs:
     env:
       ARCHIVE: deslop-please-${{ matrix.target }}-v${{ needs.version.outputs.version }}.tar.gz
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
 
@@ -94,7 +94,7 @@ jobs:
           tar -czf "$ARCHIVE" -C target/${{ matrix.target }}/release deslop-please
           shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4.6.2
         with:
           name: ${{ matrix.target }}
           path: ${{ env.ARCHIVE }}*
@@ -109,7 +109,7 @@ jobs:
     timeout-minutes: 20
     environment: release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
 
@@ -131,7 +131,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4.3.0
         with:
           path: dist
           merge-multiple: true
