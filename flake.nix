@@ -35,8 +35,38 @@
               "rustfmt"
             ];
           };
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = rustToolchain;
+            rustc = rustToolchain;
+          };
+          manifest = (pkgs.lib.importTOML ./Cargo.toml).package;
         in
         {
+          # `nix run github:deterministic-machines/deslop-please`
+          packages.default = rustPlatform.buildRustPackage {
+            pname = manifest.name;
+            inherit (manifest) version;
+            # What the crate builds from, so a change to the docs or tests
+            # builds nothing new.
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./src
+              ];
+            };
+            cargoLock.lockFile = ./Cargo.lock;
+            # CI runs the tests; this builds only the binary.
+            doCheck = false;
+            meta = {
+              inherit (manifest) description;
+              homepage = manifest.repository;
+              license = pkgs.lib.licenses.mit;
+              mainProgram = manifest.name;
+            };
+          };
+
           devShells.default = pkgs.mkShell {
             packages = [ rustToolchain ];
           };
