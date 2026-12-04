@@ -15,6 +15,7 @@ use std::process::ExitCode;
 
 use allow::AllowList;
 use configuration::Configuration;
+use lint::Lint;
 use model::Language;
 
 pub const TOOL: &str = env!("CARGO_BIN_NAME");
@@ -48,6 +49,8 @@ struct Options {
     format: OutputFormat,
     /// The languages to read; every one the workspace has, if empty.
     languages: Vec<Language>,
+    /// Lint classes to leave out of the results.
+    ignored_lints: Vec<Lint>,
     configuration: Configuration,
 }
 
@@ -55,6 +58,7 @@ fn usage() -> String {
     format!(
         "\
 usage: {TOOL} [crate_or_mod] [--allow <path>] [--update-allow <path>]
+       [--ignore <lint>]
        [--lang <rust|typescript|go|python>] [--target <triple>]
        [-F, --features <features>] [--all-features] [--no-default-features]
        [--json | --sarif]
@@ -67,6 +71,8 @@ options:
   <crate_or_mod>               check only one crate, package, or module
   --allow <path>               suppress listed existing debt; new errors still fail
   --update-allow <path>        write current diagnostics to <path>
+  --ignore <lint>              ignore a lint class; may be given more than once
+                               or as a comma-separated list (e.g. wide-directory)
   --lang <lang>                read only this language: `rust`, `typescript`
                                (`ts`, `js`, `javascript`), `go`, or `python`
                                (`py`); may be given more than once; the default
@@ -94,9 +100,10 @@ A flag's value is the next word, or follows `=`: `--target=<triple>`.
 }
 
 /// The flags, and whether each takes a value. `-F` is `--features`.
-const FLAGS: [(&str, bool); 9] = [
+const FLAGS: [(&str, bool); 10] = [
     ("--allow", true),
     ("--update-allow", true),
+    ("--ignore", true),
     ("--lang", true),
     ("--target", true),
     ("--features", true),
@@ -108,8 +115,8 @@ const FLAGS: [(&str, bool); 9] = [
 
 /// Reads the command line as cargo reads its own: a flag's value is the next
 /// word, or follows `=` in the flag's own (`--target=<triple>`, `-F=a,b`) or
-/// `-F` (`-Fa,b`); only `--target`, `--features` and `--lang` may be given
-/// more than once.
+/// `-F` (`-Fa,b`); only `--target`, `--features`, `--lang` and `--ignore`
+/// may be given more than once.
 fn parse_arguments(arguments: &[String]) -> Result<Options, String> {
     let mut options = Options {
         scope: None,
@@ -117,6 +124,7 @@ fn parse_arguments(arguments: &[String]) -> Result<Options, String> {
         update_allow: None,
         format: OutputFormat::Text,
         languages: Vec::new(),
+        ignored_lints: Vec::new(),
         configuration: Configuration::default(),
     };
     let mut given = Vec::new();
@@ -132,7 +140,9 @@ fn parse_arguments(arguments: &[String]) -> Result<Options, String> {
         let Some(&(flag, takes_value)) = FLAGS.iter().find(|(name, _)| *name == flag) else {
             return Err(format!("unexpected argument '{word}'"));
         };
-        if given.contains(&flag) && !matches!(flag, "--target" | "--features" | "--lang") {
+        if given.contains(&flag)
+            && !matches!(flag, "--target" | "--features" | "--lang" | "--ignore")
+        {
             return Err(format!("'{flag}' cannot be given more than once"));
         }
         given.push(flag);
@@ -157,6 +167,23 @@ fn parse_arguments(arguments: &[String]) -> Result<Options, String> {
                     return Err("'--update-allow' needs a path".to_owned());
                 }
                 options.update_allow = Some(PathBuf::from(value));
+            }
+            "--ignore" => {
+                if value.is_empty() {
+                    return Err("'--ignore' needs a lint name".to_owned());
+                }
+                for name in value.split(',').map(str::trim) {
+                    let lint = Lint::parse(name).ok_or_else(|| {
+                        format!(
+                            "'{name}' is not a lint: use 'module-cycle', 'tangle', \
+                             'field-leak', 'shallow-module', 'wide-directory', \
+                             'long-file' or 'time-in-test'"
+                        )
+                    })?;
+                    if !options.ignored_lints.contains(&lint) {
+                        options.ignored_lints.push(lint);
+                    }
+                }
             }
             "--lang" => {
                 if value.is_empty() {
@@ -267,7 +294,8 @@ fn run(options: Options) -> Result<bool, Error> {
         ),
         None => None,
     };
-    let all = lint::check(&model, scope);
+    let mut all = lint::check(&model, scope);
+    all.retain(|diagnostic| !options.ignored_lints.contains(&diagnostic.lint));
 
     if let Some(path) = options.update_allow {
         let allow = AllowList::from_diagnostics(&all);
@@ -279,7 +307,7 @@ fn run(options: Options) -> Result<bool, Error> {
     let (reported, fixed_allowed, allow_shown) = match &options.allow {
         Some(path) => {
             let allow = AllowList::read(path)?;
-            let fixed = allow.fixed_count(&all);
+            let fixed = allow.fixed_count(&all, &options.ignored_lints);
             let active: Vec<_> = all.into_iter().filter(|d| !allow.is_allowed(d)).collect();
             (active, fixed, Some(path.display().to_string()))
         }
@@ -319,6 +347,7 @@ mod tests {
         assert_eq!(options.scope.as_deref(), Some("my-crate"));
         assert_eq!((options.allow, options.update_allow), (None, None));
         assert_eq!(options.format, OutputFormat::Text);
+        assert!(options.ignored_lints.is_empty());
         assert!(options.configuration.is_default());
     }
 
@@ -401,6 +430,17 @@ mod tests {
     }
 
     #[test]
+    fn ignored_lints_can_be_repeated_or_comma_separated() {
+        let options = parsed(&[
+            "--ignore",
+            "wide-directory",
+            "--ignore=long-file, wide-directory",
+        ])
+        .unwrap();
+        assert_eq!(options.ignored_lints, [Lint::WideDirectory, Lint::LongFile]);
+    }
+
+    #[test]
     fn json_and_sarif_flags_are_parsed() {
         let options = parsed(&["--json", "my-crate"]).unwrap();
         assert_eq!(options.format, OutputFormat::Json);
@@ -459,8 +499,18 @@ mod tests {
             &["--lang="],
             &["--lang", "cobol"],
             &["--lang", "auto"],
+            &["--ignore"],
+            &["--ignore="],
+            &["--ignore", "wide-directory,"],
+            &["--ignore", "not-a-lint"],
         ] {
             assert!(parsed(words).is_err(), "{words:?}");
         }
+        assert!(
+            parsed(&["--ignore", "not-a-lint"])
+                .err()
+                .unwrap()
+                .contains("'not-a-lint' is not a lint")
+        );
     }
 }

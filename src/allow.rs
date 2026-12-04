@@ -80,11 +80,13 @@ impl AllowList {
             .any(|(lint, key)| covers(*lint, key, diagnostic))
     }
 
-    /// Allowed entries that are no longer present in `diagnostics`.
-    pub fn fixed_count(&self, diagnostics: &[Diagnostic]) -> usize {
+    /// Allowed entries that are no longer present in the checked lint classes.
+    pub fn fixed_count(&self, diagnostics: &[Diagnostic], ignored_lints: &[Lint]) -> usize {
         self.entries
             .iter()
-            .filter(|(lint, key)| !diagnostics.iter().any(|d| covers(*lint, key, d)))
+            .filter(|(lint, key)| {
+                !ignored_lints.contains(lint) && !diagnostics.iter().any(|d| covers(*lint, key, d))
+            })
             .count()
     }
 }
@@ -151,8 +153,9 @@ mod tests {
         let allow = AllowList::parse("tangle a::X,a::Y,b::Z\n").unwrap();
         assert!(allow.is_allowed(&tangle("a::X,b::Z")));
         assert!(!allow.is_allowed(&tangle("a::W,a::X,a::Y,b::Z")));
-        assert_eq!(allow.fixed_count(&[tangle("a::X,a::Y")]), 0);
-        assert_eq!(allow.fixed_count(&[]), 1);
+        assert_eq!(allow.fixed_count(&[tangle("a::X,a::Y")], &[]), 0);
+        assert_eq!(allow.fixed_count(&[], &[]), 1);
+        assert_eq!(allow.fixed_count(&[], &[Lint::Tangle]), 0);
     }
 
     #[test]
