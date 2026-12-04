@@ -1,21 +1,20 @@
 //! Python frontend: project and package discovery, dotted import resolution,
-//! and Tree-sitter extraction into the language-agnostic IR.
+//! and lowering by Tree-sitter into the IR.
 
 mod discovery;
-mod extract;
-mod resolve;
-mod syntax;
+mod imports;
+mod lower;
 
 use std::fs;
 use std::path::Path;
 
 use crate::Error;
 use crate::configuration::Configuration;
-use crate::model::NodeId;
+use crate::tree::NodeId;
 use crate::treesitter::lang::{
     DiscoveredFile, Language, LanguageFrontend, ResolvedImport, WorkspaceLayout,
 };
-use crate::treesitter::summary::{FileSummary, RawImport};
+use crate::treesitter::lowered::{Import, Lowered};
 
 /// Python projects: pyproject/setup metadata, packages, modules and tests.
 pub struct PythonFrontend;
@@ -42,23 +41,23 @@ impl LanguageFrontend for PythonFrontend {
         discovery::discover(root, layout)
     }
 
-    fn extract_file(
+    fn lower_file(
         &self,
         file: &DiscoveredFile,
         source: &str,
         _configuration: &Configuration,
-    ) -> FileSummary {
-        extract::summarize(file, source)
+    ) -> Lowered {
+        lower::lower(file, source)
     }
 
-    fn resolve_import(
+    fn bind_import(
         &self,
         layout: &WorkspaceLayout,
         from_file: &DiscoveredFile,
         from_module: NodeId,
-        import: &RawImport,
+        import: &Import,
     ) -> Option<ResolvedImport> {
-        resolve::resolve_import(layout, from_file, from_module, import)
+        imports::bind_import(layout, from_file, from_module, import)
     }
 }
 
@@ -83,11 +82,10 @@ mod tests {
     use std::path::Path;
 
     use super::PythonFrontend;
+    use crate::analysis::{ItemId, ItemKind, Program, Wrapper};
     use crate::configuration::Configuration;
     use crate::lint::{self, Diagnostic, Lint};
-    use crate::model::{ItemId, ItemKind, Model, Wrapper};
-    use crate::treesitter::lang::{LanguageFrontend, TempWorkspace, WorkspaceLayout};
-    use crate::treesitter::resolve::build_model;
+    use crate::treesitter::lang::{TempWorkspace, program_of};
 
     fn write(root: &Path, relative: &str, contents: &str) {
         let path = root.join(relative);
@@ -97,27 +95,14 @@ mod tests {
         fs::write(&path, contents).expect("write fixture file");
     }
 
-    fn analyze(root: &Path) -> (Model, Vec<Diagnostic>) {
-        let frontend = PythonFrontend;
-        let mut layout = WorkspaceLayout::new(root.to_path_buf());
-        frontend
-            .discover(root, &Configuration::default(), &mut layout)
-            .expect("discovery succeeds");
-        let summaries = layout
-            .files
-            .iter()
-            .map(|file| {
-                let source = fs::read_to_string(&file.abs_path).expect("read source");
-                frontend.extract_file(file, &source, &Configuration::default())
-            })
-            .collect();
-        let model = build_model(layout, summaries, &[&frontend]);
-        let diagnostics = lint::check(&model, None);
-        (model, diagnostics)
+    fn analyze(root: &Path) -> (Program, Vec<Diagnostic>) {
+        let program = program_of(root, &PythonFrontend, &Configuration::default());
+        let diagnostics = lint::check(&program, None);
+        (program, diagnostics)
     }
 
-    fn item(model: &Model, name: &str, kind: ItemKind) -> ItemId {
-        model
+    fn item(program: &Program, name: &str, kind: ItemKind) -> ItemId {
+        program
             .items
             .iter()
             .position(|item| item.name == name && item.kind == kind)
@@ -125,12 +110,12 @@ mod tests {
             .unwrap_or_else(|| panic!("no {kind:?} named {name}"))
     }
 
-    fn member(model: &Model, type_name: &str, member: &str) -> ItemId {
-        let owner = item(model, type_name, ItemKind::Type);
+    fn member(program: &Program, type_name: &str, member: &str) -> ItemId {
+        let owner = item(program, type_name, ItemKind::Type);
         let field = format!("{type_name}::{member}");
         // A field is qualified under its owning type (`RunQueue::items`);
         // a method keeps its bare name.
-        model
+        program
             .items
             .iter()
             .position(|item| {
@@ -277,29 +262,29 @@ mod tests {
         for (path, contents) in workspace() {
             write(root, path, contents);
         }
-        let (model, diagnostics) = analyze(root);
+        let (program, diagnostics) = analyze(root);
 
         // The frontend found the packages, modules, and the test file.
-        let queue = item(&model, "Queue", ItemKind::Type);
-        let push = member(&model, "Queue", "push");
-        assert_eq!(model.items[push.index()].parent, Some(queue));
-        let items = member(&model, "Queue", "items");
+        let queue = item(&program, "Queue", ItemKind::Type);
+        let push = member(&program, "Queue", "push");
+        assert_eq!(program.items[push.index()].parent, Some(queue));
+        let items = member(&program, "Queue", "items");
         assert_eq!(
-            model.items[items.index()].kind,
+            program.items[items.index()].kind,
             ItemKind::Field,
             "Queue.items is a field"
         );
 
         // self.ring.push(item) forwards to Ring.push on the ring field.
-        let ring = member(&model, "Queue", "ring");
-        match model.wrappers.get(&push) {
+        let ring = member(&program, "Queue", "ring");
+        match program.wrappers.get(&push) {
             Some(Wrapper::Forwarder { fields, .. }) => assert_eq!(fields, &[ring]),
             other => panic!("Queue.push is no forwarder: {other:?}"),
         }
 
         // The property getter hands out the list itself, so it lends the field.
-        let contents = member(&model, "Queue", "contents");
-        match model.wrappers.get(&contents) {
+        let contents = member(&program, "Queue", "contents");
+        match program.wrappers.get(&contents) {
             Some(Wrapper::Accessor { lent, .. }) => assert_eq!(lent, &[items]),
             other => panic!("Queue.contents is no accessor: {other:?}"),
         }
@@ -345,7 +330,7 @@ mod tests {
             files.iter().all(|file| !file.starts_with("tests/")),
             "test files raise no diagnostics: {files:?}"
         );
-        let test_file = model
+        let test_file = program
             .files
             .iter()
             .find(|file| file.path == "tests/test_store.py")
@@ -392,15 +377,15 @@ mod tests {
              \x20   queue = make_queue()\n\
              \x20   queue.push(3)\n",
         );
-        let (model, _) = analyze(root);
+        let (program, _) = analyze(root);
 
-        let push = member(&model, "Queue", "push");
-        let mut holders: Vec<&str> = model
+        let push = member(&program, "Queue", "push");
+        let mut holders: Vec<&str> = program
             .references
             .iter()
             .filter(|reference| reference.item == push)
             .filter_map(|reference| reference.holder)
-            .map(|holder| model.items[holder.index()].name.as_str())
+            .map(|holder| program.items[holder.index()].name.as_str())
             .collect();
         holders.sort();
         holders.dedup();
@@ -410,7 +395,7 @@ mod tests {
             "every receiver type reaches Queue.push"
         );
         assert!(
-            model
+            program
                 .references
                 .iter()
                 .any(|reference| reference.item == push && !reference.copies),
@@ -502,24 +487,24 @@ mod tests {
              \x20   pass\n",
         );
 
-        let (model, diagnostics) = analyze(root);
+        let (program, diagnostics) = analyze(root);
 
         // Docstring does not prevent forwarding detection.
-        let push = member(&model, "RunQueue", "push");
+        let push = member(&program, "RunQueue", "push");
         assert!(
-            matches!(model.wrappers.get(&push), Some(Wrapper::Forwarder { .. })),
+            matches!(program.wrappers.get(&push), Some(Wrapper::Forwarder { .. })),
             "documented forwarder should still be detected"
         );
         // `first` indexes `self.items[0]`, so it computes (not a pure accessor).
-        let first = member(&model, "RunQueue", "first");
-        assert!(!model.wrappers.contains_key(&first));
+        let first = member(&program, "RunQueue", "first");
+        assert!(!program.wrappers.contains_key(&first));
         // `dirty_contents` writes a non-param field, so it is not a pure accessor.
-        let dirty_contents = member(&model, "RunQueue", "dirty_contents");
-        assert!(!model.wrappers.contains_key(&dirty_contents));
+        let dirty_contents = member(&program, "RunQueue", "dirty_contents");
+        assert!(!program.wrappers.contains_key(&dirty_contents));
         // Untyped `self.items = []` is inferred as `list`, so `@property contents` lends it.
-        let contents = member(&model, "RunQueue", "contents");
-        let items = member(&model, "RunQueue", "items");
-        match model.wrappers.get(&contents) {
+        let contents = member(&program, "RunQueue", "contents");
+        let items = member(&program, "RunQueue", "items");
+        match program.wrappers.get(&contents) {
             Some(Wrapper::Accessor { lent, to_read, .. }) => {
                 assert_eq!(lent, &[items]);
                 assert!(!to_read);

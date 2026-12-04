@@ -1,0 +1,483 @@
+//! The last pass: a symbol for every def, the symbol of what each node and
+//! type that asks names, and the workspace's IR.
+//!
+//! A def's symbol is its module's path and its name there, so it reads as
+//! what it is: `deslop::lint::Finding::message`. A name no def of the
+//! workspace answers is written as the path its file imports it by, when
+//! that is a path at all, so a reader can match what lies outside the
+//! workspace, such as the clock: `std::thread::sleep`.
+
+use std::collections::HashMap;
+
+use crate::ir::{self, DefKind, Kind};
+use crate::language::Language;
+use crate::tree::NodeId;
+use crate::treesitter::lowered::{ASK, Import, ImportKind, InlineModule, Lowered, Scope, asks};
+
+use super::Binder;
+use super::env::{Env, Reader, Recv};
+
+/// Where the code being bound is written.
+struct Site<'a> {
+    module: NodeId,
+    env: &'a Env,
+    scope: Scope,
+    reader: Reader<'a>,
+    imports: &'a [Import],
+    inline_modules: &'a [InlineModule],
+}
+
+impl Binder {
+    /// A symbol for every def: modules first, then each file's declarations
+    /// in order, each made unique by a `#2`, `#3` when it would not be.
+    pub(super) fn name_symbols(&mut self, files: &[Lowered]) {
+        for entry in 0..self.entries.len() {
+            let symbol = self.symbol_for(entry, files);
+            let mut unique = symbol.clone();
+            let mut count = 1;
+            while self.symbols.contains(&unique) {
+                count += 1;
+                unique = format!("{symbol}#{count}");
+            }
+            self.symbols.insert(unique.clone());
+            self.entries[entry].symbol = unique;
+        }
+    }
+
+    fn symbol_for(&self, entry: usize, files: &[Lowered]) -> String {
+        let found = &self.entries[entry];
+        if let Some(module) = found.module {
+            return self.tree.display(module);
+        }
+        let module = self.module_symbol(found.owner);
+        let Some((file, at)) = found.decl else {
+            return format!("{module}::{}", found.name);
+        };
+        let decl = &files[file].decls[at];
+        if decl.def.kind == DefKind::Impl {
+            let ty = self.written_text(file, decl.def.ty.as_ref());
+            return match self.written_text(file, decl.def.implements.as_ref()) {
+                Some(trait_name) => {
+                    format!("{module}::impl {trait_name} for {}", ty.unwrap_or_default())
+                }
+                None => format!("{module}::impl {}", ty.unwrap_or_default()),
+            };
+        }
+        let written_in = decl.parent.map(|parent| self.files[file].decls[parent]);
+        match written_in {
+            // A field of a variant is named under it: `Kind::Ready::0`.
+            Some(parent) if self.entries[parent].kind == DefKind::Variant => {
+                format!("{}::{}", self.entries[parent].symbol, decl.name)
+            }
+            // What an `impl` block for no type of the workspace holds is
+            // named under the block.
+            Some(parent)
+                if self.entries[parent].kind == DefKind::Impl && found.parent.is_none() =>
+            {
+                format!("{}::{}", self.entries[parent].symbol, decl.name)
+            }
+            _ => format!("{module}::{}", found.name),
+        }
+    }
+
+    /// The last segment a declared type is written with.
+    fn written_text(&self, file: usize, ty: Option<&ir::Type>) -> Option<String> {
+        self.written(file, ty?)?.path.last().cloned()
+    }
+
+    /// The symbol of a package or a module; `.` for the workspace.
+    fn module_symbol(&self, module: NodeId) -> String {
+        self.module_entries.get(&module).map_or_else(
+            || self.tree.display(module),
+            |&entry| self.entries[entry].symbol.clone(),
+        )
+    }
+
+    /// The symbol of every node and type in file `index` that asks for one.
+    pub(super) fn bind_file(&self, index: usize, file: &mut Lowered) {
+        let Lowered {
+            language,
+            imports,
+            inline_modules,
+            decls,
+            bodies,
+            ..
+        } = file;
+        let receivers: Vec<Option<String>> = decls
+            .iter()
+            .map(|decl| {
+                decl.def
+                    .params
+                    .first()
+                    .filter(|param| param.receiver)
+                    .map(|param| param.name.clone())
+            })
+            .collect();
+        let imports: &[Import] = imports;
+        let language = *language;
+        fn reader<'a>(
+            language: Language,
+            receiver: Option<&'a str>,
+            imports: &'a [Import],
+        ) -> Reader<'a> {
+            Reader {
+                language,
+                receiver,
+                imports,
+            }
+        }
+        let envs: Vec<Env> = decls
+            .iter()
+            .enumerate()
+            .map(|(at, decl)| match decl.def.kind {
+                DefKind::Impl => Env::new(),
+                _ => self.local_env(
+                    index,
+                    decl,
+                    self.files[index].decls[at],
+                    reader(language, receivers[at].as_deref(), imports),
+                ),
+            })
+            .collect();
+        for ((decl, env), receiver) in decls.iter_mut().zip(&envs).zip(&receivers) {
+            let site = Site {
+                module: self.scope_of(index, decl.scope),
+                env,
+                scope: decl.scope,
+                reader: reader(language, receiver.as_deref(), imports),
+                imports,
+                inline_modules,
+            };
+            let def = &mut decl.def;
+            let types = def
+                .ty
+                .iter_mut()
+                .chain(&mut def.implements)
+                .chain(def.params.iter_mut().filter_map(|param| param.ty.as_mut()))
+                .chain(&mut def.bounds);
+            for ty in types {
+                self.bind_type(&site, ty);
+            }
+            let defaults = def
+                .params
+                .iter_mut()
+                .filter_map(|param| param.default.as_mut());
+            for node in def
+                .annotations
+                .iter_mut()
+                .chain(defaults)
+                .chain(&mut def.body)
+            {
+                self.bind_node(&site, node, false, None);
+            }
+        }
+        let empty = Env::new();
+        for (scope, body) in bodies.iter_mut() {
+            let site = Site {
+                module: self.scope_of(index, *scope),
+                env: &empty,
+                scope: *scope,
+                reader: reader(language, None, imports),
+                imports,
+                inline_modules,
+            };
+            self.bind_node(&site, body, false, None);
+        }
+    }
+
+    fn bind_type(&self, site: &Site<'_>, ty: &mut ir::Type) {
+        if asks(ty.symbol.as_ref()) {
+            let path = site.reader.segments(&ty.name);
+            ty.symbol = self.path_symbol(site, &path);
+        }
+        for arg in &mut ty.args {
+            self.bind_type(site, arg);
+        }
+    }
+
+    /// Bind `node` and what is inside it. `callee`: it is what a call calls;
+    /// `new`: the struct literal it is a field of.
+    fn bind_node(&self, site: &Site<'_>, node: &mut ir::Node, callee: bool, new: Option<&str>) {
+        if asks(node.symbol.as_ref()) {
+            node.symbol = match node.kind {
+                Kind::Field => {
+                    let value = node
+                        .children
+                        .first()
+                        .map(|value| site.reader.receiver(value));
+                    let found = value
+                        .and_then(|value| {
+                            self.member_ref(site.module, site.env, &value, node.name(), callee)
+                        })
+                        .map(|entry| self.entries[entry].symbol.clone());
+                    match found {
+                        Some(symbol) => Some(symbol),
+                        // Go, Python and TypeScript write a module's member as
+                        // a field of its name.
+                        None if site.reader.language != Language::Rust => {
+                            field_path(node).and_then(|path| self.external(site, &path))
+                        }
+                        None => None,
+                    }
+                }
+                Kind::Init => {
+                    let value = Recv::Path(site.reader.segments(new.unwrap_or_default()));
+                    self.member_ref(site.module, site.env, &value, node.name(), false)
+                        .map(|entry| self.entries[entry].symbol.clone())
+                }
+                _ => self.path_symbol(site, &site.reader.segments(node.name())),
+            };
+        }
+        if let Some(ty) = &mut node.ty {
+            self.bind_type(site, ty);
+        }
+        let kind = node.kind;
+        let name = node.name.clone();
+        for (at, child) in node.children.iter_mut().enumerate() {
+            let new = (kind == Kind::New).then_some(name.as_deref()).flatten();
+            self.bind_node(site, child, kind == Kind::Call && at == 0, new);
+        }
+    }
+
+    /// The symbol of the def a path names, or the path it stands for outside
+    /// the workspace.
+    fn path_symbol(&self, site: &Site<'_>, path: &[String]) -> Option<ir::Symbol> {
+        match self.path_ref(site.module, site.env, path) {
+            Some(entry) => Some(self.entries[entry].symbol.clone()),
+            None => self.external(site, path),
+        }
+    }
+
+    /// The path outside the workspace that `path` names: its first segment
+    /// read through the imports of the module it is written in and those
+    /// around it, or, in Rust and Python, the path as written when it has
+    /// more than one segment. Go writes the package's import path, and
+    /// TypeScript the specifier imported from, or the path as written.
+    fn external(&self, site: &Site<'_>, path: &[String]) -> Option<ir::Symbol> {
+        let (first, rest) = path.split_first()?;
+        if site.reader.language == Language::TypeScript {
+            let symbol = std::iter::once(specified(site, first).unwrap_or_else(|| first.clone()))
+                .chain(rest.iter().cloned())
+                .collect::<Vec<_>>()
+                .join(".");
+            return (!self.symbols.contains(&symbol)).then_some(symbol);
+        }
+        if site.reader.language == Language::Python {
+            let mut full = match imported(site, first) {
+                Some(full) => full,
+                None if rest.is_empty() => return None,
+                None => vec![first.clone()],
+            };
+            full.extend(rest.iter().cloned());
+            let symbol = full.join(".");
+            return (!full.is_empty() && !self.symbols.contains(&symbol)).then_some(symbol);
+        }
+        if site.reader.language == Language::Go {
+            let package = imported(site, first)?.join("/");
+            let inside = self.package_names.keys().any(|name| {
+                package
+                    .strip_prefix(name.as_str())
+                    .is_some_and(|below| below.is_empty() || below.starts_with('/'))
+            });
+            if inside {
+                return None;
+            }
+            let symbol = std::iter::once(package)
+                .chain(rest.iter().cloned())
+                .collect::<Vec<_>>()
+                .join(".");
+            return (!self.symbols.contains(&symbol)).then_some(symbol);
+        }
+        if matches!(first.as_str(), "crate" | "self" | "super" | "Self" | "")
+            || self.package_names.contains_key(first)
+        {
+            return None;
+        }
+        let mut full = match imported(site, first) {
+            Some(full) => full,
+            None if rest.is_empty() => return None,
+            None => vec![first.clone()],
+        };
+        if full
+            .first()
+            .is_some_and(|first| matches!(first.as_str(), "crate" | "self" | "super"))
+            || full
+                .first()
+                .is_some_and(|first| self.package_names.contains_key(first))
+        {
+            return None;
+        }
+        full.extend(rest.iter().cloned());
+        let symbol = full.join("::");
+        (!self.symbols.contains(&symbol) && symbol != ASK).then_some(symbol)
+    }
+
+    /// The workspace's IR, out of the bound files.
+    pub(super) fn emit(&self, files: Vec<Lowered>) -> ir::Workspace {
+        let mut module_bodies: HashMap<NodeId, (String, u32, Vec<ir::Node>)> = HashMap::new();
+        let mut out_files = Vec::new();
+        let mut decl_defs: Vec<Option<ir::Def>> = Vec::new();
+        decl_defs.resize_with(self.entries.len(), || None);
+        for (index, file) in files.into_iter().enumerate() {
+            let context = &self.files[index];
+            let mut body = None;
+            for (scope, node) in file.bodies {
+                match scope {
+                    Scope::File => body = Some(node),
+                    Scope::Inline(_) => {
+                        let module = self.scope_of(index, scope);
+                        let line = node.line;
+                        let entry = module_bodies
+                            .entry(module)
+                            .or_insert_with(|| (file.path.clone(), line, Vec::new()));
+                        entry.2.push(node);
+                    }
+                }
+            }
+            for (at, inline) in file.inline_modules.iter().enumerate() {
+                let module = self.scope_of(index, Scope::Inline(at));
+                module_bodies
+                    .entry(module)
+                    .or_insert_with(|| (file.path.clone(), inline.line, Vec::new()))
+                    .1 = inline.line;
+            }
+            for (at, decl) in file.decls.into_iter().enumerate() {
+                decl_defs[context.decls[at]] = Some(decl.def);
+            }
+            out_files.push(ir::File {
+                path: file.path,
+                lines: file.lines,
+                module: self.module_symbol(context.module),
+                test: context.test,
+                bench: context.bench,
+                body,
+            });
+        }
+        let root = self.tree.root();
+        let mut defs = Vec::with_capacity(self.entries.len());
+        for (at, entry) in self.entries.iter().enumerate() {
+            let inside = Some(entry.owner)
+                .filter(|&owner| owner != root)
+                .map(|owner| self.module_symbol(owner));
+            let of = entry
+                .parent
+                .map(|parent| self.entries[parent].symbol.clone());
+            let def = match (entry.module, decl_defs[at].take()) {
+                (Some(module), _) => {
+                    let node = self.tree.node(module);
+                    let mut def =
+                        ir::Def::new(entry.symbol.clone(), entry.kind, entry.name.clone());
+                    def.inside = inside;
+                    def.test = node.test;
+                    if entry.kind == DefKind::Package {
+                        def.language = node.language.map(|language| language.name().to_owned());
+                    }
+                    if let Some((file, line, bodies)) = module_bodies.remove(&module) {
+                        def.file = Some(file);
+                        def.line = line;
+                        def.body = match bodies.len() {
+                            0 => None,
+                            1 => bodies.into_iter().next(),
+                            _ => Some(ir::Node::new(Kind::Block, line).with(bodies)),
+                        };
+                    }
+                    def
+                }
+                (None, Some(mut def)) => {
+                    def.symbol = entry.symbol.clone();
+                    def.name = entry.name.clone();
+                    def.inside = inside;
+                    def.of = of;
+                    def
+                }
+                (None, None) => ir::Def::new(entry.symbol.clone(), entry.kind, entry.name.clone()),
+            };
+            defs.push(def);
+        }
+        ir::Workspace {
+            version: ir::VERSION,
+            producer: "deslop-please".to_owned(),
+            files: out_files,
+            defs,
+        }
+    }
+}
+
+/// The path `name` stands for at `site`, by an import in its module or in
+/// one around it in the same file.
+fn imported(site: &Site<'_>, name: &str) -> Option<Vec<String>> {
+    let mut scope = Some(site.scope);
+    while let Some(current) = scope {
+        let found = site
+            .imports
+            .iter()
+            .filter(|import| import.scope == current)
+            .find_map(|import| {
+                binding(import, site.reader.language).filter(|(alias, _)| *alias == name)
+            });
+        if let Some((_, path)) = found {
+            return Some(path);
+        }
+        scope = match current {
+            Scope::File => None,
+            Scope::Inline(index) => site.inline_modules.get(index).map(|module| module.parent),
+        };
+    }
+    None
+}
+
+/// What a TypeScript import of `name` stands for: the module it is imported
+/// from, `node:` left off, and the name imported there:
+/// `timers/promises.setTimeout`.
+fn specified(site: &Site<'_>, name: &str) -> Option<String> {
+    let import = site.imports.iter().find(|import| match &import.kind {
+        ImportKind::Named { name: named, alias } => alias.as_deref().unwrap_or(named) == name,
+        ImportKind::Namespace { alias } | ImportKind::Default { alias } => alias == name,
+        ImportKind::Glob | ImportKind::SideEffect => false,
+    })?;
+    let specifier = import.specifier.as_deref()?;
+    let module = specifier.strip_prefix("node:").unwrap_or(specifier);
+    Some(match &import.kind {
+        ImportKind::Named { name, .. } => format!("{module}.{name}"),
+        _ => module.to_owned(),
+    })
+}
+
+/// The name an import binds, and the path it stands for.
+fn binding(import: &Import, language: Language) -> Option<(&str, Vec<String>)> {
+    let mut path = match (&import.specifier, language) {
+        // `node:timers/promises` is `timers/promises`.
+        (Some(specifier), Language::TypeScript) => {
+            let specifier = specifier.strip_prefix("node:").unwrap_or(specifier);
+            specifier.split('/').map(str::to_owned).collect()
+        }
+        _ => import.path.clone(),
+    };
+    match &import.kind {
+        ImportKind::Namespace { alias } | ImportKind::Default { alias } => Some((alias, path)),
+        ImportKind::Named { name, alias } => {
+            // Rust writes the name in the path: `use std::time::Instant as Now`.
+            if language != Language::Rust {
+                path.push(name.clone());
+            }
+            Some((alias.as_deref().unwrap_or(name), path))
+        }
+        ImportKind::Glob | ImportKind::SideEffect => None,
+    }
+}
+
+/// The path a chain of fields on a name writes: `time.Sleep`.
+fn field_path(node: &ir::Node) -> Option<Vec<String>> {
+    let mut path = Vec::new();
+    let mut current = node;
+    while current.kind == Kind::Field {
+        path.push(current.name().to_owned());
+        current = current.children.first()?;
+    }
+    if current.kind != Kind::Name || current.name().is_empty() {
+        return None;
+    }
+    path.push(current.name().to_owned());
+    path.reverse();
+    Some(path)
+}

@@ -10,11 +10,9 @@ use std::path::PathBuf;
 
 use crate::Error;
 use crate::configuration::Configuration;
-use crate::model::NodeId;
-use crate::model::Tree;
-use crate::treesitter::summary::{FileSummary, RawImport};
-
-pub use crate::model::Language;
+pub use crate::language::Language;
+use crate::tree::{NodeId, Tree};
+use crate::treesitter::lowered::{Import, Lowered};
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredFile {
@@ -90,57 +88,23 @@ pub trait LanguageFrontend: Sync {
         layout: &mut WorkspaceLayout,
     ) -> Result<(), Error>;
 
-    /// Parse a single source file with Tree-sitter and extract its `FileSummary`.
-    fn extract_file(
+    /// A file lowered to the IR.
+    fn lower_file(
         &self,
         file: &DiscoveredFile,
         source: &str,
         configuration: &Configuration,
-    ) -> FileSummary;
+    ) -> Lowered;
 
-    /// Resolve a `RawImport` written in `from_module` (inside `from_file`) to a workspace target.
-    fn resolve_import(
+    /// What a lowered `import`, written in `from_module` inside `from_file`,
+    /// names in the workspace.
+    fn bind_import(
         &self,
         layout: &WorkspaceLayout,
         from_file: &DiscoveredFile,
         from_module: NodeId,
-        import: &RawImport,
+        import: &Import,
     ) -> Option<ResolvedImport>;
-}
-
-/// The last argument `callee` is called with, when it is called: a call's
-/// `function` and `arguments` fields, as every grammar here names them.
-pub(crate) fn last_argument(callee: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
-    let call = callee.parent()?;
-    if call.child_by_field_name("function")?.id() != callee.id() {
-        return None;
-    }
-    let arguments = call.child_by_field_name("arguments")?;
-    let mut cursor = arguments.walk();
-    arguments
-        .named_children(&mut cursor)
-        .filter(|argument| !argument.kind().contains("comment"))
-        .last()
-}
-
-/// Whether an argument is written as zero, in any of the languages: `0`,
-/// `0.0`, `0u64`, `Duration::ZERO`, or a call of one such, as
-/// `Duration::from_millis(0)` is.
-pub(crate) fn written_zero(text: &str) -> bool {
-    let text = text.trim();
-    if text == "ZERO" || text.ends_with("::ZERO") || text.ends_with(".ZERO") {
-        return true;
-    }
-    if let Some((_, inner)) = text.strip_suffix(')').and_then(|call| call.split_once('(')) {
-        return written_zero(inner);
-    }
-    // A number's digits end where its suffix starts: `0u64`, `0.0f32`, `0n`.
-    let digits = text
-        .split(|c: char| c.is_ascii_alphabetic())
-        .next()
-        .unwrap_or_default()
-        .replace('_', "");
-    digits.contains('0') && digits.chars().all(|c| c == '0' || c == '.')
 }
 
 /// Whether `/`-separated `relative` matches any glob pattern (`*`, `?`, `**`).
@@ -236,36 +200,26 @@ impl Drop for TempWorkspace {
     }
 }
 
+/// What the lints read of the workspace at `root`, as `frontend` alone
+/// lowers it.
 #[cfg(test)]
-mod tests {
-    use super::written_zero;
-
-    #[test]
-    fn a_wait_of_zero_is_written_as_a_zero_or_a_call_of_one() {
-        for zero in [
-            "0",
-            "0.0",
-            "0u64",
-            "0_000",
-            ".0",
-            "Duration::ZERO",
-            "std::time::Duration::ZERO",
-            "Duration::from_millis(0)",
-            "Duration::from_secs_f64(0.0)",
-        ] {
-            assert!(written_zero(zero), "{zero}");
-        }
-        for more in [
-            "10",
-            "0.5",
-            "1e-3",
-            "period",
-            "Duration::from_millis(10)",
-            "10 * time.Millisecond",
-            "() => {}",
-            "done",
-        ] {
-            assert!(!written_zero(more), "{more}");
-        }
-    }
+pub(crate) fn program_of(
+    root: &std::path::Path,
+    frontend: &dyn LanguageFrontend,
+    configuration: &Configuration,
+) -> crate::analysis::Program {
+    let mut layout = WorkspaceLayout::new(root.to_path_buf());
+    frontend
+        .discover(root, configuration, &mut layout)
+        .expect("discovery succeeds");
+    let lowered = layout
+        .files
+        .iter()
+        .map(|file| {
+            let source = std::fs::read_to_string(&file.abs_path).expect("read source");
+            frontend.lower_file(file, &source, configuration)
+        })
+        .collect();
+    let workspace = crate::treesitter::bind::bind(layout, lowered, &[frontend]);
+    crate::analysis::analyze(&workspace)
 }

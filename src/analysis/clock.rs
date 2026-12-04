@@ -1,0 +1,289 @@
+//! The calls by which tests use the real clock: a node in test code whose
+//! symbol is outside the workspace and is, in its language's table, what
+//! keeps time. What a test does under a fake clock is left out, and so is a
+//! wait of zero, which only yields, and a benchmark's, which times what it
+//! runs as its work.
+
+use super::code::{Code, Place};
+use super::lang::{self, is_callee};
+use super::{ClockUse, FileId, ItemId, Language, Program};
+use crate::ir::{Kind, Node};
+
+/// What a call does with time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clock {
+    /// Waits for real time to pass, or reads the real clock.
+    Real,
+    /// Puts a fake clock in the real one's place for the code around it.
+    Fake,
+}
+
+use Clock::{Fake, Real};
+
+/// What keeps time in Rust. A timeout, such as `tokio::time::timeout`, only
+/// bounds a wait for something else, and is not here.
+const RUST: &[(&str, Clock)] = &[
+    ("std::thread::sleep", Real),
+    ("std::thread::sleep_ms", Real),
+    ("std::thread::park_timeout", Real),
+    ("std::time::Instant::now", Real),
+    ("std::time::SystemTime::now", Real),
+    ("tokio::time::sleep", Real),
+    ("tokio::time::sleep_until", Real),
+    ("tokio::time::interval", Real),
+    ("tokio::time::interval_at", Real),
+    ("tokio::time::Instant::now", Real),
+    ("async_std::task::sleep", Real),
+    ("chrono::Utc::now", Real),
+    ("chrono::Local::now", Real),
+    ("tokio::time::pause", Fake),
+    ("tokio::time::advance", Fake),
+];
+
+/// In Go, `time.After` and `time.NewTimer` mostly bound a wait in a
+/// `select`, as a timeout does, and are not here.
+const GO: &[(&str, Clock)] = &[
+    ("time.Sleep", Real),
+    ("time.Tick", Real),
+    ("time.NewTicker", Real),
+    ("time.AfterFunc", Real),
+    ("time.Now", Real),
+    ("time.Since", Real),
+    ("time.Until", Real),
+    ("testing/synctest.Test", Fake),
+    ("testing/synctest.Run", Fake),
+];
+
+const PYTHON: &[(&str, Clock)] = &[
+    ("time.sleep", Real),
+    ("asyncio.sleep", Real),
+    ("time.time", Real),
+    ("time.time_ns", Real),
+    ("time.monotonic", Real),
+    ("time.monotonic_ns", Real),
+    ("time.perf_counter", Real),
+    ("time.perf_counter_ns", Real),
+    ("datetime.datetime.now", Real),
+    ("datetime.datetime.utcnow", Real),
+    ("datetime.datetime.today", Real),
+    ("datetime.date.today", Real),
+    ("freezegun.freeze_time", Fake),
+    ("time_machine.travel", Fake),
+];
+
+/// The timers and clocks every JavaScript runtime has, Node's modules of
+/// them, and the test frameworks' fake timers.
+const TYPESCRIPT: &[(&str, Clock)] = &[
+    ("setTimeout", Real),
+    ("setInterval", Real),
+    ("timers.setTimeout", Real),
+    ("timers.setInterval", Real),
+    ("timers/promises.setTimeout", Real),
+    ("timers/promises.setInterval", Real),
+    ("Date.now", Real),
+    ("performance.now", Real),
+    ("perf_hooks.performance.now", Real),
+    ("vi.useFakeTimers", Fake),
+    ("vitest.vi.useFakeTimers", Fake),
+    ("jest.useFakeTimers", Fake),
+    ("@jest/globals.jest.useFakeTimers", Fake),
+    ("sinon.useFakeTimers", Fake),
+    ("@sinonjs/fake-timers.install", Fake),
+];
+
+fn keeping_time(language: Language) -> &'static [(&'static str, Clock)] {
+    match language {
+        Language::Rust => RUST,
+        Language::Go => GO,
+        Language::Python => PYTHON,
+        Language::TypeScript => TYPESCRIPT,
+    }
+}
+
+/// `std::thread::sleep`, `testing/synctest.Test`: a name's parts.
+fn parts(name: &str) -> impl Iterator<Item = &str> {
+    name.split(['/', '.', ':']).filter(|part| !part.is_empty())
+}
+
+/// A call of what keeps time, found in a file.
+struct Found {
+    call: &'static str,
+    clock: Clock,
+    line: u32,
+    holder: Option<ItemId>,
+    zero: bool,
+}
+
+/// Every use of the real clock in test code.
+pub(super) fn uses(program: &Program, code: &Code<'_>) -> Vec<ClockUse> {
+    let mut by_file: Vec<(Vec<Found>, Vec<Option<ItemId>>)> = (0..program.files.len())
+        .map(|_| Default::default())
+        .collect();
+    for place in &code.places {
+        let Some(file) = place.file else { continue };
+        let (found, paused) = &mut by_file[file.index()];
+        if place
+            .def
+            .is_some_and(|def| def.annotations.iter().any(starts_paused))
+        {
+            paused.push(place.holder);
+        }
+        if place.test && !place.bench {
+            found.extend(calls(code, place));
+        }
+    }
+    let mut uses = Vec::new();
+    for (index, (found, paused)) in by_file.into_iter().enumerate() {
+        let fakes: Vec<Option<ItemId>> = found
+            .iter()
+            .filter(|found| found.clock == Fake)
+            .map(|found| found.holder)
+            .chain(paused)
+            .collect();
+        for found in found {
+            let faked = fakes.iter().any(|fake| match (fake, found.holder) {
+                (None, _) => true,
+                (Some(fake), Some(holder)) => is_inside(program, holder, *fake),
+                (Some(_), None) => false,
+            });
+            if found.clock == Real && !found.zero && !faked {
+                uses.push(ClockUse {
+                    file: FileId::new(index),
+                    line: found.line,
+                    holder: found.holder,
+                    call: found.call,
+                });
+            }
+        }
+    }
+    uses
+}
+
+/// The calls of what keeps time written in `place`: nodes whose symbol is
+/// outside the workspace and in the table of its language.
+fn calls(code: &Code<'_>, place: &Place<'_>) -> Vec<Found> {
+    let Some(language) = place.language else {
+        return Vec::new();
+    };
+    let table = keeping_time(language);
+    let mut found = Vec::new();
+    for root in &place.nodes {
+        lang::walk(root, &mut |node, above| {
+            let Some(symbol) = &node.symbol else { return };
+            if code.index.item(Some(symbol)).is_some() {
+                return;
+            }
+            let Some(&(call, clock)) = table.iter().find(|(name, _)| parts(name).eq(parts(symbol)))
+            else {
+                return;
+            };
+            let zero = is_callee(node, above)
+                && above
+                    .last()
+                    .and_then(|call| call.children.get(1..))
+                    .and_then(<[Node]>::last)
+                    .is_some_and(written_zero);
+            found.push(Found {
+                call,
+                clock,
+                line: node.line,
+                holder: place.holder,
+                zero,
+            });
+        });
+    }
+    found
+}
+
+/// Whether an annotation starts a test with its clock paused:
+/// `#[tokio::test(start_paused = true)]`.
+fn starts_paused(annotation: &Node) -> bool {
+    let Some((callee, arguments)) = annotation.children.split_first() else {
+        return false;
+    };
+    let test = callee.name() == "test" || callee.name().ends_with("::test");
+    test && annotation.kind == Kind::Call
+        && arguments.iter().any(|argument| {
+            argument.name().split_whitespace().collect::<String>() == "start_paused=true"
+        })
+}
+
+/// Whether an argument is written as zero: `0`, `0.0`, `0u64`,
+/// `Duration::ZERO`, or a call of one such, as `Duration::from_millis(0)` is.
+fn written_zero(node: &Node) -> bool {
+    match node.kind {
+        Kind::Lit => {
+            let text = node.name().trim();
+            // A number's digits end where its suffix starts: `0u64`, `0.0f32`, `0n`.
+            let digits = text
+                .split(|c: char| c.is_ascii_alphabetic())
+                .next()
+                .unwrap_or_default()
+                .replace('_', "");
+            digits.contains('0') && digits.chars().all(|c| c == '0' || c == '.')
+        }
+        Kind::Name | Kind::Field => {
+            let name = node.name();
+            name == "ZERO" || name.ends_with("::ZERO") || name.ends_with(".ZERO")
+        }
+        Kind::Call => match node.children.as_slice() {
+            [_, only] => written_zero(only),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether `item` is `outer`, or written inside it.
+fn is_inside(program: &Program, item: ItemId, outer: ItemId) -> bool {
+    std::iter::successors(Some(item), |&item| program.items[item.index()].parent)
+        .take(16)
+        .any(|item| item == outer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::written_zero;
+    use crate::ir::{Kind, Node};
+
+    fn lit(text: &str) -> Node {
+        Node::named(Kind::Lit, 1, text)
+    }
+
+    fn call(callee: &str, argument: Node) -> Node {
+        Node::new(Kind::Call, 1).with(vec![Node::named(Kind::Name, 1, callee), argument])
+    }
+
+    #[test]
+    fn a_wait_of_zero_is_written_as_a_zero_or_a_call_of_one() {
+        let zeros = [
+            lit("0"),
+            lit("0.0"),
+            lit("0u64"),
+            lit("0_000"),
+            lit(".0"),
+            Node::named(Kind::Name, 1, "Duration::ZERO"),
+            Node::named(Kind::Name, 1, "std::time::Duration::ZERO"),
+            Node::named(Kind::Field, 1, "ZERO").with(vec![Node::named(Kind::Name, 1, "Duration")]),
+            call("Duration::from_millis", lit("0")),
+            call("Duration::from_secs_f64", lit("0.0")),
+        ];
+        for zero in &zeros {
+            assert!(written_zero(zero), "{zero:?}");
+        }
+        let more = [
+            lit("10"),
+            lit("0.5"),
+            lit("1e-3"),
+            Node::named(Kind::Local, 1, "period"),
+            call("Duration::from_millis", lit("10")),
+            Node::named(Kind::Op, 1, "*")
+                .with(vec![lit("10"), Node::named(Kind::Field, 1, "Millisecond")]),
+            Node::new(Kind::Closure, 1),
+            Node::named(Kind::Name, 1, "done"),
+        ];
+        for more in &more {
+            assert!(!written_zero(more), "{more:?}");
+        }
+    }
+}

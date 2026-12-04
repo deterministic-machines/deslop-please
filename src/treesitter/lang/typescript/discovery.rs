@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::is_source_file;
 use crate::Error;
-use crate::model::{NodeId, NodeKind};
+use crate::tree::{NodeId, NodeKind};
 use crate::treesitter::lang::{
     DiscoveredFile, Language, WorkspaceLayout, matches_any_exclude, matches_any_glob,
 };

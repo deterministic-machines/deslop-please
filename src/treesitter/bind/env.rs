@@ -1,0 +1,606 @@
+//! The types of a def's locals, and what a path or a member written in it
+//! names.
+//!
+//! Every def gets an environment from its receiver, its parameters and its
+//! locals, each typed by what it is declared as or bound to: a struct
+//! literal, a call's result, a field reached through another local. That is
+//! what makes `q.push(x)` name `Queue::push` rather than nothing, and what
+//! lets a chain of fields reach a field of a field's type.
+
+use std::collections::HashMap;
+
+use crate::ir::{self, DefKind, Kind};
+use crate::language::Language;
+use crate::tree::NodeId;
+use crate::treesitter::lowered::{Decl, Import, ImportKind, Init};
+
+use super::Binder;
+
+/// A local's name, and the workspace type it holds.
+pub(super) type Env = HashMap<String, usize>;
+
+/// What a value a member is reached through is, as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Recv {
+    SelfValue,
+    Local(String),
+    Path(Vec<String>),
+    Chain {
+        base: Box<Recv>,
+        fields: Vec<String>,
+    },
+    Call(Box<Callee>),
+    Unknown,
+}
+
+/// What a call calls, as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Callee {
+    Path(Vec<String>),
+    Method { receiver: Recv, method: String },
+}
+
+/// What gives a local its value, as far as its type goes.
+enum Value {
+    Struct(Vec<String>),
+    Call(Callee),
+    Chain { base: Recv, fields: Vec<String> },
+    Var(String),
+}
+
+/// What a value evaluates to, when it is a type or a module of the workspace.
+#[derive(Debug, Clone, Copy)]
+enum Found {
+    Type(usize),
+    Module(NodeId),
+}
+
+/// How the code of one def is read: its language, what it calls its
+/// receiver, and what its file imports.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Reader<'a> {
+    pub language: Language,
+    /// The name a Go method gives its receiver.
+    pub receiver: Option<&'a str>,
+    pub imports: &'a [Import],
+}
+
+impl Reader<'_> {
+    /// Whether an import of the file binds `name`.
+    fn imported(self, name: &str) -> bool {
+        self.imports.iter().any(|import| match &import.kind {
+            ImportKind::Named { name: named, alias } => alias.as_deref().unwrap_or(named) == name,
+            ImportKind::Namespace { alias } | ImportKind::Default { alias } => alias == name,
+            ImportKind::Glob | ImportKind::SideEffect => false,
+        })
+    }
+
+    /// Whether `import * as name` binds `name`.
+    fn namespace(self, name: &str) -> bool {
+        self.imports.iter().any(|import| {
+            !import.reexport
+                && matches!(&import.kind, ImportKind::Namespace { alias } if alias == name)
+        })
+    }
+
+    /// A path's segments: `a::b::C` in Rust, `pkg.T` in Go.
+    pub fn segments(self, name: &str) -> Vec<String> {
+        if name.is_empty() {
+            return Vec::new();
+        }
+        let separator = match self.language {
+            Language::Rust => "::",
+            _ => ".",
+        };
+        name.split(separator).map(str::to_owned).collect()
+    }
+
+    /// What a node wraps without changing what it names, as a receiver: in
+    /// Rust a borrow, a deref, `!`, `-`, an index, parentheses, `?`,
+    /// `.await`; in Go a pointer's deref or address, parentheses, and an
+    /// operator of one part.
+    fn wrapped(self, node: &ir::Node) -> Option<&ir::Node> {
+        let wraps = match (self.language, node.kind) {
+            (Language::Python, Kind::Other) => node.name() == "()",
+            (Language::Python, _) => false,
+            (Language::TypeScript, Kind::Other) => matches!(node.name(), "()" | "await"),
+            (Language::TypeScript, _) => false,
+            (Language::Go, Kind::Ref) => true,
+            (Language::Go, Kind::Other) => matches!(node.name(), "*" | "()"),
+            (Language::Go, Kind::Op) => node.children.len() == 1,
+            (Language::Go, _) => false,
+            (_, Kind::Ref | Kind::Index) => true,
+            (_, Kind::Other) => matches!(node.name(), "*" | "()" | "?" | ".await"),
+            (_, Kind::Op) => node.children.len() == 1 && !node.name().ends_with('!'),
+            _ => false,
+        };
+        wraps.then(|| node.children.first()).flatten()
+    }
+
+    /// What `node` is, as the value a member is reached through.
+    pub fn receiver(self, node: &ir::Node) -> Recv {
+        match (self.language, node.kind) {
+            (Language::Go, Kind::Local) if Some(node.name()) == self.receiver => Recv::SelfValue,
+            (Language::Go, Kind::Name) => Recv::Path(self.segments(node.name())),
+            // A Python name is a path when it is a class's, as its capital
+            // says, or an import's; otherwise a variable of its module.
+            (Language::Python, Kind::Name | Kind::Local) if node.name() == "self" => {
+                Recv::SelfValue
+            }
+            (Language::Python, Kind::Name)
+                if node.name().chars().next().is_some_and(char::is_uppercase)
+                    || self.imported(node.name()) =>
+            {
+                Recv::Path(self.segments(node.name()))
+            }
+            // A TypeScript name is a path when it is a class's, as its
+            // capital says, or a module's an `import * as` binds.
+            (Language::TypeScript, Kind::Local) if node.name() == "this" => Recv::SelfValue,
+            (Language::TypeScript, Kind::Name | Kind::Local)
+                if node.name().chars().next().is_some_and(char::is_uppercase)
+                    || self.namespace(node.name()) =>
+            {
+                Recv::Path(self.segments(node.name()))
+            }
+            (Language::TypeScript, Kind::Name | Kind::Local) => Recv::Local(node.name().to_owned()),
+            (_, Kind::Local) if node.name() == "self" => Recv::SelfValue,
+            (_, Kind::Local) => Recv::Local(node.name().to_owned()),
+            (_, Kind::Name) if node.name().contains("::") || !node.children.is_empty() => {
+                Recv::Path(self.segments(node.name()))
+            }
+            (_, Kind::Name) => Recv::Local(node.name().to_owned()),
+            (_, Kind::Field) => {
+                self.chain(node)
+                    .map_or(Recv::Unknown, |(base, fields)| Recv::Chain {
+                        base: Box::new(base),
+                        fields,
+                    })
+            }
+            (_, Kind::Call) => match node.children.first() {
+                Some(function) => Recv::Call(Box::new(self.callee(function))),
+                None => Recv::Unknown,
+            },
+            _ => self
+                .wrapped(node)
+                .map_or(Recv::Unknown, |inner| self.receiver(inner)),
+        }
+    }
+
+    /// A chain of fields, outermost last, and what it starts from.
+    fn chain(self, node: &ir::Node) -> Option<(Recv, Vec<String>)> {
+        let mut fields = Vec::new();
+        let mut current = node;
+        while current.kind == Kind::Field {
+            fields.push(current.name().to_owned());
+            current = current.children.first()?;
+        }
+        fields.reverse();
+        Some((self.receiver(current), fields))
+    }
+
+    pub fn callee(self, node: &ir::Node) -> Callee {
+        match (self.language, node.kind) {
+            (_, Kind::Field) => Callee::Method {
+                receiver: node
+                    .children
+                    .first()
+                    .map_or(Recv::Unknown, |value| self.receiver(value)),
+                method: node.name().to_owned(),
+            },
+            (_, Kind::Name) => Callee::Path(self.segments(node.name())),
+            (Language::Go | Language::Python | Language::TypeScript, Kind::Local) => {
+                Callee::Path(vec![node.name().to_owned()])
+            }
+            // `new X()` calls what `X` names.
+            (Language::TypeScript, Kind::Other) if node.name() == "new" => node
+                .children
+                .first()
+                .map_or(Callee::Path(Vec::new()), |made| self.callee(made)),
+            (Language::Go, Kind::Index) => node
+                .children
+                .first()
+                .map_or(Callee::Path(Vec::new()), |operand| self.callee(operand)),
+            (Language::Go, Kind::Other) if matches!(node.name(), "()" | "[T]") => node
+                .children
+                .first()
+                .map_or(Callee::Path(Vec::new()), |inner| self.callee(inner)),
+            _ => Callee::Path(Vec::new()),
+        }
+    }
+
+    fn value(self, node: &ir::Node) -> Option<Value> {
+        if self.language == Language::TypeScript {
+            return self.typescript_value(node);
+        }
+        match node.kind {
+            Kind::New => Some(Value::Struct(self.segments(node.name()))),
+            // `new(T)` makes a `T`.
+            Kind::Call
+                if self.language == Language::Go
+                    && node.children.len() == 2
+                    && node.children[0].kind == Kind::Name
+                    && node.children[0].name() == "new" =>
+            {
+                type_path(&node.children[1]).map(|path| Value::Struct(self.segments(path)))
+            }
+            Kind::Call => Some(Value::Call(self.callee(node.children.first()?))),
+            Kind::Field => {
+                let (base, fields) = self.chain(node)?;
+                Some(Value::Chain { base, fields })
+            }
+            Kind::Local | Kind::Name
+                if matches!(self.language, Language::Go | Language::Python) =>
+            {
+                Some(Value::Var(node.name().to_owned()))
+            }
+            Kind::Local | Kind::Name => {
+                let name = node.name();
+                (node.children.is_empty() && !name.contains("::") && name != "self")
+                    .then(|| Value::Var(name.to_owned()))
+            }
+            // Go gives a value's type through `&` and parentheses only.
+            Kind::Ref => self.value(node.children.first()?),
+            Kind::Other if self.language == Language::Go && node.name() == "()" => {
+                self.value(node.children.first()?)
+            }
+            _ if matches!(self.language, Language::Go | Language::Python) => None,
+            _ => self.value(self.wrapped(node)?),
+        }
+    }
+}
+
+impl Reader<'_> {
+    /// A TypeScript value, as far as its type goes: what `new` makes, what a
+    /// call returns, a chain of members, or another variable; nothing seen
+    /// through parentheses or `await`.
+    fn typescript_value(self, node: &ir::Node) -> Option<Value> {
+        match node.kind {
+            Kind::Call => {
+                let callee = node.children.first()?;
+                match callee.children.first() {
+                    Some(made)
+                        if callee.kind == Kind::Other
+                            && callee.name() == "new"
+                            && matches!(made.kind, Kind::Name | Kind::Local) =>
+                    {
+                        Some(Value::Struct(self.segments(made.name())))
+                    }
+                    _ => Some(Value::Call(self.callee(callee))),
+                }
+            }
+            Kind::Field => {
+                let (base, fields) = self.chain(node)?;
+                Some(Value::Chain { base, fields })
+            }
+            Kind::Local | Kind::Name if node.name() != "this" => {
+                Some(Value::Var(node.name().to_owned()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The path of the type `new(T)` is given, through a pointer or
+/// parentheses.
+fn type_path(node: &ir::Node) -> Option<&str> {
+    match node.kind {
+        Kind::Name => Some(node.name()),
+        Kind::Other if matches!(node.name(), "*" | "()") => type_path(node.children.first()?),
+        _ => None,
+    }
+}
+
+impl Binder {
+    /// The types `decl`'s code can name: `self`, its parameters, and each of
+    /// its locals in the order they are written.
+    pub(super) fn local_env(
+        &self,
+        file: usize,
+        decl: &Decl,
+        entry: usize,
+        reader: Reader<'_>,
+    ) -> Env {
+        let module = self.scope_of(file, decl.scope);
+        let mut env = Env::new();
+        let self_type = self.self_type(entry);
+        if let Some(parent) = self_type {
+            for name in ["self", "this", "Self"] {
+                env.insert(name.to_owned(), parent);
+            }
+        }
+        for param in decl.def.params.iter().filter(|param| !param.receiver) {
+            let Some(ty) = param.ty.as_ref().and_then(|ty| self.written(file, ty)) else {
+                continue;
+            };
+            if let Some(resolved) = self.resolve_written(module, &ty, self_type) {
+                env.insert(param.name.clone(), resolved);
+            }
+        }
+        for binding in &decl.bindings {
+            let declared = binding
+                .declared
+                .as_ref()
+                .and_then(|ty| self.written(file, ty));
+            let resolved = match (declared, &binding.init) {
+                (Some(ty), _) => self.resolve_written(module, &ty, self_type),
+                (None, Some(init)) => self.init_type(reader, module, &env, init),
+                (None, None) => None,
+            };
+            if let Some(resolved) = resolved {
+                env.insert(binding.name.clone(), resolved);
+            }
+        }
+        env
+    }
+
+    fn init_type(
+        &self,
+        reader: Reader<'_>,
+        module: NodeId,
+        env: &Env,
+        init: &Init,
+    ) -> Option<usize> {
+        match init {
+            Init::Value(node) => match reader.value(node)? {
+                Value::Struct(path) => self.type_from_path(module, env, &path),
+                Value::Call(callee) => self.callee_return(module, env, &callee),
+                Value::Chain { base, fields } => {
+                    let chain = Recv::Chain {
+                        base: Box::new(base),
+                        fields,
+                    };
+                    match self.eval_receiver(module, env, &chain)? {
+                        Found::Type(ty) => Some(ty),
+                        Found::Module(_) => None,
+                    }
+                }
+                Value::Var(name) => env.get(&name).copied(),
+            },
+            Init::TupleElement { call, index } => {
+                let Value::Call(callee) = reader.value(call)? else {
+                    return None;
+                };
+                let function = self.resolve_callee(module, env, &callee)?;
+                self.return_tuple_types
+                    .get(&function)?
+                    .get(*index)
+                    .copied()
+                    .flatten()
+            }
+            Init::VariantPayload { path, index } => {
+                let variant = self.resolve_path_in_env(module, env, path)?;
+                let field = self.type_fields.get(&variant)?.get(&index.to_string())?;
+                self.field_types.get(field).copied()
+            }
+        }
+    }
+
+    fn type_from_path(&self, module: NodeId, env: &Env, path: &[String]) -> Option<usize> {
+        if let [name] = path {
+            if let Some(&ty) = env.get(name) {
+                return Some(ty);
+            }
+            if name == "Self" {
+                return env.get("self").copied();
+            }
+        }
+        let ty = super::types::Written {
+            path: path.to_vec(),
+            args: Vec::new(),
+        };
+        self.resolve_written(module, &ty, None)
+    }
+
+    fn resolve_path_in_env(&self, module: NodeId, env: &Env, segments: &[String]) -> Option<usize> {
+        if let [first, member] = segments
+            && first == "Self"
+        {
+            let ty = *env.get("self")?;
+            return self.member_of_type(ty, member, true);
+        }
+        self.resolve_path(module, segments)
+    }
+
+    /// The def a path written as code names: `Self` is the type `self` is,
+    /// and a local's name names no def.
+    pub(super) fn path_ref(&self, module: NodeId, env: &Env, segments: &[String]) -> Option<usize> {
+        let first = segments.first()?;
+        if segments.len() == 1 {
+            if first == "Self" {
+                return env.get("self").copied();
+            }
+            if first == "self" || first == "this" || env.contains_key(first) {
+                return None;
+            }
+        }
+        self.resolve_path_in_env(module, env, segments)
+    }
+
+    /// The member `member` of what `receiver` is: a method first when it is
+    /// called, a field first when it is not.
+    pub(super) fn member_ref(
+        &self,
+        module: NodeId,
+        env: &Env,
+        receiver: &Recv,
+        member: &str,
+        is_call: bool,
+    ) -> Option<usize> {
+        match self.eval_receiver(module, env, receiver)? {
+            Found::Module(node) => self.module_member(node, member),
+            Found::Type(ty) => self.member_of_type(ty, member, is_call),
+        }
+    }
+
+    fn member_of_type(&self, ty: usize, member: &str, prefer_method: bool) -> Option<usize> {
+        let find = |members: &HashMap<usize, HashMap<String, usize>>| {
+            members
+                .get(&ty)
+                .and_then(|members| members.get(member))
+                .copied()
+        };
+        if prefer_method {
+            find(&self.type_methods)
+                .or_else(|| find(&self.type_fields))
+                .or_else(|| find(&self.type_variants))
+        } else {
+            find(&self.type_fields)
+                .or_else(|| find(&self.type_variants))
+                .or_else(|| find(&self.type_methods))
+        }
+    }
+
+    fn resolve_callee(&self, module: NodeId, env: &Env, callee: &Callee) -> Option<usize> {
+        match callee {
+            Callee::Path(segments) => self.resolve_path_in_env(module, env, segments),
+            Callee::Method { receiver, method } => {
+                match self.eval_receiver(module, env, receiver)? {
+                    Found::Type(ty) => self.type_methods.get(&ty)?.get(method).copied(),
+                    Found::Module(target) => self.module_member(target, method),
+                }
+            }
+        }
+    }
+
+    /// The workspace type a call returns.
+    fn callee_return(&self, module: NodeId, env: &Env, callee: &Callee) -> Option<usize> {
+        match callee {
+            Callee::Path(segments) => {
+                let entry = self.resolve_path_in_env(module, env, segments)?;
+                self.returned(entry)
+            }
+            Callee::Method { receiver, method } => match self
+                .eval_receiver(module, env, receiver)?
+            {
+                Found::Type(ty) => {
+                    if let Some(function) = self.type_methods.get(&ty).and_then(|m| m.get(method)) {
+                        return self.return_types.get(function).copied();
+                    }
+                    TRANSPARENT_METHODS.contains(&method.as_str()).then_some(ty)
+                }
+                Found::Module(target) => self.returned(self.module_member(target, method)?),
+            },
+        }
+    }
+
+    /// What calling `entry` gives: a function's return type, or a tuple
+    /// struct itself, as `Wrap(x)` does.
+    fn returned(&self, entry: usize) -> Option<usize> {
+        match self.entries[entry].kind {
+            DefKind::Function => self.return_types.get(&entry).copied(),
+            DefKind::Type => Some(self.resolve_alias(entry)),
+            _ => None,
+        }
+    }
+
+    /// What `expression` evaluates to, when it is a type or a module of the
+    /// workspace.
+    fn eval_receiver(&self, module: NodeId, env: &Env, expression: &Recv) -> Option<Found> {
+        match expression {
+            Recv::SelfValue => env.get("self").copied().map(Found::Type),
+            Recv::Local(name) => env.get(name).copied().map(Found::Type),
+            Recv::Path(segments) => {
+                if let [name] = segments.as_slice() {
+                    if name == "self" || name == "this" || name == "Self" {
+                        return env.get("self").copied().map(Found::Type);
+                    }
+                    if let Some(&ty) = env.get(name) {
+                        return Some(Found::Type(ty));
+                    }
+                }
+                let entry = self.resolve_path(module, segments)?;
+                let found = &self.entries[entry];
+                match found.kind {
+                    DefKind::Type => Some(Found::Type(self.resolve_alias(entry))),
+                    DefKind::Package | DefKind::Module => found.module.map(Found::Module),
+                    _ => None,
+                }
+            }
+            Recv::Chain { base, fields } => {
+                let mut current = self.eval_receiver(module, env, base)?;
+                for field in fields {
+                    current = match current {
+                        Found::Type(ty) => {
+                            let field = self.type_fields.get(&ty)?.get(field)?;
+                            Found::Type(*self.field_types.get(field)?)
+                        }
+                        Found::Module(node) => {
+                            let entry = self.module_member(node, field)?;
+                            let found = &self.entries[entry];
+                            match found.kind {
+                                DefKind::Type => Found::Type(entry),
+                                DefKind::Package | DefKind::Module => Found::Module(found.module?),
+                                _ => return None,
+                            }
+                        }
+                    };
+                }
+                Some(current)
+            }
+            Recv::Call(callee) => self.callee_return(module, env, callee).map(Found::Type),
+            Recv::Unknown => None,
+        }
+    }
+}
+
+/// Standard wrapper, container and borrow methods that give back what their
+/// receiver holds, when that type has no method of the name itself.
+const TRANSPARENT_METHODS: &[&str] = &[
+    "as_deref",
+    "as_deref_mut",
+    "as_mut",
+    "as_ref",
+    "borrow",
+    "borrow_mut",
+    "clone",
+    "cloned",
+    "copied",
+    "deref",
+    "deref_mut",
+    "downgrade",
+    "drain",
+    "entry",
+    "expect",
+    "first",
+    "first_mut",
+    "get",
+    "get_mut",
+    "get_or_insert",
+    "get_or_insert_default",
+    "get_or_insert_with",
+    "get_unchecked",
+    "get_unchecked_mut",
+    "into_inner",
+    "into_iter",
+    "iter",
+    "iter_mut",
+    "last",
+    "last_mut",
+    "lock",
+    "ok",
+    "ok_or",
+    "ok_or_else",
+    "or_default",
+    "or_insert",
+    "or_insert_with",
+    "pop",
+    "pop_back",
+    "pop_front",
+    "read",
+    "remove",
+    "take",
+    "to_owned",
+    "try_borrow",
+    "try_borrow_mut",
+    "try_lock",
+    "try_read",
+    "try_write",
+    "unwrap",
+    "unwrap_or",
+    "unwrap_or_default",
+    "unwrap_or_else",
+    "upgrade",
+    "values",
+    "values_mut",
+    "write",
+];

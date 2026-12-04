@@ -1,17 +1,16 @@
 //! In-process workspace loader: a Cargo, TypeScript/JavaScript, Go, or Python
 //! workspace is read with `toml`, `serde_json`, and `tree-sitter` alone — no
-//! external compiler, language server, or toolchain subprocess — and resolved
-//! into a [`Model`].
+//! external compiler, language server, or toolchain subprocess — and lowered
+//! to the IR.
 //!
 //! The pipeline has three stages: discovery walks the manifests and package or
-//! module declarations into a module tree, extraction parses every file into a
-//! [`summary::FileSummary`] in parallel, and resolution turns the summaries
-//! into items, references and wrappers.
+//! module declarations into a module tree, lowering parses every file into its
+//! defs and their code in parallel, and binding puts the symbols each name
+//! stands for in the IR.
 
+mod bind;
 mod lang;
-mod query;
-mod resolve;
-mod summary;
+mod lowered;
 
 use std::path::{Path, PathBuf};
 
@@ -19,7 +18,6 @@ use rayon::prelude::*;
 
 use crate::Error;
 use crate::configuration::Configuration;
-use crate::model::Model;
 use crate::treesitter::lang::Language;
 use crate::treesitter::lang::go::GoFrontend;
 use crate::treesitter::lang::python::PythonFrontend;
@@ -27,16 +25,40 @@ use crate::treesitter::lang::rust::RustFrontend;
 use crate::treesitter::lang::typescript::TypeScriptFrontend;
 use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout};
 
-/// Build the model of the workspace whose root is above `start`, out of the
-/// languages in `languages`: every language it has, if that is empty.
-///
-/// The frontends read the manifests and sources themselves: nothing here
-/// runs a subprocess, so analysis works without any toolchain on `PATH`.
-pub fn build(
+/// The IR of the workspace whose root is above `start`, out of the languages
+/// in `languages`: every language it has, if that is empty.
+pub fn ir(
     start: &Path,
     configuration: &Configuration,
     languages: &[Language],
-) -> Result<Model, Error> {
+) -> Result<crate::ir::Workspace, Error> {
+    load(start, configuration, languages, |layout, frontends| {
+        let lowered = layout
+            .files
+            .par_iter()
+            .map(|file| {
+                let source = std::fs::read_to_string(&file.abs_path).unwrap_or_default();
+                frontend_of(frontends, file.language).lower_file(file, &source, configuration)
+            })
+            .collect();
+        bind::bind(layout, lowered, frontends)
+    })
+}
+
+/// The number of lines of `source`, blank and comment lines too.
+pub(crate) fn line_count(source: &str) -> usize {
+    source.lines().count()
+}
+
+/// Discover the workspace whose root is above `start`, out of the languages
+/// in `languages`, every language it has if that is empty, and hand its
+/// layout and frontends to `then`.
+fn load<T>(
+    start: &Path,
+    configuration: &Configuration,
+    languages: &[Language],
+    then: impl FnOnce(WorkspaceLayout, &[&dyn LanguageFrontend]) -> T,
+) -> Result<T, Error> {
     let root = workspace_root(start);
     let rust = RustFrontend;
     let typescript = TypeScriptFrontend::new();
@@ -69,16 +91,7 @@ pub fn build(
     for frontend in &frontends {
         frontend.discover(&root, configuration, &mut layout)?;
     }
-    // Stage 2: every file is parsed on its own, so the files run in parallel.
-    let summaries = layout
-        .files
-        .par_iter()
-        .map(|file| {
-            let source = std::fs::read_to_string(&file.abs_path).unwrap_or_default();
-            frontend_of(&frontends, file.language).extract_file(file, &source, configuration)
-        })
-        .collect();
-    Ok(resolve::build_model(layout, summaries, &frontends))
+    Ok(then(layout, &frontends))
 }
 
 /// The frontend that reads `language`, which every discovered file is in.

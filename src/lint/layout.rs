@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Diagnostic, Lint, Location, Picture, in_scope, listed};
-use crate::model::{File, Model, NodeId};
+use crate::analysis::{File, NodeId, Program};
 
 /// The most files and directories one directory holds. Past fifteen names, a
 /// listing is searched rather than read, and its files want directories of
@@ -20,9 +20,9 @@ const MOST_MEMBERS: usize = 15;
 /// files of their own.
 const MOST_LINES: usize = 2_000;
 
-pub fn check(model: &Model, scope: Option<NodeId>) -> Vec<Diagnostic> {
-    let concerned = |file: &File| in_scope(&model.tree, scope, file.module);
-    let mut diagnostics: Vec<Diagnostic> = model
+pub fn check(program: &Program, scope: Option<NodeId>) -> Vec<Diagnostic> {
+    let concerned = |file: &File| in_scope(&program.tree, scope, file.module);
+    let mut diagnostics: Vec<Diagnostic> = program
         .files
         .iter()
         .filter(|file| file.lines > MOST_LINES && concerned(file))
@@ -30,7 +30,7 @@ pub fn check(model: &Model, scope: Option<NodeId>) -> Vec<Diagnostic> {
         .collect();
     // By directory, its members, and whether a file below it is in scope.
     let mut directories: BTreeMap<&str, (BTreeSet<&str>, bool)> = BTreeMap::new();
-    for file in &model.files {
+    for file in &program.files {
         for (directory, member) in holders(&file.path) {
             let (members, below) = directories.entry(directory).or_default();
             members.insert(member);
@@ -41,7 +41,7 @@ pub fn check(model: &Model, scope: Option<NodeId>) -> Vec<Diagnostic> {
         directories
             .iter()
             .filter(|(_, (members, below))| *below && members.len() > MOST_MEMBERS)
-            .map(|(directory, (members, _))| wide_directory(model, directory, members)),
+            .map(|(directory, (members, _))| wide_directory(program, directory, members)),
     );
     diagnostics
 }
@@ -84,7 +84,7 @@ fn long_file(file: &File) -> Diagnostic {
 }
 
 /// The report of `directory`, which holds `members`.
-fn wide_directory(model: &Model, directory: &str, members: &BTreeSet<&str>) -> Diagnostic {
+fn wide_directory(program: &Program, directory: &str, members: &BTreeSet<&str>) -> Diagnostic {
     let inside = if directory.is_empty() {
         String::new()
     } else {
@@ -127,7 +127,7 @@ fn wide_directory(model: &Model, directory: &str, members: &BTreeSet<&str>) -> D
         .filter(|name| members.contains(name))
         .map(|name| format!("{inside}{name}"))
         .chain(
-            (!directory.is_empty() && model.files.iter().any(|file| file.path == beside))
+            (!directory.is_empty() && program.files.iter().any(|file| file.path == beside))
                 .then_some(beside),
         )
         .next();
@@ -151,8 +151,8 @@ fn wide_directory(model: &Model, directory: &str, members: &BTreeSet<&str>) -> D
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::NodeKind;
-    use crate::model::tests::Sample;
+    use crate::analysis::NodeKind;
+    use crate::analysis::tests::Sample;
 
     /// Single-letter names, from `a`, as many as `count`.
     fn letters(count: usize) -> Vec<String> {
@@ -163,14 +163,14 @@ mod tests {
     /// crate's node.
     fn crate_p() -> (Sample, NodeId) {
         let mut sample = Sample::new();
-        let tree = &mut sample.model.tree;
+        let tree = &mut sample.program.tree;
         let p = tree.child(tree.root(), NodeKind::Package, "p");
         sample.file(p, "src/lib.rs", 1);
         (sample, p)
     }
 
     fn keys(sample: &Sample, scope: Option<NodeId>) -> Vec<String> {
-        check(&sample.model, scope)
+        check(&sample.program, scope)
             .into_iter()
             .map(|d| format!("{} {}", d.lint.name(), d.key))
             .collect()
@@ -184,7 +184,7 @@ mod tests {
         }
         assert_eq!(keys(&sample, None), Vec::<String>::new());
         sample.module("o::p");
-        let diagnostics = check(&sample.model, None);
+        let diagnostics = check(&sample.program, None);
         assert_eq!(diagnostics.len(), 1);
         let wide = &diagnostics[0];
         assert_eq!(wide.key, "src/");
@@ -225,7 +225,7 @@ mod tests {
             sample.file(store, &format!("tests/{name}.rs"), 1);
         }
         let location = |sample: &Sample, key: &str| {
-            check(&sample.model, None)
+            check(&sample.program, None)
                 .into_iter()
                 .find(|d| d.key == key)
                 .map(|d| d.location)
@@ -249,8 +249,8 @@ mod tests {
         let (mut sample, p) = crate_p();
         sample.file(p, "src/table.rs", 2_000);
         assert_eq!(keys(&sample, None), Vec::<String>::new());
-        sample.model.files.last_mut().expect("just added").lines = 2_001;
-        let diagnostics = check(&sample.model, None);
+        sample.program.files.last_mut().expect("just added").lines = 2_001;
+        let diagnostics = check(&sample.program, None);
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].key, "src/table.rs");
         assert_eq!(
@@ -263,8 +263,8 @@ mod tests {
     fn a_wide_directory_concerns_what_is_below_it_and_a_long_file_its_module() {
         let (mut sample, p) = crate_p();
         let modules: Vec<NodeId> = letters(15).iter().map(|name| sample.module(name)).collect();
-        sample.model.files[1].lines = 2_001;
-        let tree = &mut sample.model.tree;
+        sample.program.files[1].lines = 2_001;
+        let tree = &mut sample.program.tree;
         let q = tree.child(tree.root(), NodeKind::Package, "q");
         sample.file(q, "q/src/lib.rs", 1);
         let both = ["long-file src/a.rs", "wide-directory src/"];

@@ -1,24 +1,23 @@
 //! Rust frontend using `Cargo.toml` and `tree-sitter-rust`.
 //!
 //! [`RustFrontend`] discovers a pure-TOML Cargo workspace, walks each crate's
-//! `mod` tree, extracts a [`FileSummary`](crate::treesitter::summary::FileSummary)
-//! per file with its inline modules, imports, declarations, and references,
-//! and resolves `use` paths against the discovered tree.
+//! `mod` tree, lowers each file to the IR with its inline modules, imports
+//! and declarations, and binds `use` paths against the discovered tree.
 
 mod cfg;
 mod discovery;
-mod extract;
-mod resolve;
+mod imports;
+mod lower;
 
 use std::path::Path;
 
 use crate::Error;
 use crate::configuration::Configuration;
-use crate::model::NodeId;
+use crate::tree::NodeId;
 use crate::treesitter::lang::{
     DiscoveredFile, Language, LanguageFrontend, ResolvedImport, WorkspaceLayout,
 };
-use crate::treesitter::summary::{FileSummary, RawImport};
+use crate::treesitter::lowered::{Import, Lowered};
 
 /// The Rust language frontend.
 pub struct RustFrontend;
@@ -41,23 +40,23 @@ impl LanguageFrontend for RustFrontend {
         discovery::discover(root, configuration, layout)
     }
 
-    fn extract_file(
+    fn lower_file(
         &self,
         file: &DiscoveredFile,
         source: &str,
-        cargo_config: &Configuration,
-    ) -> FileSummary {
-        extract::extract(file, source, cargo_config)
+        configuration: &Configuration,
+    ) -> Lowered {
+        lower::lower(file, source, configuration)
     }
 
-    fn resolve_import(
+    fn bind_import(
         &self,
         layout: &WorkspaceLayout,
         from_file: &DiscoveredFile,
         from_module: NodeId,
-        import: &RawImport,
+        import: &Import,
     ) -> Option<ResolvedImport> {
-        resolve::resolve_import(layout, from_file, from_module, import)
+        imports::bind_import(layout, from_file, from_module, import)
     }
 }
 
@@ -66,7 +65,7 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
-    use crate::model::NodeKind;
+    use crate::tree::NodeKind;
     use crate::treesitter::lang::{Language, LanguageFrontend, WorkspaceLayout};
 
     fn temp_workspace(name: &str) -> PathBuf {
@@ -104,17 +103,14 @@ mod tests {
             .collect()
     }
 
-    fn extract(
-        layout: &WorkspaceLayout,
-        relative: &str,
-    ) -> crate::treesitter::summary::FileSummary {
+    fn lower(layout: &WorkspaceLayout, relative: &str) -> Lowered {
         let file = layout
             .files
             .iter()
             .find(|file| file.rel_path == relative)
             .unwrap_or_else(|| panic!("no file `{relative}`"));
         let source = std::fs::read_to_string(&file.abs_path).expect("source");
-        RustFrontend.extract_file(file, &source, &Configuration::default())
+        RustFrontend.lower_file(file, &source, &Configuration::default())
     }
 
     #[test]
@@ -132,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_is_discovered_extracted_and_resolved_end_to_end() {
+    fn a_workspace_is_discovered_lowered_and_bound_end_to_end() {
         let root = temp_workspace("end-to-end");
         write(
             &root,
@@ -182,17 +178,17 @@ mod tests {
             ]
         );
 
-        let main = extract(&layout, "app/src/main.rs");
+        let main = lower(&layout, "app/src/main.rs");
         assert_eq!(main.imports.len(), 1);
         let import = &main.imports[0];
-        assert_eq!(import.path_segments, ["lib", "queue", "RunQueue"]);
+        assert_eq!(import.path, ["lib", "queue", "RunQueue"]);
         let file = layout
             .files
             .iter()
             .find(|file| file.rel_path == "app/src/main.rs")
             .unwrap();
         let resolved = RustFrontend
-            .resolve_import(&layout, file, file.module_id, import)
+            .bind_import(&layout, file, file.module_id, import)
             .expect("resolved import");
         let crate::treesitter::lang::ResolvedImport::Module {
             module,
@@ -204,7 +200,7 @@ mod tests {
         assert_eq!(item_name.as_deref(), Some("RunQueue"));
         assert!(!is_glob);
 
-        let queue = extract(&layout, "crates/lib/src/queue.rs");
+        let queue = lower(&layout, "crates/lib/src/queue.rs");
         assert!(queue.decls.iter().any(|decl| decl.name == "RunQueue"));
         assert!(queue.decls.iter().any(|decl| decl.name == "new"));
         std::fs::remove_dir_all(root).unwrap();
@@ -216,10 +212,10 @@ mod fixture_tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
+    use crate::analysis::{ItemKind, Program};
     use crate::configuration::Configuration;
-    use crate::model::NodeKind;
-    use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout};
-    use crate::treesitter::summary::{AccessMode, FileSummary, RawRefKind};
+    use crate::tree::NodeKind;
+    use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout, program_of};
 
     fn fixtures() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
@@ -250,26 +246,29 @@ mod fixture_tests {
             .collect()
     }
 
-    fn extract(layout: &WorkspaceLayout, relative: &str) -> FileSummary {
+    fn lower(layout: &WorkspaceLayout, relative: &str) -> Lowered {
         let file = layout
             .files
             .iter()
             .find(|file| file.rel_path == relative)
             .unwrap_or_else(|| panic!("no file `{relative}`"));
         let source = std::fs::read_to_string(&file.abs_path).expect("source");
-        RustFrontend.extract_file(file, &source, &Configuration::default())
+        RustFrontend.lower_file(file, &source, &Configuration::default())
     }
 
-    fn member_modes(summary: &FileSummary, member: &str) -> Vec<AccessMode> {
-        summary
-            .refs
+    /// Whether each use of the field `member` in the file at `path` only
+    /// reads its value, in the order written.
+    fn copies(program: &Program, path: &str, member: &str) -> Vec<bool> {
+        let suffix = format!("::{member}");
+        program
+            .references
             .iter()
-            .filter_map(|reference| match &reference.kind {
-                RawRefKind::MemberAccess { member: name, .. } if name == member => {
-                    Some(reference.access)
-                }
-                _ => None,
+            .filter(|reference| program.files[reference.file.index()].path == path)
+            .filter(|reference| {
+                let item = &program.items[reference.item.index()];
+                item.kind == ItemKind::Field && item.name.ends_with(&suffix)
             })
+            .map(|reference| reference.copies)
             .collect()
     }
 
@@ -364,63 +363,58 @@ mod fixture_tests {
         let fixtures = fixtures();
         let layout = discover(&fixtures.join("included_module"), &Configuration::default());
         assert_eq!(modules(&layout), ["flags::flags"]);
-        let flags = extract(&layout, "src/flags.rs");
+        let flags = lower(&layout, "src/flags.rs");
+        // An `impl` block has no name of its own until it is bound.
         let names: Vec<&str> = flags.decls.iter().map(|decl| decl.name.as_str()).collect();
         assert_eq!(
             names,
-            [
-                "Flags",
-                "names",
-                "target",
-                "Flags",
-                "for_target",
-                "describe"
-            ]
+            ["Flags", "names", "target", "", "for_target", "describe"]
         );
     }
 
     #[test]
-    fn the_field_leak_fixture_extracts_its_fields_and_reaches() {
+    fn the_field_leak_fixture_lowers_its_fields_and_reaches() {
         let fixtures = fixtures();
-        let layout = discover(&fixtures.join("field_leak"), &Configuration::default());
-        let ring = extract(&layout, "src/queue/ring.rs");
+        let root = fixtures.join("field_leak");
+        let layout = discover(&root, &Configuration::default());
+        let ring = lower(&layout, "src/queue/ring.rs");
         let names: Vec<&str> = ring.decls.iter().map(|decl| decl.name.as_str()).collect();
         assert_eq!(
             names,
-            [
-                "RunQueue", "items", "head", "limit", "RunQueue", "new", "full"
-            ]
+            ["RunQueue", "items", "head", "limit", "", "new", "full"]
         );
         let full = ring.decls.iter().find(|decl| decl.name == "full").unwrap();
-        assert!(full.takes_self);
-        assert!(full.self_is_shared_ref);
-        assert!(full.body_summary.as_ref().unwrap().computes);
+        let receiver = full.def.params.first().expect("a receiver");
+        assert!(receiver.receiver);
+        assert_eq!(receiver.ty.as_ref().map(|ty| ty.name.as_str()), Some("&"));
+
+        let program = program_of(&root, &RustFrontend, &Configuration::default());
+        let full = program
+            .items
+            .iter()
+            .position(|item| item.name == "RunQueue::full")
+            .expect("full");
         assert!(
-            full.body_summary
-                .as_ref()
-                .unwrap()
-                .accessor_candidate
-                .is_none()
-        );
-
-        let policy = extract(&layout, "src/sched/policy.rs");
-        assert_eq!(
-            member_modes(&policy, "items"),
-            [AccessMode::Work, AccessMode::MethodCall]
+            !program
+                .wrappers
+                .contains_key(&crate::analysis::ItemId::new(full)),
+            "full works something out, so it is no accessor"
         );
         assert_eq!(
-            member_modes(&policy, "head"),
-            [AccessMode::CopyOrRead, AccessMode::Work]
-        );
-
-        let report = extract(&layout, "src/sched/report.rs");
-        assert_eq!(
-            member_modes(&report, "items"),
-            [AccessMode::MethodCall, AccessMode::MethodCall]
+            copies(&program, "src/sched/policy.rs", "items"),
+            [false, false]
         );
         assert_eq!(
-            member_modes(&report, "head"),
-            [AccessMode::CopyOrRead, AccessMode::CopyOrRead]
+            copies(&program, "src/sched/policy.rs", "head"),
+            [true, false]
+        );
+        assert_eq!(
+            copies(&program, "src/sched/report.rs", "items"),
+            [false, false]
+        );
+        assert_eq!(
+            copies(&program, "src/sched/report.rs", "head"),
+            [true, true]
         );
     }
 }
