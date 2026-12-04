@@ -1,24 +1,6 @@
-//! Code, as nodes. Go's syntax lowers as `docs/ir.md` says, and as this:
-//!
-//! - A method's receiver, a parameter and a local are `local`s. Another
-//!   identifier is a `name`.
-//! - `&x` is a `ref`; `*x` an `other` named `*`; `!x`, `-x`, `^x` and `<-x`
-//!   `op`s of one part; `(x)` an `other` named `()`; `x[i:j]` one named
-//!   `[:]`; `x.(T)` one named `.()`; a list of values one named `,`.
-//! - `T{..}` is a `new` when `T` names a type, each field it gives an `init`
-//!   named by its key or its place; a literal of a slice, an array, a map or
-//!   a struct written in place is an `other` named `{}`, holding its type and
-//!   its elements, each keyed one an `other` named `:`.
-//! - `new(T)` is a `call` of `new`, holding the type.
-//! - `a, b := x, y` is a `let` for each name; `a, b := f()` an `other` named
-//!   `let`: the value, then a `let` for each name. `a, b = x, y` is one
-//!   `assign` of two `other`s named `,`; `x += y` an `assign` of `x` and an
-//!   `op` named `+=` holding `y`.
-//! - `if`, `switch` and `select` are `branch`es, each case an `other` named
-//!   `case` or `default`; a statement before one makes a `block` of the two.
-//!   A `for` is a `loop`: what it ranges over and what each turn binds, or
-//!   its condition, its body and its step.
-//! - `go`, `defer`, `x <- v` (named `<-`), a label and a jump are `other`s.
+//! Go code, lowered to the kinds in `docs/ir.md`. A selector's base
+//! can be a value or an imported package. A composite literal names the
+//! fields it initializes when its type is written as a name.
 
 use tree_sitter::Node;
 
@@ -54,8 +36,8 @@ impl Lowerer<'_> {
                     .unwrap_or_default();
                 let operand = self.parts(node, &["operand"]);
                 match operator.as_str() {
-                    "&" => super::node(Kind::Ref, line, "&", operand),
-                    "*" => super::node(Kind::Other, line, "*", operand),
+                    "&" => super::node(Kind::Address, line, "&", operand),
+                    "*" => super::node(Kind::Deref, line, "*", operand),
                     _ => super::node(Kind::Op, line, &operator, operand),
                 }
             }
@@ -67,10 +49,7 @@ impl Lowerer<'_> {
                 let parts = self.parts(node, &["left", "right"]);
                 super::node(Kind::Op, line, &operator, parts)
             }
-            "parenthesized_expression" => {
-                let inner = self.all(node);
-                super::node(Kind::Other, line, "()", inner)
-            }
+            "parenthesized_expression" => ir::Node::ungroup(line, self.all(node)),
             "index_expression" => {
                 let parts = self.parts(node, &["operand", "index"]);
                 if parts.len() == 2 {
@@ -81,7 +60,7 @@ impl Lowerer<'_> {
             }
             "slice_expression" => {
                 let parts = self.parts(node, &["operand", "start", "end", "capacity"]);
-                super::node(Kind::Other, line, "[:]", parts)
+                super::node(Kind::Slice, line, "[:]", parts)
             }
             "type_assertion_expression" => {
                 let mut parts = self.parts(node, &["operand"]);
@@ -117,12 +96,12 @@ impl Lowerer<'_> {
             | "negated_type" => self.type_node(node),
             "expression_list" => {
                 let items = self.all(node);
-                super::node(Kind::Other, line, ",", items)
+                ir::Node::new(Kind::Group, line).with(items)
             }
             "literal_value" => self.literal_value(node, None),
             "variadic_argument" => {
                 let inner = self.all(node);
-                super::node(Kind::Other, line, "...", inner)
+                super::node(Kind::Spread, line, "...", inner)
             }
             "block" | "statement_list" => {
                 let mut parts = Vec::new();
@@ -393,7 +372,9 @@ impl Lowerer<'_> {
             "inc_statement" | "dec_statement" => {
                 let operator = if kind == "inc_statement" { "++" } else { "--" };
                 let operand = self.all(node);
-                out.push(node_named(Kind::Op, line, operator, operand));
+                let operation = ir::Node::named(Kind::Op, line, operator);
+                let parts = operand.into_iter().chain([operation]).collect();
+                out.push(ir::Node::new(Kind::Assign, line).with(parts));
             }
             "var_declaration" | "const_declaration" => {
                 for spec in children(node) {
@@ -450,7 +431,7 @@ impl Lowerer<'_> {
                     [one] => Some(self.expr(*one)),
                     _ => {
                         let all = values.into_iter().map(|value| self.expr(value)).collect();
-                        Some(node_named(Kind::Other, line, ",", all))
+                        Some(ir::Node::new(Kind::Group, line).with(all))
                     }
                 };
                 out.push(ir::Node::new(Kind::Return, line).with(value.into_iter().collect()));
@@ -515,7 +496,7 @@ impl Lowerer<'_> {
                     "defer"
                 };
                 let inner = self.all(node);
-                out.push(node_named(Kind::Other, line, name, inner));
+                out.push(node_named(Kind::Op, line, name, inner));
             }
             "send_statement" => {
                 let parts = self.parts(node, &["channel", "value"]);
@@ -597,9 +578,16 @@ impl Lowerer<'_> {
                 .collect();
             return lets(self, values);
         }
-        let mut parts: Vec<ir::Node> = values.into_iter().map(|value| self.expr(value)).collect();
-        parts.extend(lets(self, vec![None; names.len()]));
-        vec![node_named(Kind::Other, line, "let", parts)]
+        let values: Vec<ir::Node> = values.into_iter().map(|value| self.expr(value)).collect();
+        let value = match <[ir::Node; 1]>::try_from(values) {
+            Ok([value]) => value,
+            Err(values) => ir::Node::new(Kind::Group, line).with(values),
+        };
+        vec![ir::Node::binding(
+            line,
+            lets(self, vec![None; names.len()]),
+            vec![value],
+        )]
     }
 
     /// `var` or `const` in a body.
@@ -629,7 +617,7 @@ impl Lowerer<'_> {
                 [one] => lowerer.expr(*one),
                 _ => {
                     let all = items.into_iter().map(|item| lowerer.expr(item)).collect();
-                    node_named(Kind::Other, line, ",", all)
+                    ir::Node::new(Kind::Group, line).with(all)
                 }
             }
         };
@@ -676,7 +664,8 @@ impl Lowerer<'_> {
                             _ => self.expr(target),
                         })
                         .collect();
-                    parts.push(node_named(Kind::Other, line, "=", targets));
+                    let target = ir::Node::new(Kind::Group, line).with(targets);
+                    parts.push(ir::Node::new(Kind::Assign, line).with(vec![target]));
                 }
                 parts.extend(body);
                 ir::Node::new(Kind::Loop, line).with(parts)
@@ -750,7 +739,7 @@ impl Lowerer<'_> {
                     .into_iter()
                     .next()
                     .unwrap_or_else(|| ir::Node::new(Kind::Block, line)),
-                _ => node_named(Kind::Other, line, ",", targets),
+                _ => ir::Node::new(Kind::Group, line).with(targets),
             };
             let value = value.unwrap_or_else(|| ir::Node::named(Kind::Other, line, "<-"));
             return ir::Node::new(Kind::Assign, line).with(vec![target, value]);
@@ -768,10 +757,7 @@ impl Lowerer<'_> {
                 binding.children = value.into_iter().collect();
                 binding
             }
-            _ => {
-                let parts = value.into_iter().chain(lets).collect();
-                node_named(Kind::Other, line, "let", parts)
-            }
+            _ => ir::Node::binding(line, lets, value.into_iter().collect()),
         }
     }
 }

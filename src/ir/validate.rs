@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use super::{Def, DefKind, Kind, Node, VERSION, Workspace};
+use super::{Def, DefKind, Kind, Node, Type, VERSION, Workspace};
 
 /// Every way `workspace` breaks the rules, each a sentence; none if it keeps
 /// them.
@@ -68,6 +68,15 @@ pub fn validate(workspace: &Workspace) -> Vec<String> {
         if def.kind == DefKind::Package && def.language.is_none() {
             problems.push(format!("package `{symbol}` has no language"));
         }
+        let types = def
+            .ty
+            .iter()
+            .chain(&def.implements)
+            .chain(&def.bounds)
+            .chain(def.params.iter().filter_map(|param| param.ty.as_ref()));
+        for ty in types {
+            check_type(ty, symbol, &mut problems);
+        }
         let defaults = def.params.iter().filter_map(|param| param.default.as_ref());
         for node in def.annotations.iter().chain(defaults).chain(&def.body) {
             check_node(node, symbol, &mut problems);
@@ -81,8 +90,27 @@ fn check_node(node: &Node, holder: &str, problems: &mut Vec<String>) {
     let count = node.children.len();
     let fits = match node.kind {
         Kind::Local | Kind::Lit => count == 0,
-        Kind::Field | Kind::Init | Kind::Ref => count == 1,
-        Kind::Index | Kind::Assign => count == 2,
+        Kind::Field
+        | Kind::Init
+        | Kind::Ref
+        | Kind::Address
+        | Kind::Deref
+        | Kind::Propagate
+        | Kind::Await
+        | Kind::View
+        | Kind::Spread
+        | Kind::Declare
+        | Kind::Remove => count == 1,
+        Kind::Index | Kind::Lookup => count == 2,
+        Kind::Assign => (1..=2).contains(&count),
+        Kind::Bind => {
+            (1..=2).contains(&count)
+                && node
+                    .children
+                    .last()
+                    .is_some_and(|pattern| pattern.kind == Kind::Group)
+        }
+        Kind::Slice => (1..=4).contains(&count),
         Kind::Call => count >= 1,
         Kind::Let | Kind::Return => count <= 1,
         Kind::Branch | Kind::Loop | Kind::Closure => count >= 1,
@@ -94,7 +122,7 @@ fn check_node(node: &Node, holder: &str, problems: &mut Vec<String>) {
             matches!(child.kind, Kind::Init | Kind::Name)
                 || (child.kind == Kind::Other && child.name() == "..")
         }),
-        Kind::Block | Kind::Op | Kind::Other => true,
+        Kind::Block | Kind::Op | Kind::Other | Kind::Group | Kind::Template => true,
     };
     if !fits {
         problems.push(format!(
@@ -114,7 +142,18 @@ fn check_node(node: &Node, holder: &str, problems: &mut Vec<String>) {
             node.line
         ));
     }
+    if let Some(ty) = &node.ty {
+        check_type(ty, holder, problems);
+    }
     for child in &node.children {
         check_node(child, holder, problems);
+    }
+}
+
+fn check_type(ty: &Type, holder: &str, problems: &mut Vec<String>) {
+    for ty in ty.walk() {
+        if let Some(query) = &ty.query {
+            check_node(query, holder, problems);
+        }
     }
 }

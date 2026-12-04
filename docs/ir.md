@@ -117,10 +117,17 @@ constant.
 | `exported` | the language lets code outside its module or type name it |
 | `implements` | for an `impl` block, and for what is written in one: the trait or interface it is written to satisfy, as a type |
 | `type` | a field's or constant's type; a function's return type; the type an `impl` block is for; what a type alias stands for |
-| `params` | a function's parameters in order, each a `name`, a `type`, and a `default`: the value it takes when a call gives none, as a node; a receiver is the first, with `receiver` set |
+| `params` | a function's parameters in order, each with a `name`, its written `type`, and a `default` node for a value a call can leave out. A receiver is first and has `receiver` set. `passing` gives how the parameter receives its value when known |
+| `property` | `get` or `set` for a function declared as a property operation |
+| `instances` | how instances of a type are represented, using the values of a type's `sharing` |
 | `bounds` | the types its generic parameters, its bounds and its `where` clause name, and the supertypes a type is written to extend |
 | `annotations` | the attributes or decorators written on it, each a node |
 | `body` | what is written in it and in no def inside it, as a node |
+
+A parameter's `passing` is `owned` for a value the function receives as its
+own, `copy` for a copy of the caller's value, `pointer` for a pointer to
+storage, `object` for a reference to an object, or `shared_borrow` or
+`mutable_borrow` for a borrow. Leave it out when it is unknown.
 
 `in` and `of` are two different parents. A Rust `impl` block and a Go method
 can be written away from their type: `in` says where the text is, `of` says
@@ -133,45 +140,39 @@ and holds nothing.
 
 ## Type
 
-A type as it is written: a `name`, a `symbol` when the producer is sure, the
-`args` it is applied to, and its `line`. `Option<Arc<Queue>>` is `Option`
-applied to `Arc` applied to `Queue`.
+A type has a `name`, a `symbol` when the producer is sure, the `args` it
+is applied to, and its `line`. The name is still written as in the source.
+For example, `Option<Arc<Queue>>` names `Option` applied to `Arc` applied
+to `Queue`.
 
-What a language builds types with and gives no name of its own is written with
-a name and no symbol: `&` and `&mut` for Rust's references, `*` for a Go
-pointer, `[]` for a slice or array, `()` for a tuple. Each takes what it is
-built from as `args`.
+When the producer knows how the type is built, `form` gives the
+constructor. The constructor has one spelling even when the type's
+`name` is written differently.
 
-Rust's are `&`, `&mut`, `*const`, `*mut`, `[]`, `()`, `!`, `fn` (its
-parameters as one `()`, then what it returns), `impl`, `dyn`, `+` (each
-bound), `as` (`<T as Trait>`: `T`, then `Trait`) and `for` (`for<'a> ..`). A
-lifetime is an arg named as written: `&'a str` is `&` applied to `'a` and
-`str`. A type of another shape is named by its text.
+| Form | Args |
+|---|---|
+| `reference`, `mutable_reference` | the referred-to type, and any lifetime written before it |
+| `pointer` | the pointed-to type |
+| `array`, `slice` | the element, then any names in the length |
+| `tuple`, `results` | the elements, or the values returned together |
+| `union`, `intersection` | the alternatives or the intersected types |
+| `optional` | the type of the value that may be present |
+| `projection` | the type being indexed, then the key type |
+| `map` | the key, then the value |
+| `channel` | the element |
+| `lifetime` | none |
 
-Go's are `*`, `[]` (a slice), `[N]` (an array, named by its length as
-written, which it also takes as args when the length names a constant),
-`[...]`, `map` (the key, then the value), `chan`, `<-chan` and `chan<-`,
-`fn` (its parameters as one `()`, then its result), `struct` and
-`interface` (the types of their members), `...` (a variadic parameter), and
-`~` and `|` (a constraint's terms). A function's several results are one
-`()`. A type of another package is named `pkg.T`.
+A type's `sharing` describes what a copy of its value shares with the
+original. A `handle` carries access to storage, as a pointer or slice
+descriptor does. An `object` value holds a reference to an object with
+its own identity. A type that queries the type of an expression may have
+a `query` node holding that expression.
 
-Python's are the annotations: a name or a dotted path is a type of that name;
-`X[A, B]` is `X` applied to `A` and `B`; `A | B` is a type named `|` of its
-members; a string that holds a path is that path, written ahead of its
-definition. Anything else is named by its text. Every part of an annotation
-is at the line it starts on.
-
-TypeScript's are `|` and `&` (their members), `[]` (an array's element, or
-`T` and `K` for `T[K]`), `()` (a tuple's elements), `readonly`, `?`, `...`,
-`keyof`, `infer`, `is` and `asserts` (what they apply to), `typeof` (what it
-queries, named by its text and applied to the type arguments given it), `fn`
-and `new` (the parameters as one `()`, what is returned, then the bounds of
-its generic parameters), `{}` (the types of an object type's members) and
-`?:` (a conditional type's four parts). A name or a dotted path is a type of
-that name; `X<A, B>` is `X` applied to `A` and `B`. A predefined type, a
-literal and `this` are named by their text and have no symbol. A type of
-another shape is named by its text, applied to the types written in it.
+`form`, `sharing` and `query` are optional. A type with a name and no
+other information is valid. The name and symbol still follow the same
+rules. A constructor the language does not give a name of its own has
+the written spelling as its name and no symbol. Leave out representation
+facts the producer cannot establish.
 
 ## Node
 
@@ -184,7 +185,8 @@ runs first is deepest.
 | `line` | where it is written |
 | `name` | the text the source writes for it: an identifier, a path, an operator, a literal |
 | `symbol` | what `name` stands for, when the producer is sure |
-| `type` | for a `let`, and a Python `assign` or `annotated`: the type written on it; for a TypeScript `call`, the type arguments it is given; for a TypeScript `closure`, what it returns; for a TypeScript `other` that casts or holds types, those types |
+| `qualifier` | on a name used to qualify a member, `import` for an imported name or `namespace` for a namespace import |
+| `type` | the type written on a binding, write, declaration or assertion, the type arguments of a call, the return type of a closure, or the types a node carries |
 | `children` | its parts, in the order the kind gives |
 
 ### Kinds
@@ -194,21 +196,34 @@ runs first is deepest.
 | `name` | a def named by its path | the path | the types written in the path: `Vec::<u32>::new` holds `u32` |
 | `local` | a local, a parameter or the receiver | its name | none |
 | `lit` | a literal | its text | none |
+| `template` | a string with expressions to fill | the string operator | the expressions |
 | `field` | a member of a value: a field, or a method named to be called | the member | the value |
 | `index` | an element of a value | | the value, the index |
+| `lookup` | an element obtained through a value's indexing protocol | | the value, the index |
+| `slice` | a subrange of a value | the slicing operator | the value, then the bounds written |
 | `call` | a call | | what is called, then the arguments |
 | `new` | a value made by naming its type and its fields | the type | an `init` for each field given; an `other` named `..` for a value the rest is taken from |
 | `init` | one field of a `new` | the field | its value |
-| `assign` | a write | | where to, what |
-| `ref` | a borrow, or an address taken | `&` or `&mut` | the place |
+| `assign` | a write | | where to, then what when the source gives a value |
+| `declare` | a place declared without a value | | the place |
+| `remove` | a value or binding removed from a place | the removal operator | the place |
+| `group` | places or values supplied together | | the parts |
+| `ref` | a borrow | `&` or `&mut` | the place |
+| `address` | a writable address taken | the address operator | the place |
+| `deref` | access through a reference or pointer | the dereference operator | the value dereferenced |
+| `propagate` | a value taken on success, or an error returned to the caller | the propagation operator | the result |
+| `await` | a value obtained by waiting for its computation | the await operator | the awaited value |
+| `view` | a type assertion that leaves the runtime value unchanged | the assertion operator | the value |
+| `spread` | a value expanded into arguments or elements | the expansion operator | the value |
 | `let` | a local bound | its name | its value, if it is given one |
+| `bind` | a binding pattern | | the value if given, then a `group` of the pattern's parts |
 | `return` | a return | | the value, if any |
 | `block` | parts that run in order, in one scope | | the parts |
 | `branch` | parts of which one runs | | what is tested, then each arm |
 | `loop` | parts that run any number of times | | what it runs over, what each turn binds, then its body |
 | `closure` | a function written in place | | a `let` for each parameter, then its body |
 | `op` | something worked out from its parts: an operator, a comparison, a macro | the operator or macro | its parts |
-| `other` | anything else: a tuple, a cast, `?`, `*` | what the source calls it | its parts |
+| `other` | anything outside the vocabulary | what the source calls it | its parts |
 
 A method call is a `call` whose first child is a `field`: `q.push(x)` is
 
@@ -219,217 +234,99 @@ call
   local x
 ```
 
-A `let` binds one name. A binding whose pattern is more than a name is an
-`other` named `let`: the value, if any, then the pattern's parts, with a `let`
-for each name it binds. An arm of a `branch` that tests a pattern is an
-`other` named `arm`: the pattern's parts, the guard if any, then the value.
+Grouping parentheses add no node. An assignment to several places has
+a `group` for its target. An assignment that also works out the new
+value has an `op` in its value position. An assignment in a loop can
+omit the value when the loop supplies it.
 
-`op`, `branch` and `loop` say the code works something out. `other` says
-nothing: it only holds its parts.
+A `let` binds one name. A more complex pattern is a `bind` with a
+`let` for each name it binds. An arm of a `branch` that tests a pattern
+is an `other` named `arm` holding the pattern, guard and arm value.
 
-What is left for later, and is an `other` until then: `await`, `defer`, what
-runs when a scope ends.
+`op`, `branch` and `loop` say the code works something out. `other`
+only holds its parts.
 
 ### Rust
 
-How the Tree-sitter producer lowers what Rust writes:
-
-- `self` is a `local`. A path is a `name` written with `::`. An identifier
-  is a `local` when a parameter or a pattern of the def binds its name
-  anywhere in it, and a `name` otherwise.
-- `*x` is an `other` named `*`, `x?` one named `?`, `x.await` one named
-  `.await` and `(x)` one named `()`, each holding `x`. `!x` and `-x` are
-  `op`s with one part. A tuple is an `other` named `tuple`, an array one
-  named `array`, `x as T` one named `as`, a range one named by its operator.
-- A macro is an `op` named with its `!`, `println!`, holding its arguments as
-  code where they parse as such, at the lines they are written on. `vec!`
-  only builds a value and is an `other`.
-- `x.m::<T>()` calls an `other` named `::<>` that holds the `field` and the
-  types.
-- A `new` whose type is written as a path with `::` also holds that path as
-  a `name`.
-- An item written in a block is a def of its own, and a `use` an import of
-  its module; each leaves an `other` named by its syntax where it is written.
-- A closure is a `closure`: a `let` for each parameter, then its body. A `for`
-  is a `loop` of what it runs over, the binding of its pattern, and its body.
-- An attribute is a `name` of its path, `#[test]`; a `call` of that path
-  with an `other` named by the text of each argument,
-  `#[tokio::test(start_paused = true)]`; or, for `#[path = "a.rs"]`, an
-  `other` named `=` holding the `name` and a `lit` of the value.
-  `pub(in path)` is an annotation too: an `other` named `pub` holding the
-  path.
-- What `#[cfg(..)]` leaves out of the build is left out of the IR.
-- The methods of a trait's `impl` block, and its other items, have the
-  block's `implements`.
+- Paths use `::`. `self` and names a parameter or a pattern binds are
+  `local` nodes. A method's receiver tells how it takes `self`.
+- `&x` and `&mut x` borrow, `*x` dereferences, `x?` propagates and
+  `x.await` awaits. `for` holds the collection, its binding and its body.
+- `&` and `&mut` are reference forms. `*const` and `*mut` use the
+  pointer form. `[]` has the slice or array form, and `()` the tuple
+  form. Other constructors include `fn`, `impl`, `dyn`, `+`, `as`,
+  `!` and `for`. A written lifetime is a type argument with form `lifetime`.
+- A macro is an `op` with its `!`, holding the arguments that parse as
+  code. `vec!` builds a value and is an `other`. A method's turbofish
+  holds the member and its types. A struct literal is a `new`.
+- An attribute holds its path, arguments or value as written. Conditional
+  compilation leaves out inactive code. A trait's `impl` and its members
+  carry the implemented type.
 
 ### Go
 
-How the Tree-sitter producer lowers what Go writes:
-
-- A Go module, by its `go.mod`, is a `package` def; each directory of it with
-  Go files is a `module` def, `in` it. A method is a `function` written in an
-  `impl` def named by its receiver's type, whose `type` is that type; its
-  receiver is its first parameter. A method of an interface is a `function`
-  `of` the interface, whose receiver has a name of `_` and no type.
-- `const` and `var` write a `constant` for each name; the first holds the
-  value, or an `other` named `,` of the values. A struct's fields are
-  `field`s, an embedded one named by its type's last segment.
-- A type's underlying type, unless it is a struct or an interface, and the
-  types an interface embeds or lists are its `bounds`, with the constraints
-  of its type parameters. A Go type has no `type`.
-- The receiver, a parameter and a local are `local`s, and so is `_`. Another
-  identifier is a `name`; a builtin's has no symbol. A package before a
-  selector is a `name`, and the selector a `field`.
-- `&x` is a `ref`; `*x` an `other` named `*`; `!x`, `-x`, `^x` and `<-x`
-  `op`s of one part; `(x)` an `other` named `()`; `x[i:j]` one named `[:]`;
-  `x.(T)` one named `.()`; `T(x)` one named `as`, holding the type and the
-  value; a list of values one named `,`; `f(xs...)` passes an `other` named
-  `...`.
-- `T{..}` is a `new` when `T` names a type, each field it gives an `init`
-  named by its key or its place. A literal of a slice, an array, a map or a
-  struct written in place is an `other` named `{}`, holding its type and its
-  elements, each keyed one an `other` named `:`. `new(T)` is a `call` of
-  `new`, holding the type. A type written where code goes is a `name`, or an
-  `other` named as in [Type](#type).
-- `a, b := x, y` is a `let` for each name; `a, b := f()` an `other` named
-  `let`: the value, then a `let` for each name. `var` and `const` in a body
-  are the same, with the type on each `let`. `a, b = x, y` is one `assign`
-  of two `other`s named `,`; `x += y` an `assign` of `x` and an `op` named
-  `+=` holding `y`; `x++` an `op` named `++`.
-- `if`, `switch` and `select` are `branch`es, each case an `other` named
-  `case` or `default`; a statement before one makes a `block` of the two. A
-  `for` is a `loop`: what it ranges over and what each turn binds (an
-  `other` named `=` of the targets, when it assigns them), or its condition,
-  its body and its step.
-- `go` and `defer` are `other`s named so, holding the call; `ch <- v` one
-  named `<-`; a label one named `label`; `break`, `continue`, `goto` and
-  `fallthrough` one each, named so; a type declared in a body one named
-  `type`, holding the types it writes.
-- `import "p"` binds the package's last segment, skipping a major version
-  `/vN`; `import . "p"` brings in all it exports, and `import _ "p"` nothing.
+- A module from `go.mod` is a `package`. Directories with Go code are its
+  modules. A method is in an `impl` for its receiver's type. An embedded
+  field is named for the last part of its type.
+- A receiver is a `local` whose name is the receiver parameter. A selector
+  is a `field`. `&x` takes a writable address, `*x` dereferences, and
+  `x[i:j]` slices. `T{..}` is a `new` when it names a type. `new(T)`
+  is a call.
+- `a, b := f()` is a `bind` with one value and two bindings. `a, b = x, y`
+  uses a `group` for each side. `++` and `--` work out the value an
+  assignment writes. A range loop has `let` nodes for new names or an
+  `assign` for existing places. A variadic argument expands with `spread`.
+  `go` and `defer` are operations that start or arrange a call.
+- A pointer, slice, map or channel carries a handle. An array keeps its
+  element and any names written in its length. Several return values have
+  form `results`. Function parameters grouped as a type use `tuple`.
+- A named type's underlying type, when it is neither a struct nor an
+  interface, is one of its bounds. Imports use the last package segment
+  before any major version suffix. A dot import brings in the exports.
 
 ### Python
 
-How the Tree-sitter producer lowers what Python writes:
-
-- Each top-level directory of an import root, and each file directly in one,
-  is a `package` def; each directory and file below a `module` def, a
-  directory's `__init__.py` being the directory itself. `import a.b` and
-  `from .a import b` name a module of the workspace by its dotted path from a
-  top-level package, or by dots counted up from the importing file's package;
-  `from m import x` names the submodule `x` when there is one. An import in a
-  package's `__init__.py`, outside every function, re-exports what it binds.
-- A `class` or a `def` written directly in a module or in a class's body is
-  a def; one written anywhere else is code where it is written. A class is a
-  `type`, `of` the class it is written in; the classes it extends are its
-  `bounds`, and its other arguments and its body's statements its `body`. A
-  `def` is a `function`, `of` its class. Its first parameter is a receiver
-  when it is named `self` and the method is no `staticmethod` or
-  `classmethod`. Decorators are `annotations`, each the expression written.
-- A name assigned outside every `def` and `class` is a `constant`, its value
-  its `body`. One assigned in a class's body, outside its methods, is a
-  `field` of the class the first time it is, and so is each `self.x` a method
-  of it assigns. A field's type is its annotation; failing that, the type of
-  the parameter it is assigned from, or of a literal, a call of a class or a
-  collection its first value is; such a type asks for no symbol, since the
-  code that writes it names it already.
-- A method with no annotation of what it returns, that writes no field and
-  returns one field of `self` once, returns that field's type.
-- `self`, a parameter and a local are `local`s; another identifier is a
-  `name`. A name is local to a function, a `lambda` or a comprehension when
-  it binds it anywhere in its body and does not declare it `global`; a name
-  an import binds never is. A name being bound outside a function asks for
-  no symbol, and neither does one an attribute is read from, unless an
-  import binds it.
-- `a = b` is an `assign`, holding the annotation as its `type`; `a: T` alone
-  is an `other` named `annotated`, holding it too; `a += b` an `assign` of
-  `a` and an `op` named `+=` holding `b`; `(a := b)` an `other` named `:=`.
-- `if` and `match` are `branch`es, each `elif` an `other` named `elif`, each
-  `case` one named `case`; `x if c else y` is a `branch` of `c`, `x` and `y`.
-  `for`, `while` and a comprehension are `loop`s; what a `for` assigns each
-  turn is an `other` named `=` of its targets, and a comprehension's
-  condition one named `if`.
-- `with`, `try`, `raise`, `yield`, `await`, `del`, `assert`, `global` and
-  the like are `other`s named so; `except` and `finally` are `other`s
-  holding their blocks; `x as y` is one named `as`.
-- A `def` written in code is a `let` of its name, bound to a `closure`,
-  through an `other` named `@` of its decorators when it has some; a `class`
-  written in code is an `other` named `class`; a `lambda` is a `closure`.
-- A tuple, a list, a set and a dict are `other`s named `tuple`, `list`,
-  `set` and `dict`, a dict's entry one named `:`; `x[i]` is an `index`, `a:b`
-  an `other` named `:`; `*x` and `**x` `other`s named so; `(x)` one named
-  `()`; a keyword argument one named by its keyword and `=`; a string with
-  fields to fill one named `str` holding them.
+- The top levels of an import root are packages. Below them, directories and
+  files are modules. A package's `__init__.py` is its directory and can
+  re-export imports.
+- A class or function in a module or a class body is a def. A class holds
+  its bases as bounds. A local function is a closure bound by a `let`.
+  A method can declare `self` as its receiver and a property decorator can
+  give it a property operation. A module assignment can define a constant.
+  Class assignments and assignments to `self.x` can define fields.
+- A field's annotation gives its type. A parameter or a first value can
+  supply the type when the annotation is absent. A method with one return
+  of a receiver field and no field writes can use that field's type as its
+  return type. Annotations of object types describe shared object values.
+  A `|` annotation has form `union`.
+- Assignment patterns use groups of targets. An annotation alone is a
+  `declare`. A named expression is an `op` holding its `assign`. A
+  `for` writes its target each turn. `del` removes a place. A subscript
+  uses the indexing protocol and lowers to `lookup`.
+- `with`, `try`, `raise` and `yield` are operations. `await` holds
+  the value waited for. A comprehension is a loop.
 
 ### TypeScript
 
-How the Tree-sitter producer lowers what TypeScript writes:
-
-- A directory with a `package.json` is a `package` def, named by the
-  `name` it gives; each directory and file below it is a `module` def, a
-  file named without its extension. An import's specifier names a module of
-  the workspace as `oxc_resolver` resolves it, with `tsconfig` paths, index
-  files and extension aliases. `export { a as b }` exports `a` as `b`;
-  `export .. from` re-exports.
-- A declaration written in a file, in an `export`, in a `declare`, or
-  directly in a namespace's body is a def; one written anywhere else is code
-  where it is written. A class, an interface, a type alias, an enum and a
-  namespace are `type`s; a function is a `function`; each name a `const`,
-  `let` or `var` binds is a `function` when its value is one, and a
-  `constant` otherwise. The defs come in this order: the declarations,
-  default-exported classes, enum members, fields, constructor fields,
-  methods, then default-exported functions.
-- A class's fields and methods are `field`s and `function`s `of` it, and so
-  is a parameter its constructor makes a field, `constructor(private q: Q)`,
-  whose type, default and decorators are the field's. A method takes `this`
-  as its receiver unless it is `static`; a getter and a setter carry an
-  `other` named `get` or `set` among their `annotations`. An enum's members
-  are its `variant`s. A member is `of` the innermost class or enum whose
-  text holds it.
-- A class's decorators are its `annotations`; the bounds of its generic
-  parameters and the interfaces it implements its `bounds`; and its `body`
-  is an `other` named `extends` of what it extends, the decorators of its
-  members as `other`s named `@`, and what else its body writes. An
-  interface's `type` is a `{}` of its members' types, and its `bounds` those
-  of its generic parameters and what it extends. A type alias's `type` is
-  what it stands for. An enum's `body` is an `assign` for each member given
-  a value; a namespace's, its statements.
-- A constant's def has a `type` and no `body`. Its value is code where it is
-  written, a `let` in the body of its file or its namespace, with the type
-  written on it. A function a `const` binds leaves a `let` of its name, with
-  only its type.
-- `this` and a local are `local`s; another identifier is a `name`. A name is
-  local to a function when its parameters or its body bind it anywhere,
-  outside the functions written in it; a function written inside sees the
-  locals of those around it. A name asks for a symbol where it is called,
-  passed to a call, returned, or made with `new`, and, for what a member is
-  read from, when an `import * as` binds it. A `field` always asks.
-- `new X(a)` is a `call` of an `other` named `new` holding `X`, a `name` of
-  the dotted path when it is one. The type arguments of a call are its
-  `type`, one named `<>`. A function written in code is a `closure`, its
-  `type` a type named `=>` of what it returns and the bounds of its generic
-  parameters; a function declared in code is a `let` of its name bound to
-  one. A class written in code is an `other` named `class`, its fields
-  `assign`s and its methods `let`s of closures; an interface, a type alias,
-  an enum and a namespace written in code are `other`s named so, holding
-  their types as their `type`.
-- `a = b` is an `assign`; `a += b` an `assign` of `a` and an `op` named `+=`
-  holding `b`; `x++` an `op` named `++`; `delete x` one named `delete`;
-  `typeof x` and `void x` `other`s named so.
-- `if`, `switch` and `c ? a : b` are `branch`es, each `case` an `other`
-  named `case` or `default`. `for`, `for .. of`, `while` and `do` are
-  `loop`s: a `for` of its start, its condition, its step and its body; a
-  `for .. of` of what it runs over, what each turn declares (or an `other`
-  named `=` of what it assigns), and its body.
-- `try`, `catch`, `finally`, `throw`, `await`, `yield`, `break`, `continue`,
-  `debugger`, a label and `super` are `other`s named so.
-- An object is an `other` named `object`, each entry one named `:` of its
-  key and value; an array one named `array`; `...x` one named `...`; `(x)`
-  one named `()`; `a, b` one named `,`; a template with fields one named
-  `str` holding them; `x as T`, `x satisfies T`, `<T>x` and `f<T>` `other`s
-  named `as`, `satisfies`, `<T>` and `<>` with the type as their `type`;
-  `x!` one named `!`. A JSX element is an `other` named by its syntax,
-  holding the code written in it.
+- A directory with a `package.json` is a `package`. Directories and files
+  below it are modules. Imports use the module resolver, including
+  `tsconfig` paths and extension aliases.
+- Top-level declarations and declarations directly in a namespace become
+  defs. An initializer of a constant is code in its file or namespace
+  body. Class fields, methods and constructor parameter fields belong to
+  the class. Methods can have an object receiver and a property operation.
+  Enums have variants.
+- A name used as the base of a member through `import * as` is a namespace
+  qualifier. `new X(a)` is a call of a constructor. A closure carries its
+  written return type and bounds. A call can carry its type arguments.
+- A write through destructuring has a group of targets. `for .. of` binds
+  new names or writes existing places. `delete` removes a place and gives
+  back whether it succeeded. `try`, `throw` and `yield` are operations.
+  `as`, `satisfies`, angle-bracket assertions and non-null assertions
+  leave the runtime value unchanged and lower to `view`.
+- Array, tuple, union, intersection, optional and indexed access types
+  give their forms. Arrays and tuples are objects. A class's instances
+  are objects. A `typeof` type carries the expression it queries.
 
 ## Encoding
 
@@ -446,7 +343,9 @@ A def, a file, a type and a node are objects with the fields this document
 names; `in` and `type` are spelled so. A type's `args` and a node's
 `children` are arrays of the same objects, nested as deep as the code is,
 so a reader sets no limit on how deep a line nests. A field that is empty,
-false or absent is left out. A reader takes the IR only when it is well formed: each
+false or absent is left out. Unknown optional type forms, qualifier values,
+passing modes and representations give no information. The IR is well
+formed when each
 def's symbol is its own, every `in`, `of` and file's `module` names a def of
 the right kind, every def's file is one of the workspace's, and each node has
 the children its kind gives.
@@ -506,7 +405,7 @@ def runqueue::sched::policy::next   function  in=runqueue::sched::policy  export
                                     params=[queue: &mut RunQueue]  type=Option<u32>
   block
     let task                                              line 12
-      other ?
+      propagate ?
         call
           field copied
             call
@@ -550,7 +449,7 @@ answer it holds is read from the IR so:
 | `Item.holds_nothing` | its type is a marker's, by name |
 | `Item.may_escape` | it is `exported`, or a `field` node of its name has no symbol |
 | `Reference` | a node or a type with a symbol, in the def that holds it |
-| `Reference.copies` | what holds the node: an `assign` writing to it, a `ref`, an `index`, a `field`, a `call` of a method on it, or none of these |
+| `Reference.copies` | what holds the node, and what copying, borrowing or calling on a value of its type can reach |
 | `Reference.fresh` | the value is a local a `let` bound to a `new`, and a `return` gives it back |
 | `Wrapper::Forwarder` | a body that is one `call`, each argument a parameter |
 | `Wrapper::Accessor` | a body with no `op`, `branch` or `loop`, that only reads, borrows or writes fields of its receiver |

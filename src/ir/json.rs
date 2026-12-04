@@ -13,7 +13,10 @@
 
 use serde_json::{Map, Value, json};
 
-use super::{Def, DefKind, File, Kind, Node, Param, Type, Workspace};
+use super::{
+    Def, DefKind, File, Form, Kind, Node, Param, Passing, Property, Qualifier, Sharing, Type,
+    Workspace,
+};
 
 /// `workspace` as the text of a file.
 pub fn write(workspace: &Workspace) -> String {
@@ -123,6 +126,16 @@ fn def_value(def: &Def) -> Value {
     }
     put_flag(&mut map, "test", def.test);
     put_flag(&mut map, "exported", def.exported);
+    if let Some(property) = def.property {
+        let name = match property {
+            Property::Getter => "get",
+            Property::Setter => "set",
+        };
+        map.insert("property".into(), json!(name));
+    }
+    if let Some(instances) = def.instances {
+        map.insert("instances".into(), json!(instances.name()));
+    }
     if let Some(implements) = &def.implements {
         map.insert("implements".into(), type_value(implements));
     }
@@ -155,6 +168,15 @@ fn read_def(value: &Value) -> Result<Def, String> {
         language: string(value, "language"),
         test: flag(value, "test"),
         exported: flag(value, "exported"),
+        property: match value.get("property").and_then(Value::as_str) {
+            Some("get") => Some(Property::Getter),
+            Some("set") => Some(Property::Setter),
+            _ => None,
+        },
+        instances: value
+            .get("instances")
+            .and_then(Value::as_str)
+            .and_then(Sharing::parse),
         implements: value.get("implements").map(read_type).transpose()?,
         ty: value.get("type").map(read_type).transpose()?,
         params: list(value, "params", read_param)?,
@@ -172,6 +194,9 @@ fn param_value(param: &Param) -> Value {
         map.insert("type".into(), type_value(ty));
     }
     put_flag(&mut map, "receiver", param.receiver);
+    if let Some(passing) = param.passing {
+        map.insert("passing".into(), json!(passing.name()));
+    }
     if let Some(default) = &param.default {
         map.insert("default".into(), node_value(default));
     }
@@ -183,6 +208,10 @@ fn read_param(value: &Value) -> Result<Param, String> {
         name: string(value, "name").unwrap_or_default(),
         ty: value.get("type").map(read_type).transpose()?,
         receiver: flag(value, "receiver"),
+        passing: value
+            .get("passing")
+            .and_then(Value::as_str)
+            .and_then(Passing::parse),
         default: value.get("default").map(read_node).transpose()?,
     })
 }
@@ -193,6 +222,15 @@ fn type_value(ty: &Type) -> Value {
     if let Some(symbol) = &ty.symbol {
         map.insert("symbol".into(), json!(symbol));
     }
+    if let Some(form) = ty.form {
+        map.insert("form".into(), json!(form.name()));
+    }
+    if let Some(sharing) = ty.sharing {
+        map.insert("sharing".into(), json!(sharing.name()));
+    }
+    if let Some(query) = &ty.query {
+        map.insert("query".into(), node_value(query));
+    }
     put_list(&mut map, "args", ty.args.iter().map(type_value));
     map.insert("line".into(), json!(ty.line));
     Value::Object(map)
@@ -202,6 +240,18 @@ fn read_type(value: &Value) -> Result<Type, String> {
     Ok(Type {
         name: string(value, "name").unwrap_or_default(),
         symbol: string(value, "symbol"),
+        form: value
+            .get("form")
+            .and_then(Value::as_str)
+            .and_then(Form::parse),
+        sharing: value
+            .get("sharing")
+            .and_then(Value::as_str)
+            .and_then(Sharing::parse),
+        query: value
+            .get("query")
+            .map(|query| read_node(query).map(Box::new))
+            .transpose()?,
         args: list(value, "args", read_type)?,
         line: number(value, "line"),
     })
@@ -220,6 +270,13 @@ fn node_value(node: &Node) -> Value {
     if let Some(ty) = &node.ty {
         map.insert("type".into(), type_value(ty));
     }
+    if let Some(qualifier) = node.qualifier {
+        let name = match qualifier {
+            Qualifier::Import => "import",
+            Qualifier::Namespace => "namespace",
+        };
+        map.insert("qualifier".into(), json!(name));
+    }
     put_list(&mut map, "children", node.children.iter().map(node_value));
     Value::Object(map)
 }
@@ -231,6 +288,11 @@ fn read_node(value: &Value) -> Result<Node, String> {
         name: string(value, "name"),
         symbol: string(value, "symbol"),
         ty: value.get("type").map(read_type).transpose()?,
+        qualifier: match value.get("qualifier").and_then(Value::as_str) {
+            Some("import") => Some(Qualifier::Import),
+            Some("namespace") => Some(Qualifier::Namespace),
+            _ => None,
+        },
         children: list(value, "children", read_node)?,
     })
 }

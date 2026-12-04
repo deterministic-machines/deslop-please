@@ -315,6 +315,11 @@ impl Lowerer<'_> {
             .map_or_else(|| "_".to_owned(), |name| self.text(name).to_owned());
         let receiver = ir::Param {
             name: receiver_name.clone(),
+            passing: Some(if ty.form == Some(ir::Form::Pointer) {
+                ir::Passing::Pointer
+            } else {
+                ir::Passing::Copy
+            }),
             ty: Some(ty),
             receiver: true,
             default: None,
@@ -374,6 +379,7 @@ impl Lowerer<'_> {
                     name: "_".to_owned(),
                     ty,
                     receiver: false,
+                    passing: None,
                     default: None,
                 });
                 continue;
@@ -385,6 +391,7 @@ impl Lowerer<'_> {
                         .clone()
                         .map(|ty| if at == 0 { ty } else { types::unasked(ty) }),
                     receiver: false,
+                    passing: None,
                     default: None,
                 });
             }
@@ -398,7 +405,7 @@ impl Lowerer<'_> {
         if result.kind() != "parameter_list" {
             return self.ty(result);
         }
-        let mut all = ir::Type::new("()", self.line(result));
+        let mut all = ir::Type::new("()", self.line(result)).formed(ir::Form::Results);
         all.args = self
             .parameters(result)
             .into_iter()
@@ -466,6 +473,7 @@ impl Lowerer<'_> {
             name: "_".to_owned(),
             ty: None,
             receiver: true,
+            passing: None,
             default: None,
         }];
         self.members = true;

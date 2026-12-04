@@ -188,15 +188,8 @@ export class Queue<T> {
 
     let sizes = named(&lowered, "size");
     assert_eq!(sizes.len(), 2, "a getter and a setter");
-    let marker = |decl: &Decl| {
-        decl.def
-            .annotations
-            .iter()
-            .map(|node| node.name().to_owned())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(marker(sizes[0].1), ["get"]);
-    assert_eq!(marker(sizes[1].1), ["set"]);
+    assert_eq!(sizes[0].1.def.property, Some(ir::Property::Getter));
+    assert_eq!(sizes[1].1.def.property, Some(ir::Property::Setter));
 
     let (_, peek) = decl(&lowered, "peek");
     assert_eq!(
@@ -295,6 +288,18 @@ const value = 3;
         value.def.body.is_none(),
         "a constant's value is the module's code"
     );
+}
+
+#[test]
+fn a_type_query_keeps_each_member_of_its_path() {
+    let lowered = lowered("src/query.ts", "type Value = typeof obj.property.value;");
+    let ty = decl(&lowered, "Value").1.def.ty.as_ref().unwrap();
+    let value = ty.query.as_ref().expect("the expression queried");
+    assert_eq!((value.kind, value.name()), (Kind::Field, "value"));
+    let property = &value.children[0];
+    assert_eq!((property.kind, property.name()), (Kind::Field, "property"));
+    let object = &property.children[0];
+    assert_eq!((object.kind, object.name()), (Kind::Name, "obj"));
 }
 
 #[test]

@@ -213,9 +213,7 @@ fn written_type_name(node: &Node) -> Option<String> {
 fn returned(node: &Node, results: usize) -> Vec<Made> {
     let values: Vec<&Node> = match node.children.first() {
         None => Vec::new(),
-        Some(list) if list.kind == Kind::Other && list.name() == "," => {
-            list.children.iter().collect()
-        }
+        Some(list) if list.kind == Kind::Group => list.children.iter().collect(),
         Some(value) => vec![value],
     };
     match values.as_slice() {
@@ -228,8 +226,7 @@ fn returned(node: &Node, results: usize) -> Vec<Made> {
 
 fn made(node: &Node) -> Made {
     match node.kind {
-        Kind::Other if node.name() == "()" => node.children.first().map_or(Made::Other, made),
-        Kind::Ref => match node.children.first() {
+        Kind::Address => match node.children.first() {
             Some(inner) if inner.kind == Kind::New => made(inner),
             _ => Made::Other,
         },
@@ -283,19 +280,15 @@ fn bindings(node: &Node, parent: Option<&Node>, found: &mut impl FnMut(&str, Mad
         Kind::Let if parent.is_some_and(|parent| parent.kind == Kind::Block) => {
             found(node.name(), node.children.first().map_or(Made::Other, made));
         }
-        Kind::Other if node.name() == "let" && parent.is_some_and(|p| p.kind == Kind::Block) => {
-            let values: Vec<&Node> = node
-                .children
-                .iter()
-                .filter(|child| child.kind != Kind::Let)
-                .collect();
-            let names = node.children.iter().filter(|child| child.kind == Kind::Let);
-            for (index, name) in names.enumerate() {
-                let made = match values.as_slice() {
-                    [call] if call.kind == Kind::Call => call_result(call, index),
-                    _ => Made::Other,
-                };
-                found(name.name(), made);
+        Kind::Bind if parent.is_some_and(|p| p.kind == Kind::Block) => {
+            if let Some((pattern, values)) = node.children.split_last() {
+                for (index, name) in pattern.children.iter().enumerate() {
+                    let made = match values {
+                        [call] if call.kind == Kind::Call => call_result(call, index),
+                        _ => Made::Other,
+                    };
+                    found(name.name(), made);
+                }
             }
         }
         Kind::Assign => {
@@ -303,23 +296,13 @@ fn bindings(node: &Node, parent: Option<&Node>, found: &mut impl FnMut(&str, Mad
                 written(target, found);
             }
         }
-        Kind::Other if node.name() == "=" => {
-            for target in &node.children {
-                written(target, found);
-            }
-        }
-        Kind::Ref => {
-            if let Some(target) = node.children.first() {
-                let mut target = target;
-                while target.kind == Kind::Other && target.name() == "()" {
-                    match target.children.first() {
-                        Some(inner) => target = inner,
-                        None => break,
-                    }
-                }
-                if target.kind == Kind::Local {
-                    found(target.name(), Made::Other);
-                }
+        Kind::Address => {
+            if let Some(target) = node
+                .children
+                .first()
+                .filter(|target| target.kind == Kind::Local)
+            {
+                found(target.name(), Made::Other);
             }
         }
         _ => {}
@@ -333,7 +316,7 @@ fn bindings(node: &Node, parent: Option<&Node>, found: &mut impl FnMut(&str, Mad
 fn written(target: &Node, found: &mut impl FnMut(&str, Made)) {
     match target.kind {
         Kind::Local => found(target.name(), Made::Other),
-        Kind::Other if matches!(target.name(), "," | "()") => {
+        Kind::Group => {
             for part in &target.children {
                 written(part, found);
             }

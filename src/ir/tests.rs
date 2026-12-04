@@ -40,9 +40,10 @@ fn run_queue() -> Workspace {
         name: "self".into(),
         ty: Some(Type {
             args: vec![Type::new("Self", 8)],
-            ..Type::new("&", 8)
+            ..Type::new("&", 8).formed(Form::Reference)
         }),
         receiver: true,
+        passing: Some(Passing::SharedBorrow),
         default: None,
     });
     full.body = Some(
@@ -81,6 +82,19 @@ fn a_workspace_written_to_a_file_reads_back_the_same() {
 }
 
 #[test]
+fn a_type_query_and_its_qualifier_read_back() {
+    let mut workspace = run_queue();
+    let mut base = Node::named(Kind::Name, 2, "source");
+    base.qualifier = Some(Qualifier::Namespace);
+    let mut ty = Type::new("typeof", 2).shared(Sharing::Object);
+    ty.query = Some(Box::new(
+        Node::named(Kind::Field, 2, "queue").with(vec![base]),
+    ));
+    workspace.defs[3].ty = Some(ty);
+    assert_eq!(read(&write(&workspace)), Ok(workspace));
+}
+
+#[test]
 fn code_nested_deeper_than_json_readers_allow_reads_back() {
     let mut workspace = run_queue();
     let mut body = Node::new(Kind::Lit, 1);
@@ -98,7 +112,7 @@ fn a_line_holds_one_value() {
 
 #[test]
 fn a_kind_a_reader_does_not_know_is_other() {
-    let text = "{\"version\":0}\n{\"file\":{\"path\":\"a\",\"module\":\"m\",\"body\":{\"kind\":\"await\",\"line\":3,\"children\":[{\"kind\":\"local\",\"line\":3,\"name\":\"x\"}]}}}\n";
+    let text = "{\"version\":0}\n{\"file\":{\"path\":\"a\",\"module\":\"m\",\"body\":{\"kind\":\"future_node\",\"line\":3,\"children\":[{\"kind\":\"local\",\"line\":3,\"name\":\"x\"}]}}}\n";
     let workspace = read(text).unwrap();
     let body = workspace.files[0].body.as_ref().unwrap();
     assert_eq!(body.kind, Kind::Other);

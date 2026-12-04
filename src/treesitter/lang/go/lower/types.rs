@@ -7,7 +7,7 @@
 
 use tree_sitter::Node;
 
-use crate::ir;
+use crate::ir::{self, Form, Sharing};
 use crate::treesitter::lowered::ask;
 
 use super::{Lowerer, children};
@@ -77,7 +77,7 @@ impl Lowerer<'_> {
                     [one] => self.ty(*one),
                     _ => {
                         let args = terms.into_iter().map(|term| self.ty(term)).collect();
-                        built("|", args)
+                        built("|", args).formed(Form::Union)
                     }
                 }
             }
@@ -101,7 +101,14 @@ impl Lowerer<'_> {
                     .into_iter()
                     .map(|inner| self.ty(inner))
                     .collect();
-                built(&name, args)
+                let ty = built(&name, args);
+                match node.kind() {
+                    "pointer_type" => ty.formed(Form::Pointer).shared(Sharing::Handle),
+                    "slice_type" => ty.formed(Form::Slice).shared(Sharing::Handle),
+                    "implicit_length_array_type" => ty.formed(Form::Array),
+                    "channel_type" => ty.formed(Form::Channel).shared(Sharing::Handle),
+                    _ => ty,
+                }
             }
             "array_type" => {
                 let length = node.child_by_field_name("length");
@@ -114,7 +121,7 @@ impl Lowerer<'_> {
                 if let Some(length) = length {
                     args.extend(self.length_names(length));
                 }
-                built(&name, args)
+                built(&name, args).formed(Form::Array)
             }
             "map_type" => {
                 let args = ["key", "value"]
@@ -122,7 +129,7 @@ impl Lowerer<'_> {
                     .filter_map(|field| node.child_by_field_name(field))
                     .map(|part| self.ty(part))
                     .collect();
-                built("map", args)
+                built("map", args).formed(Form::Map).shared(Sharing::Handle)
             }
             "function_type" => {
                 let args = self.function_type_parts(node);
@@ -169,14 +176,14 @@ impl Lowerer<'_> {
     /// result.
     fn function_type_parts(&mut self, node: Node<'_>) -> Vec<ir::Type> {
         let line = self.line(node);
-        let mut parameters = ir::Type::new("()", line);
+        let mut parameters = ir::Type::new("()", line).formed(Form::Tuple);
         if let Some(list) = node.child_by_field_name("parameters") {
             parameters.args = self.declared_types(list);
         }
         let mut parts = vec![parameters];
         if let Some(result) = node.child_by_field_name("result") {
             if result.kind() == "parameter_list" {
-                let mut results = ir::Type::new("()", self.line(result));
+                let mut results = ir::Type::new("()", self.line(result)).formed(Form::Results);
                 results.args = self.declared_types(result);
                 parts.push(results);
             } else {

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use super::code::Code;
 use super::lang::{self, Access, Body, Shape};
 use super::{ItemId, ItemKind, Language, Program, Wrapper};
-use crate::ir::Type;
+use crate::ir::{Def, Passing};
 
 /// Single-argument holders peeled off a field's type when checking that an
 /// accessor's signature writes it.
@@ -144,8 +144,12 @@ fn accessor(program: &Program, code: &Code<'_>, item: ItemId, body: &Body<'_>) -
     if program.items[parent.index()].kind != ItemKind::Type {
         return None;
     }
-    let language = language(program, item);
     let def = code.index.def(item);
+    let passing = def
+        .params
+        .first()
+        .filter(|param| param.receiver)
+        .and_then(|param| param.passing);
     let mut lent: Vec<ItemId> = Vec::new();
     let mut copied: Vec<ItemId> = Vec::new();
     let mut any_write = false;
@@ -155,20 +159,19 @@ fn accessor(program: &Program, code: &Code<'_>, item: ItemId, body: &Body<'_>) -
         if entry.kind != ItemKind::Field || entry.parent != Some(parent) {
             return None;
         }
-        let field_language = language_of_field(program, field);
-        let shape = code
-            .index
-            .def(field)
-            .ty
-            .as_ref()
-            .and_then(|ty| lang::shape(field_language, ty));
-        if !type_mentioned(language, def, shape.as_ref()) {
+        let ty = code.index.def(field).ty.as_ref();
+        let shape = ty.and_then(lang::shape);
+        if !type_mentioned(passing, def, shape.as_ref()) {
             return None;
         }
         any_write |= op.write;
-        let implicit_object_ref = shape
-            .as_ref()
-            .is_some_and(|ty| lang::is_reference_field(language, ty));
+        let implicit_object_ref = ty.is_some_and(|ty| {
+            let instances = code
+                .index
+                .item(ty.symbol.as_deref())
+                .and_then(|item| code.index.def(item).instances);
+            lang::is_reference_field(ty, shape.as_ref(), instances)
+        });
         let lent_op = op.lent
             || (op.shared_borrow && !code.field_copies(program, field, Access::SharedBorrow));
         if candidate.by_value || candidate.returns_copies {
@@ -187,25 +190,15 @@ fn accessor(program: &Program, code: &Code<'_>, item: ItemId, body: &Body<'_>) -
     if lent.is_empty() && copied.is_empty() {
         return None;
     }
-    let receiver = def.params.first().filter(|param| param.receiver);
-    // A Go method that takes its receiver by value can change nothing of it;
-    // a Python method that writes no field lends it to read, but a setter.
-    let shared = match language {
-        Some(Language::Go) => {
-            receiver.is_some_and(|param| param.ty.as_ref().is_none_or(|ty| ty.name != "*"))
-        }
-        Some(Language::Python) => receiver.is_some() && !lang::is_setter(language, def),
-        // Whether a TypeScript method lends its receiver to write is its
-        // body's to say.
-        Some(Language::TypeScript) => receiver.is_some(),
-        _ => receiver
-            .and_then(|param| param.ty.as_ref())
-            .is_some_and(|ty| ty.name == "&"),
+    let shared = match passing {
+        Some(Passing::SharedBorrow | Passing::Copy) => true,
+        Some(Passing::Object) => !lang::is_setter(def),
+        _ => false,
     };
     let to_read = shared
         && !any_write
         && !candidate.lends_to_write
-        && (language == Some(Language::Rust) || lent.is_empty());
+        && (passing == Some(Passing::SharedBorrow) || lent.is_empty());
     Some(Wrapper::Accessor {
         lent,
         copied,
@@ -213,35 +206,31 @@ fn accessor(program: &Program, code: &Code<'_>, item: ItemId, body: &Body<'_>) -
     })
 }
 
-fn language_of_field(program: &Program, field: ItemId) -> Option<Language> {
-    language(program, field)
-}
-
 /// Whether the method's signature writes the field's type, after peeling
 /// holders and allowing what a getter may hand out instead: the type itself,
 /// `[T]` for `Vec<T>`, or what a `String`-like type hands out. A field with
 /// no type always passes, as in an untyped file.
-fn type_mentioned(language: Option<Language>, def: &crate::ir::Def, field: Option<&Shape>) -> bool {
+fn type_mentioned(passing: Option<Passing>, def: &Def, field: Option<&Shape>) -> bool {
     let Some(ty) = field else {
         return true;
     };
-    // A Go receiver's type is written as the method's own.
+    // A method declared on a copied value or pointer names that type in
+    // its signature.
     let params: Vec<&crate::ir::Param> = def
         .params
         .iter()
-        .filter(|param| !param.receiver || language == Some(Language::Go))
+        .filter(|param| {
+            !param.receiver || matches!(passing, Some(Passing::Copy | Passing::Pointer))
+        })
         .collect();
-    if language.is_some_and(Language::objects_passed_by_ref)
-        && def.ty.is_none()
-        && params.is_empty()
-    {
+    if passing == Some(Passing::Object) && def.ty.is_none() && params.is_empty() {
         return true;
     }
     let written: Vec<Shape> = params
         .iter()
         .filter_map(|param| param.ty.as_ref())
         .chain(def.ty.as_ref())
-        .filter_map(|ty: &Type| lang::shape(language, ty))
+        .filter_map(lang::shape)
         .collect();
     let written: Vec<&Shape> = written.iter().collect();
     let peeled = peel_holder(ty);
@@ -339,7 +328,7 @@ pub(super) fn relax(program: &mut Program, code: &Code<'_>, accesses: &[Access])
                 lent,
                 to_read: true,
                 ..
-            }) if !lent.is_empty() => Some(code.fields_copy(program, lent, *access)),
+            }) if !lent.is_empty() => Some(code.fields_copy(lent, *access)),
             _ => None,
         };
         if let Some(copies) = copies {

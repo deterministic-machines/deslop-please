@@ -7,14 +7,13 @@
 //! interface, a type alias, an enum, a namespace, a function, and each name
 //! a `const`, `let` or `var` binds, a function when its value is one. A
 //! class's fields, methods and the parameters its constructor makes fields
-//! are defs of the class, and an enum's members are its variants. The defs
-//! come in the order the old extraction met them: the declarations,
-//! default-exported classes, enum members, fields, constructor fields,
-//! methods, then default-exported functions.
+//! are defs of the class, and an enum's members are its variants. Register
+//! declarations and default-exported classes before looking up their members'
+//! owners. Default-exported functions follow the member passes.
 //!
-//! What a `const` binds is code where it is written, in the module's body or
-//! the namespace's, as the old extraction read it; the constant's def has no
-//! body. So is the type written on a function's name.
+//! A `const` initializer belongs to the module or namespace body because
+//! that is where it runs. The definition carries the type. A function bound
+//! by a declaration leaves its written type at the binding too.
 
 mod expr;
 mod imports;
@@ -195,6 +194,7 @@ struct Contents {
     params: Vec<ir::Param>,
     bounds: Vec<ir::Type>,
     annotations: Vec<ir::Node>,
+    property: Option<ir::Property>,
     body: Option<ir::Node>,
     bindings: Vec<Binding>,
 }
@@ -223,6 +223,7 @@ impl<'s, 't> Lowerer<'s, 't> {
             decl.def.params = contents.params;
             decl.def.bounds = contents.bounds;
             decl.def.annotations = contents.annotations;
+            decl.def.property = contents.property;
             decl.def.body = contents.body;
             decl.bindings = contents.bindings;
         }
@@ -266,6 +267,9 @@ impl<'s, 't> Lowerer<'s, 't> {
         def.file = Some(self.out.path.clone());
         def.line = self.line(node);
         def.test = self.out.test;
+        if kind == DefKind::Type && CLASSES.contains(&node.kind()) {
+            def.instances = Some(ir::Sharing::Object);
+        }
         self.out.decls.push(Decl {
             scope: Scope::File,
             parent,
@@ -492,8 +496,9 @@ impl<'s, 't> Lowerer<'s, 't> {
         }
     }
 
-    /// The names a declarator's pattern binds, as the old extraction read
-    /// them: a property's key where it binds another name.
+    /// Names for top-level declarations. Use an object property's key for
+    /// the definition so the declaration can be found by its written key.
+    /// Scope collection records the local name the pattern binds.
     fn binding_names(&self, node: Node<'_>) -> Vec<String> {
         match node.kind() {
             "identifier" => vec![self.text(node).to_owned()],
@@ -685,12 +690,17 @@ impl<'s, 't> Lowerer<'s, 't> {
         let mut contents = Contents::default();
         let method = self.out.decls[index].parent.is_some();
         if method {
-            contents.annotations = self.accessor_kind(node);
+            contents.property = match (has_token(node, "get"), has_token(node, "set")) {
+                (true, _) => Some(ir::Property::Getter),
+                (_, true) => Some(ir::Property::Setter),
+                _ => None,
+            };
             if !has_token(node, "static") {
                 contents.params.push(ir::Param {
                     name: "this".to_owned(),
                     ty: None,
                     receiver: true,
+                    passing: Some(ir::Passing::Object),
                     default: None,
                 });
             }
@@ -714,15 +724,6 @@ impl<'s, 't> Lowerer<'s, 't> {
         contents
     }
 
-    /// `get` and `set` on an accessor of a class, as annotations named so.
-    fn accessor_kind(&self, node: Node<'_>) -> Vec<ir::Node> {
-        ["get", "set"]
-            .into_iter()
-            .filter(|token| has_token(node, token))
-            .map(|token| ir::Node::named(Kind::Other, self.line(node), token))
-            .collect()
-    }
-
     /// A function's parameters, each with its type and default, and the
     /// decorators written on them. A parameter its constructor makes a field
     /// leaves its type and default to the field.
@@ -734,6 +735,7 @@ impl<'s, 't> Lowerer<'s, 't> {
                 name: self.text(parameter).to_owned(),
                 ty: None,
                 receiver: false,
+                passing: None,
                 default: None,
             });
         }
@@ -775,6 +777,7 @@ impl<'s, 't> Lowerer<'s, 't> {
                 name,
                 ty,
                 receiver: false,
+                passing: None,
                 default,
             });
         }

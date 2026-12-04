@@ -190,6 +190,14 @@ impl Binder {
             let path = site.reader.segments(&ty.name);
             ty.symbol = self.path_symbol(site, &path);
         }
+        ty.form = match ty.symbol.as_deref() {
+            Some("std::option::Option" | "core::option::Option" | "typing.Optional") => {
+                Some(ir::Form::Optional)
+            }
+            Some("typing.Union") => Some(ir::Form::Union),
+            Some("typing.Tuple") => Some(ir::Form::Tuple),
+            _ => ty.form,
+        };
         for arg in &mut ty.args {
             self.bind_type(site, arg);
         }

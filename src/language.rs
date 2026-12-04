@@ -41,15 +41,4 @@ impl Language {
             Language::Python => ".",
         }
     }
-
-    /// Whether values of the language are references to objects, so that
-    /// passing one on hands out the object itself. Rust and Go pass structs
-    /// by value (Go reference types — pointers, slices, maps, channels — are
-    /// handled explicitly).
-    pub fn objects_passed_by_ref(self) -> bool {
-        match self {
-            Language::Rust | Language::Go => false,
-            Language::TypeScript | Language::Python => true,
-        }
-    }
 }
