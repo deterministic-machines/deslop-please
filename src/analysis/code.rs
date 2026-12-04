@@ -249,7 +249,7 @@ impl<'w> Code<'w> {
                     found.extend(node.ty.iter().flat_map(Type::walk).flat_map(queried));
                     if node.kind != Kind::Field
                         || self.index.item(node.symbol.as_deref()).is_some()
-                        || !lang::counts_unplaced(node, above, place.language)
+                        || !lang::counts_unplaced(node, above)
                     {
                         return;
                     }
