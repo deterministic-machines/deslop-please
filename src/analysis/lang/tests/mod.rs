@@ -41,6 +41,7 @@ fn body_of<'w>(workspace: &'w Workspace, language: Language, name: &str) -> Body
 /// from, and whether it is called.
 struct Use<'w> {
     access: Access,
+    result: Option<Access>,
     receiver: Receiver<'w>,
     called: bool,
 }
@@ -62,9 +63,8 @@ fn uses<'w>(workspace: &'w Workspace, language: Language, member: &str) -> Vec<U
                 };
                 found.push(Use {
                     access: access(Some(language), node, above),
-                    receiver: from.map_or(Receiver::Unknown, |value| {
-                        receiver(Some(language), Some(def), value)
-                    }),
+                    result: super::result_access(Some(language), node, above),
+                    receiver: from.map_or(Receiver::Unknown, |value| receiver(Some(def), value)),
                     called: is_callee(node, above),
                 });
             });

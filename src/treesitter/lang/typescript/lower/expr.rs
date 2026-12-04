@@ -1,36 +1,7 @@
-//! Code, as nodes. TypeScript's syntax lowers as `docs/ir.md` says, and as
-//! this:
-//!
-//! - `this` and a local are `local`s; another identifier is a `name`. A name
-//!   asks for a symbol where the old extraction read a reference: called,
-//!   passed to a call, returned, or made with `new`; and, for what a member
-//!   is read from, when an `import * as` binds it. A member asks always.
-//! - `new X(a)` is a `call` of an `other` named `new` holding `X`, a `name`
-//!   of the dotted path when it is one; the type arguments of a call or a
-//!   `new` are its type, one named `<>`.
-//! - `a = b` is an `assign`; `a += b` an `assign` of `a` and an `op` named
-//!   `+=` holding `b`; `x++` an `op` named `++`; `delete x` one named
-//!   `delete`; `typeof x` and `void x` `other`s named so.
-//! - `if`, `switch` and `c ? a : b` are `branch`es, each `case` an `other`
-//!   named `case` or `default`. `for`, `for .. of`, `while` and `do` are
-//!   `loop`s: a `for` of its start, its condition, its step and its body; a
-//!   `for .. of` of what it runs over, what each turn declares (or an
-//!   `other` named `=` of what it assigns), and its body.
-//! - `try`, `catch`, `finally`, `throw`, `await`, `yield`, `break`,
-//!   `continue`, `debugger`, a label and `super` are `other`s named so.
-//! - A function written in code is a `closure`, its type a type named `=>`
-//!   of what it returns and its generic bounds; a function declared in code
-//!   is a `let` of its name bound to one. A class written in code is an
-//!   `other` named `class`, its fields `assign`s and its methods `let`s of
-//!   closures; an interface, a type alias, an enum and a namespace written
-//!   in code are `other`s named so, holding their types as their type.
-//! - An object is an `other` named `object`, each entry one named `:` of its
-//!   key and value; an array one named `array`; `...x` one named `...`;
-//!   `(x)` one named `()`; `a, b` one named `,`; a template with fields one
-//!   named `str` holding them; `x as T`, `x satisfies T`, `<T>x` and `f<T>`
-//!   `other`s named `as`, `satisfies`, `<T>` and `<>` with the type as
-//!   their type; `x!` one named `!`. A JSX element is an `other` named by
-//!   its syntax, holding the code written in it.
+//! TypeScript code, lowered to the kinds in `docs/ir.md`. A name asks
+//! for a symbol when called, passed to a call, returned or constructed.
+//! For a member's base only a namespace import asks, since an ordinary
+//! name there is a value. The member itself always asks.
 
 use tree_sitter::Node;
 
@@ -252,8 +223,8 @@ impl Lowerer<'_, '_> {
                     if node.child_by_field_name("kind").is_some() {
                         parts.push(self.pattern(left, None));
                     } else {
-                        let target = self.expr(left, Role::Plain);
-                        parts.push(node_at(Kind::Other, left_line, "=", vec![target]));
+                        let target = self.target(left);
+                        parts.push(ir::Node::new(Kind::Assign, left_line).with(vec![target]));
                     }
                 }
                 if let Some(body) = node.child_by_field_name("body") {
@@ -308,7 +279,7 @@ impl Lowerer<'_, '_> {
                         _ => {}
                     }
                 }
-                node_at(Kind::Other, line, "try", parts)
+                node_at(Kind::Op, line, "try", parts)
             }
             "throw_statement" | "labeled_statement" | "with_statement" => {
                 let name = match kind {
@@ -327,7 +298,12 @@ impl Lowerer<'_, '_> {
                         parts.push(self.single(part));
                     }
                 }
-                node_at(Kind::Other, line, name, parts)
+                let kind = if matches!(name, "throw" | "with") {
+                    Kind::Op
+                } else {
+                    Kind::Other
+                };
+                node_at(kind, line, name, parts)
             }
             "break_statement" | "continue_statement" | "debugger_statement" => node_at(
                 Kind::Other,
@@ -372,9 +348,9 @@ impl Lowerer<'_, '_> {
                 value.into_iter().collect(),
             );
         }
-        let mut parts: Vec<ir::Node> = value.into_iter().collect();
-        self.bound(node, &mut parts);
-        node_at(Kind::Other, line, "let", parts)
+        let mut pattern = Vec::new();
+        self.bound(node, &mut pattern);
+        ir::Node::binding(line, pattern, value.into_iter().collect())
     }
 
     /// A `let` for each name a pattern binds.
@@ -582,6 +558,9 @@ impl Lowerer<'_, '_> {
         };
         if asks {
             lowered.symbol = ask();
+            if matches!(role, Role::Base) {
+                lowered.qualifier = Some(ir::Qualifier::Namespace);
+            }
         }
         lowered
     }
@@ -592,6 +571,13 @@ impl Lowerer<'_, '_> {
         let kind = node.kind();
         match kind {
             "identifier" => self.identifier(node, role),
+            "parenthesized_expression" => {
+                let parts = children(node)
+                    .into_iter()
+                    .map(|value| self.expr(value, Role::Plain))
+                    .collect();
+                ir::Node::ungroup(line, parts)
+            }
             "shorthand_property_identifier" => self.identifier(node, Role::Plain),
             "this" => ir::Node::named(Kind::Local, line, "this"),
             "super" | "import" => ir::Node::named(Kind::Other, line, kind),
@@ -613,7 +599,7 @@ impl Lowerer<'_, '_> {
                 if fields.is_empty() {
                     ir::Node::named(Kind::Lit, line, self.text(node))
                 } else {
-                    node_at(Kind::Other, line, "str", fields)
+                    node_at(Kind::Template, line, "str", fields)
                 }
             }
             "member_expression" => self.member_field(node, true),
@@ -661,10 +647,11 @@ impl Lowerer<'_, '_> {
             }
             "assignment_expression" => {
                 let mut parts = Vec::new();
-                for field in ["left", "right"] {
-                    if let Some(part) = node.child_by_field_name(field) {
-                        parts.push(self.expr(part, Role::Plain));
-                    }
+                if let Some(left) = node.child_by_field_name("left") {
+                    parts.push(self.target(left));
+                }
+                if let Some(right) = node.child_by_field_name("right") {
+                    parts.push(self.expr(right, Role::Plain));
                 }
                 ir::Node::new(Kind::Assign, line).with(parts)
             }
@@ -709,12 +696,20 @@ impl Lowerer<'_, '_> {
                     .map(|argument| self.expr(argument, Role::Plain))
                     .into_iter()
                     .collect();
-                let kind = if matches!(operator, "typeof" | "void") {
-                    Kind::Other
-                } else {
-                    Kind::Op
-                };
-                node_at(kind, line, operator, parts)
+                match operator {
+                    "typeof" | "void" => node_at(Kind::Other, line, operator, parts),
+                    "delete" => {
+                        let removal = node_at(Kind::Remove, line, operator, parts);
+                        // The expression gives back whether the removal succeeded.
+                        node_at(Kind::Op, line, operator, vec![removal])
+                    }
+                    "++" | "--" => {
+                        let operation = ir::Node::named(Kind::Op, line, operator);
+                        ir::Node::new(Kind::Assign, line)
+                            .with(parts.into_iter().chain([operation]).collect())
+                    }
+                    _ => node_at(Kind::Op, line, operator, parts),
+                }
             }
             "ternary_expression" => {
                 let parts = ["condition", "consequence", "alternative"]
@@ -742,12 +737,42 @@ impl Lowerer<'_, '_> {
         }
     }
 
+    /// The places a destructuring assignment writes, with its keys and defaults.
+    fn target(&mut self, node: Node<'_>) -> ir::Node {
+        let line = self.line(node);
+        match node.kind() {
+            "array_pattern" | "object_pattern" | "rest_pattern" => {
+                let parts = children(node)
+                    .into_iter()
+                    .map(|part| self.target(part))
+                    .collect();
+                ir::Node::new(Kind::Group, line).with(parts)
+            }
+            "pair_pattern" | "assignment_pattern" | "object_assignment_pattern" => {
+                let mut parts = Vec::new();
+                for child in children(node) {
+                    if ["key", "right"]
+                        .iter()
+                        .any(|field| node.child_by_field_name(field) == Some(child))
+                    {
+                        let value = self.expr(child, Role::Plain);
+                        parts.push(ir::Node::new(Kind::Other, value.line).with(vec![value]));
+                    } else {
+                        parts.push(self.target(child));
+                    }
+                }
+                ir::Node::new(Kind::Group, line).with(parts)
+            }
+            "shorthand_property_identifier_pattern" => self.identifier(node, Role::Plain),
+            _ => self.expr(node, Role::Plain),
+        }
+    }
+
     /// An expression that holds others under a name of its syntax.
     fn wrapper(&mut self, node: Node<'_>) -> ir::Node {
         let line = self.line(node);
         let kind = node.kind();
         let name = match kind {
-            "parenthesized_expression" => "()",
             "sequence_expression" => ",",
             "array" => "array",
             "spread_element" => "...",
@@ -777,7 +802,16 @@ impl Lowerer<'_, '_> {
                 _ => parts.push(self.expr(child, Role::Plain)),
             }
         }
-        let mut lowered = node_at(Kind::Other, line, name, parts);
+        let kind = match kind {
+            "await_expression" => Kind::Await,
+            "spread_element" => Kind::Spread,
+            "yield_expression" => Kind::Op,
+            "non_null_expression" | "as_expression" | "satisfies_expression" | "type_assertion" => {
+                Kind::View
+            }
+            _ => Kind::Other,
+        };
+        let mut lowered = node_at(kind, line, name, parts);
         if !written.is_empty() {
             lowered.ty = Some(match <[ir::Type; 1]>::try_from(written) {
                 Ok([only]) if name != "<>" && name != "<T>" => only,

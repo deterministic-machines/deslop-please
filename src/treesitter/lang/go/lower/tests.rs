@@ -250,7 +250,7 @@ func Build() {
     assert_eq!(q.kind, Kind::Call);
     assert_eq!(q.children[0].name(), "NewQueue");
     let r = value("r");
-    assert_eq!((r.kind, r.children[0].kind), (Kind::Ref, Kind::New));
+    assert_eq!((r.kind, r.children[0].kind), (Kind::Address, Kind::New));
     assert_eq!(r.children[0].name(), "Queue");
     assert!(local("r").declared.is_none());
     assert_eq!(

@@ -14,7 +14,7 @@
 
 use tree_sitter::Node;
 
-use crate::ir;
+use crate::ir::{self, Form, Sharing};
 use crate::treesitter::lowered::ask;
 
 use super::{Lowerer, children};
@@ -35,17 +35,13 @@ fn built(kind: &str) -> Option<&'static str> {
     Some(match kind {
         "union_type" => "|",
         "intersection_type" => "&",
-        "tuple_type" => "()",
         "readonly_type" => "readonly",
-        "optional_type" => "?",
         "rest_type" => "...",
         "index_type_query" => "keyof",
-        "lookup_type" => "[]",
         "conditional_type" => "?:",
         "infer_type" => "infer",
         "type_predicate" => "is",
         "asserts" => "asserts",
-        "object_type" => "{}",
         _ => return None,
     })
 }
@@ -81,7 +77,9 @@ impl Lowerer<'_, '_> {
                 Some(&inner) => self.ty(inner),
                 None => ir::Type::new("()", line),
             },
-            "array_type" => applied("[]", line, self.types(node)),
+            "array_type" => applied("[]", line, self.types(node))
+                .formed(Form::Array)
+                .shared(Sharing::Object),
             "union_type" | "intersection_type" => {
                 let name = built(kind).unwrap_or_default();
                 let mut members = Vec::new();
@@ -92,7 +90,12 @@ impl Lowerer<'_, '_> {
                         members.push(member);
                     }
                 }
-                applied(name, line, members)
+                let form = if kind == "union_type" {
+                    Form::Union
+                } else {
+                    Form::Intersection
+                };
+                applied(name, line, members).formed(form)
             }
             "type_query" => {
                 let args = children(node)
@@ -107,7 +110,12 @@ impl Lowerer<'_, '_> {
                         applied(self.text(named), self.line(query), self.inner_types(query))
                     })
                     .collect();
-                applied("typeof", line, args)
+                let mut ty = applied("typeof", line, args);
+                ty.query = children(node)
+                    .first()
+                    .and_then(|query| self.type_query(*query))
+                    .map(Box::new);
+                ty
             }
             "function_type" | "constructor_type" => {
                 let name = if kind == "function_type" { "fn" } else { "new" };
@@ -137,10 +145,37 @@ impl Lowerer<'_, '_> {
             "predefined_type" | "literal_type" | "this_type" | "this" | "identifier" => {
                 ir::Type::new(self.text(node), line)
             }
+            "tuple_type" => applied("()", line, self.types(node))
+                .formed(Form::Tuple)
+                .shared(Sharing::Object),
+            "optional_type" => applied("?", line, self.types(node)).formed(Form::Optional),
+            "lookup_type" => applied("[]", line, self.types(node)).formed(Form::Projection),
+            "object_type" => applied("{}", line, self.types(node)).shared(Sharing::Object),
             _ => match built(kind) {
                 Some(name) => applied(name, line, self.types(node)),
                 None => applied(self.text(node), line, self.inner_types(node)),
             },
+        }
+    }
+
+    /// The entity a type query reads, including each member in its path.
+    fn type_query(&self, node: Node<'_>) -> Option<ir::Node> {
+        let line = self.line(node);
+        match node.kind() {
+            "identifier" => Some(ir::Node::named(ir::Kind::Name, line, self.text(node))),
+            "this" => Some(ir::Node::named(ir::Kind::Local, line, self.text(node))),
+            "member_expression" => {
+                let parts = children(node);
+                let [object, property] = parts.as_slice() else {
+                    return None;
+                };
+                let object = self.type_query(*object)?;
+                Some(
+                    ir::Node::named(ir::Kind::Field, line, self.text(*property)).with(vec![object]),
+                )
+            }
+            "instantiation_expression" => self.type_query(node.child_by_field_name("function")?),
+            _ => None,
         }
     }
 

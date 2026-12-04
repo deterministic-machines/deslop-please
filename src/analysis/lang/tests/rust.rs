@@ -258,15 +258,19 @@ let _ = q.items();
 }
 "#,
     );
+    let results = |member| {
+        uses(&workspace, Language::Rust, member)
+            .into_iter()
+            .filter(|found| found.called)
+            .map(|found| found.result.expect("a call returns a result"))
+            .collect::<Vec<_>>()
+    };
     use Access::*;
     assert_eq!(
-        modes(&workspace, Language::Rust, "items", true),
+        results("items"),
         [MethodCall, CopyOrRead, MethodCall, SharedBorrow]
     );
-    assert_eq!(
-        modes(&workspace, Language::Rust, "head", true),
-        [CopyOrRead]
-    );
+    assert_eq!(results("head"), [CopyOrRead]);
 }
 
 #[test]

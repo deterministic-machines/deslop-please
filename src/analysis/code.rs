@@ -132,7 +132,11 @@ impl<'w> Code<'w> {
         let made = super::fresh::locals(program, &self.index);
         for place in &self.places {
             let Some(file) = place.file else { continue };
-            let mut add = |symbol: Option<&String>, line: u32, access: Access, fresh: bool| {
+            let mut add = |symbol: Option<&String>,
+                           line: u32,
+                           access: Access,
+                           result: Option<Access>,
+                           fresh: bool| {
                 let Some(item) = self.index.item(symbol.map(String::as_str)) else {
                     return;
                 };
@@ -146,22 +150,23 @@ impl<'w> Code<'w> {
                     fresh,
                     test: place.test,
                 };
-                found.push((reference, access));
+                found.push((reference, result.unwrap_or(access)));
             };
             for ty in &place.types {
-                add(ty.symbol.as_ref(), ty.line, Access::CopyOrRead, false);
+                add(ty.symbol.as_ref(), ty.line, Access::CopyOrRead, None, false);
             }
             for root in &place.nodes {
                 lang::walk(root, &mut |node, above| {
                     if let Some(ty) = &node.ty {
                         for ty in ty.walk() {
-                            add(ty.symbol.as_ref(), ty.line, Access::CopyOrRead, false);
+                            add(ty.symbol.as_ref(), ty.line, Access::CopyOrRead, None, false);
                         }
                     }
-                    if node.symbol.is_some() && lang::is_use(place.language, node, above) {
+                    if node.symbol.is_some() && lang::is_use(node) {
                         let access = lang::access(place.language, node, above);
                         let fresh = self.fresh(program, &made, place, node);
-                        add(node.symbol.as_ref(), node.line, access, fresh);
+                        let result = lang::result_access(place.language, node, above);
+                        add(node.symbol.as_ref(), node.line, access, result, fresh);
                     }
                 });
             }
@@ -202,24 +207,13 @@ impl<'w> Code<'w> {
     /// Whether code that does `access` with `field` only reads its value: its
     /// type says whether a borrow or a method call can reach past it.
     pub fn field_copies(&self, program: &Program, field: ItemId, access: Access) -> bool {
-        program.items[field.index()].kind == ItemKind::Field
-            && self.fields_copy(program, &[field], access)
+        program.items[field.index()].kind == ItemKind::Field && self.fields_copy(&[field], access)
     }
 
     /// Whether code that does `access` with what hands out `fields` only
     /// reads every one of them.
-    pub fn fields_copy(&self, program: &Program, fields: &[ItemId], access: Access) -> bool {
-        let shape = |field: &ItemId| {
-            let language = program
-                .tree
-                .node(program.items[field.index()].owner)
-                .language;
-            self.index
-                .def(*field)
-                .ty
-                .as_ref()
-                .and_then(|ty| lang::shape(language, ty))
-        };
+    pub fn fields_copy(&self, fields: &[ItemId], access: Access) -> bool {
+        let shape = |field: &ItemId| self.index.def(*field).ty.as_ref().and_then(lang::shape);
         match access {
             Access::CopyOrRead => true,
             Access::Work => false,
@@ -242,14 +236,12 @@ impl<'w> Code<'w> {
                 .holder
                 .and_then(|holder| enclosing_type(program, holder));
             let queried = |ty: &'w Type| {
-                lang::queried_members(place.language, ty)
-                    .into_iter()
-                    .map(move |member| Unresolved {
-                        from: place.from,
-                        holder_type,
-                        member,
-                        is_call: false,
-                    })
+                lang::queried_members(ty).map(move |member| Unresolved {
+                    from: place.from,
+                    holder_type,
+                    member,
+                    is_call: false,
+                })
             };
             found.extend(place.types.iter().flat_map(|&ty| queried(ty)));
             for root in &place.nodes {
@@ -257,7 +249,7 @@ impl<'w> Code<'w> {
                     found.extend(node.ty.iter().flat_map(Type::walk).flat_map(queried));
                     if node.kind != Kind::Field
                         || self.index.item(node.symbol.as_deref()).is_some()
-                        || !lang::counts_unplaced(place.language, node, above)
+                        || !lang::counts_unplaced(node, above)
                     {
                         return;
                     }
@@ -265,7 +257,7 @@ impl<'w> Code<'w> {
                         return;
                     };
                     let is_call = lang::is_callee(node, above);
-                    let receiver = lang::receiver(place.language, place.def, value);
+                    let receiver = lang::receiver(place.def, value);
                     if receiver != Receiver::SelfValue && (is_call || receiver != Receiver::Path) {
                         found.push(Unresolved {
                             from: place.from,

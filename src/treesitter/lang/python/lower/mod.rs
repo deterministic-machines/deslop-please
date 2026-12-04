@@ -6,10 +6,9 @@
 //! a def; one written anywhere else is code where it is written. A name
 //! assigned outside every `def` and `class` is a constant of the module, and
 //! one assigned in a class's body, outside its methods, a field of the class,
-//! the first time it is; so is each `self.x` a method of it assigns. The defs
-//! come in the order the old extraction met them: the classes, the functions,
-//! the constants and the fields a class's body writes, then the fields its
-//! methods assign.
+//! the first time it is. So is each `self.x` a method assigns. Record
+//! classes and functions first so members have owners, then fields declared
+//! in the class body before fields inferred from method assignments.
 //!
 //! A field's type is what it is annotated with; failing that, the type of
 //! the parameter it is assigned from, or the type its first value is a
@@ -316,11 +315,20 @@ impl<'s> Lowerer<'s> {
             && first.name == "self"
         {
             first.receiver = true;
+            first.passing = Some(ir::Passing::Object);
         }
-        let annotations = decorated
+        let annotations: Vec<ir::Node> = decorated
             .into_iter()
             .map(|decorator| self.expr(decorator))
             .collect();
+        let property =
+            annotations
+                .iter()
+                .find_map(|annotation| match (annotation.kind, annotation.name()) {
+                    (ir::Kind::Field | ir::Kind::Name, "setter") => Some(ir::Property::Setter),
+                    (ir::Kind::Name, "property") => Some(ir::Property::Getter),
+                    _ => None,
+                });
         let ty = node
             .child_by_field_name("return_type")
             .map(|ty| self.annotation(ty));
@@ -332,6 +340,7 @@ impl<'s> Lowerer<'s> {
         decl.def.exported = parent.is_none();
         decl.def.params = params;
         decl.def.annotations = annotations;
+        decl.def.property = property;
         decl.def.ty = ty;
         decl.def.body = body;
         decl.bindings = bindings;
@@ -383,6 +392,7 @@ impl<'s> Lowerer<'s> {
                 name,
                 ty: ty.map(|ty| self.annotation(ty)),
                 receiver: false,
+                passing: None,
                 default: default.map(|value| self.expr(value)),
             });
         }

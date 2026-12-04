@@ -96,22 +96,16 @@ impl Reader<'_> {
     }
 
     /// What a node wraps without changing what it names, as a receiver: in
-    /// Rust a borrow, a deref, `!`, `-`, an index, parentheses, `?`,
-    /// `.await`; in Go a pointer's deref or address, parentheses, and an
-    /// operator of one part.
+    /// Rust a borrow, a dereference, a unary operator, an index, `?` or
+    /// `.await`. In Go this includes pointer operations and unary operators.
     fn wrapped(self, node: &ir::Node) -> Option<&ir::Node> {
         let wraps = match (self.language, node.kind) {
-            (Language::Python, Kind::Other) => node.name() == "()",
-            (Language::Python, _) => false,
-            (Language::TypeScript, Kind::Other) => matches!(node.name(), "()" | "await"),
-            (Language::TypeScript, _) => false,
-            (Language::Go, Kind::Ref) => true,
-            (Language::Go, Kind::Other) => matches!(node.name(), "*" | "()"),
+            (_, Kind::Deref | Kind::Ref | Kind::Address | Kind::Propagate) => true,
+            (Language::Rust, Kind::Await | Kind::Index) | (Language::TypeScript, Kind::Await) => {
+                true
+            }
             (Language::Go, Kind::Op) => node.children.len() == 1,
-            (Language::Go, _) => false,
-            (_, Kind::Ref | Kind::Index) => true,
-            (_, Kind::Other) => matches!(node.name(), "*" | "()" | "?" | ".await"),
-            (_, Kind::Op) => node.children.len() == 1 && !node.name().ends_with('!'),
+            (Language::Rust, Kind::Op) => node.children.len() == 1 && !node.name().ends_with('!'),
             _ => false,
         };
         wraps.then(|| node.children.first()).flatten()
@@ -200,7 +194,7 @@ impl Reader<'_> {
                 .children
                 .first()
                 .map_or(Callee::Path(Vec::new()), |operand| self.callee(operand)),
-            (Language::Go, Kind::Other) if matches!(node.name(), "()" | "[T]") => node
+            (Language::Go, Kind::Other) if node.name() == "[T]" => node
                 .children
                 .first()
                 .map_or(Callee::Path(Vec::new()), |inner| self.callee(inner)),
@@ -238,11 +232,8 @@ impl Reader<'_> {
                 (node.children.is_empty() && !name.contains("::") && name != "self")
                     .then(|| Value::Var(name.to_owned()))
             }
-            // Go gives a value's type through `&` and parentheses only.
-            Kind::Ref => self.value(node.children.first()?),
-            Kind::Other if self.language == Language::Go && node.name() == "()" => {
-                self.value(node.children.first()?)
-            }
+            // Taking a Go address preserves the underlying type for lookup.
+            Kind::Ref | Kind::Address => self.value(node.children.first()?),
             _ if matches!(self.language, Language::Go | Language::Python) => None,
             _ => self.value(self.wrapped(node)?),
         }
@@ -251,8 +242,8 @@ impl Reader<'_> {
 
 impl Reader<'_> {
     /// A TypeScript value, as far as its type goes: what `new` makes, what a
-    /// call returns, a chain of members, or another variable; nothing seen
-    /// through parentheses or `await`.
+    /// call returns, a chain of members, or another variable. An awaited
+    /// value's type needs more than the expression that yields it.
     fn typescript_value(self, node: &ir::Node) -> Option<Value> {
         match node.kind {
             Kind::Call => {

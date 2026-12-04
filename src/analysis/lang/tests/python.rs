@@ -52,11 +52,8 @@ fn a_method_forwards_reads_or_computes() {
 
     let getter = nth(&workspace, "size", 0);
     let setter = nth(&workspace, "size", 1);
-    assert!(
-        !is_setter(Some(Language::Python), getter),
-        "a getter only reads"
-    );
-    assert!(is_setter(Some(Language::Python), setter), "a setter writes");
+    assert!(!is_setter(getter), "a getter only reads");
+    assert!(is_setter(setter), "a setter writes");
     let getter = body(Some(Language::Python), getter);
     assert!(!getter.computes);
     let accessor = getter.accessor.expect("a getter");
@@ -173,6 +170,20 @@ fn a_closure_in_a_default_is_not_the_functions_work() {
         "the closure in the default argument computes nothing for the function"
     );
     assert!(!push.computes);
+}
+
+#[test]
+fn forwarding_can_follow_a_leading_string_expression() {
+    let workspace = python("def forward(item):\n    f'{item}'\n    return helper(item)\n");
+    let result = body_of(&workspace, Language::Python, "forward");
+    assert_eq!(
+        result
+            .forwarding
+            .expect("the function forwards")
+            .callee
+            .name(),
+        "helper"
+    );
 }
 
 #[test]

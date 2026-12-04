@@ -11,7 +11,7 @@
 
 use tree_sitter::Node;
 
-use crate::ir;
+use crate::ir::{self, Form};
 use crate::treesitter::lowered::ask;
 
 use super::Lowerer;
@@ -60,7 +60,8 @@ impl Lowerer<'_> {
                 }
                 ty
             }
-            "primitive_type" | "identifier" | "metavariable" | "lifetime" => named(self.text(node)),
+            "primitive_type" | "identifier" | "metavariable" => named(self.text(node)),
+            "lifetime" => named(self.text(node)).formed(Form::Lifetime),
             "scoped_type_identifier" | "scoped_identifier" => {
                 let mut ty = named(&self.expr_path(node).join("::"));
                 let asks = if node.kind() == "scoped_type_identifier" {
@@ -96,7 +97,11 @@ impl Lowerer<'_> {
             }
             "reference_type" => {
                 let mutable = has_child(node, "mutable_specifier");
-                let mut ty = named(if mutable { "&mut" } else { "&" });
+                let mut ty = named(if mutable { "&mut" } else { "&" }).formed(if mutable {
+                    Form::MutableReference
+                } else {
+                    Form::Reference
+                });
                 let mut cursor = node.walk();
                 ty.args = node
                     .named_children(&mut cursor)
@@ -109,13 +114,18 @@ impl Lowerer<'_> {
             }
             "pointer_type" => {
                 let mutable = has_child(node, "mutable_specifier");
-                let mut ty = named(if mutable { "*mut" } else { "*const" });
+                let mut ty = named(if mutable { "*mut" } else { "*const" }).formed(Form::Pointer);
                 ty.args
                     .extend(node.child_by_field_name("type").map(|inner| self.ty(inner)));
                 ty
             }
             "array_type" => {
-                let mut ty = named("[]");
+                let form = if node.child_by_field_name("length").is_some() {
+                    Form::Array
+                } else {
+                    Form::Slice
+                };
+                let mut ty = named("[]").formed(form);
                 ty.args.extend(
                     node.child_by_field_name("element")
                         .or_else(|| first(node))
@@ -124,7 +134,7 @@ impl Lowerer<'_> {
                 ty
             }
             "tuple_type" | "unit_type" | "parameters" => {
-                let mut ty = named("()");
+                let mut ty = named("()").formed(Form::Tuple);
                 let mut cursor = node.walk();
                 let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
                 for child in children {

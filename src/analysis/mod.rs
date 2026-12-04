@@ -10,6 +10,7 @@
 //! looked up by a node's name, so it works on what a producer could not
 //! resolve.
 
+mod access;
 mod clock;
 mod code;
 mod escape;

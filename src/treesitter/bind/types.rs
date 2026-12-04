@@ -41,10 +41,9 @@ pub(super) fn written(language: Language, ty: &ir::Type) -> Option<Written> {
     }
 }
 
-/// A TypeScript type as the old extraction read it: a union, an
-/// intersection, `readonly`, `?`, `...`, `keyof` and `T[K]` as their first
-/// part, `T[]` as an `Array` of `T`, and what has no name of its own as
-/// nothing.
+/// A TypeScript type's name for member lookup. Use the first type when
+/// syntax supplies several possibilities and normalize array shorthand to
+/// `Array<T>`. Structural types give lookup no declaration to start from.
 fn typescript_written(ty: &ir::Type) -> Option<Written> {
     let first = || ty.args.first().and_then(typescript_written);
     match ty.name.as_str() {
@@ -157,8 +156,8 @@ fn rust_written(ty: &ir::Type) -> Option<Written> {
     }
 }
 
-/// An element of a tuple, as the old pipeline read it: a generic type by its
-/// name alone, so `(Vec<Thing>, u32)` holds a `Vec` and a `u32`.
+/// A tuple element gives lookup its outer type. The arguments of a
+/// generic element do not identify the element's own declaration.
 fn element(ty: &Type) -> Option<Written> {
     // `<A as B>` is read as `A`.
     if ty.name == "as" {
@@ -259,7 +258,8 @@ impl Binder {
         // Aliases first, so that what is looked up through one sees through it.
         for (index, file) in files.iter().enumerate() {
             for (at, decl) in file.decls.iter().enumerate() {
-                // The old pipeline saw through no TypeScript type alias.
+                // TypeScript aliases can be structural or computed. Member
+                // lookup does not treat them as names of one declaration.
                 if decl.def.kind != DefKind::Type || file.language == Language::TypeScript {
                     continue;
                 }

@@ -6,7 +6,7 @@
 
 use tree_sitter::Node;
 
-use crate::ir;
+use crate::ir::{self, Form, Sharing};
 use crate::treesitter::lowered::ask;
 
 use super::{Lowerer, children};
@@ -26,16 +26,12 @@ impl Lowerer<'_> {
 
     fn ty(&self, node: Node<'_>, line: u32) -> ir::Type {
         let named = |name: &str, args: Vec<ir::Type>| ir::Type {
-            name: name.to_owned(),
-            symbol: None,
             args,
-            line,
+            ..ir::Type::new(name, line)
         };
         let path = |name: String| ir::Type {
-            name,
             symbol: ask(),
-            args: Vec::new(),
-            line,
+            ..ir::Type::new(name, line).shared(Sharing::Object)
         };
         let all = |node: Node<'_>| -> Vec<ir::Type> {
             children(node)
@@ -73,12 +69,17 @@ impl Lowerer<'_> {
                     .collect();
                 ty
             }
-            "union_type" => named("|", all(node)),
+            "union_type" => named("|", all(node)).formed(Form::Union),
             "binary_operator" => {
                 let operator = node
                     .child_by_field_name("operator")
                     .map_or("", |operator| self.text(operator));
-                named(operator, all(node))
+                let ty = named(operator, all(node));
+                if operator == "|" {
+                    ty.formed(Form::Union)
+                } else {
+                    ty
+                }
             }
             "type" | "parenthesized_expression" | "constrained_type" | "splat_type" => {
                 match children(node).as_slice() {
@@ -124,14 +125,7 @@ impl Lowerer<'_> {
     /// or what a call of a class or a collection makes.
     pub(super) fn value_type(&self, value: Node<'_>) -> Option<ir::Type> {
         let line = self.line(value);
-        let simple = |name: &str| {
-            Some(ir::Type {
-                name: name.to_owned(),
-                symbol: None,
-                args: Vec::new(),
-                line,
-            })
-        };
+        let simple = |name: &str| Some(ir::Type::new(name, line).shared(Sharing::Object));
         match value.kind() {
             "list" | "list_comprehension" => simple("list"),
             "dictionary" | "dictionary_comprehension" => simple("dict"),
@@ -149,12 +143,7 @@ impl Lowerer<'_> {
                 let last = path.rsplit('.').next()?;
                 let class = last.chars().next().is_some_and(char::is_uppercase)
                     || matches!(last, "list" | "dict" | "set" | "bytearray" | "deque");
-                class.then(|| ir::Type {
-                    name: path,
-                    symbol: None,
-                    args: Vec::new(),
-                    line,
-                })
+                class.then(|| ir::Type::new(path, line).shared(Sharing::Object))
             }
             _ => None,
         }

@@ -437,12 +437,16 @@ impl Lowerer<'_> {
         let mut cursor = parameters.walk();
         for child in parameters.named_children(&mut cursor) {
             match child.kind() {
-                "self_parameter" => params.push(ir::Param {
-                    name: "self".to_owned(),
-                    ty: Some(self.self_type(child)),
-                    receiver: true,
-                    default: None,
-                }),
+                "self_parameter" => {
+                    let ty = self.self_type(child);
+                    params.push(ir::Param {
+                        name: "self".to_owned(),
+                        passing: Some(self_passing(Some(&ty))),
+                        ty: Some(ty),
+                        receiver: true,
+                        default: None,
+                    });
+                }
                 "parameter" => {
                     let name = child
                         .child_by_field_name("pattern")
@@ -451,6 +455,7 @@ impl Lowerer<'_> {
                     let ty = child.child_by_field_name("type").map(|ty| self.ty(ty));
                     params.push(ir::Param {
                         receiver: name == "self",
+                        passing: (name == "self").then(|| self_passing(ty.as_ref())),
                         default: None,
                         name,
                         ty,
@@ -475,12 +480,18 @@ impl Lowerer<'_> {
         if !reference {
             return this;
         }
-        let mut ty = ir::Type::new(if mutable { "&mut" } else { "&" }, line);
+        let mut ty = ir::Type::new(if mutable { "&mut" } else { "&" }, line).formed(if mutable {
+            ir::Form::MutableReference
+        } else {
+            ir::Form::Reference
+        });
         ty.args.extend(
             children
                 .iter()
                 .filter(|child| child.kind() == "lifetime")
-                .map(|lifetime| ir::Type::new(self.text(*lifetime), line)),
+                .map(|lifetime| {
+                    ir::Type::new(self.text(*lifetime), line).formed(ir::Form::Lifetime)
+                }),
         );
         ty.args.push(this);
         ty
@@ -678,4 +689,12 @@ fn unasked(mut ty: ir::Type) -> ir::Type {
     ty.symbol = None;
     ty.args = ty.args.into_iter().map(unasked).collect();
     ty
+}
+
+fn self_passing(ty: Option<&ir::Type>) -> ir::Passing {
+    match ty.and_then(|ty| ty.form) {
+        Some(ir::Form::Reference) => ir::Passing::SharedBorrow,
+        Some(ir::Form::MutableReference) => ir::Passing::MutableBorrow,
+        _ => ir::Passing::Owned,
+    }
 }

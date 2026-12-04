@@ -77,7 +77,7 @@ impl Lowerer<'_> {
                 let operator = self.operator(node);
                 let parts = self.parts(node);
                 let kind = if operator == "*" {
-                    Kind::Other
+                    Kind::Deref
                 } else {
                     Kind::Op
                 };
@@ -98,7 +98,7 @@ impl Lowerer<'_> {
                 };
                 ir::Node::new(kind, line).with(parts)
             }
-            "parenthesized_expression" => named(Kind::Other, "()").with(self.parts(node)),
+            "parenthesized_expression" => ir::Node::ungroup(line, self.parts(node)),
             "tuple_expression" | "unit_expression" => {
                 named(Kind::Other, "tuple").with(self.parts(node))
             }
@@ -115,8 +115,8 @@ impl Lowerer<'_> {
                 let operator = self.operator(node);
                 named(Kind::Other, &operator).with(self.parts(node))
             }
-            "try_expression" => named(Kind::Other, "?").with(self.parts(node)),
-            "await_expression" => named(Kind::Other, ".await").with(self.parts(node)),
+            "try_expression" => named(Kind::Propagate, "?").with(self.parts(node)),
+            "await_expression" => named(Kind::Await, ".await").with(self.parts(node)),
             "block" | "unsafe_block" => self.block(node),
             "expression_statement" | "else_clause" => match self.children(node).first() {
                 Some(&inner) => self.expr(inner),
@@ -131,11 +131,12 @@ impl Lowerer<'_> {
                 ir::Node::new(Kind::Branch, line).with(parts)
             }
             "let_condition" => {
-                let mut parts = self.fields_of(node, &["value"]);
-                if let Some(pattern) = node.child_by_field_name("pattern") {
-                    parts.extend(self.pattern(pattern));
-                }
-                named(Kind::Other, "let").with(parts)
+                let value = self.fields_of(node, &["value"]);
+                let pattern = node
+                    .child_by_field_name("pattern")
+                    .map(|pattern| self.pattern(pattern))
+                    .unwrap_or_default();
+                ir::Node::binding(line, pattern, value)
             }
             "let_chain" => named(Kind::Other, "&&").with(self.parts(node)),
             "match_expression" => {
@@ -395,14 +396,17 @@ impl Lowerer<'_> {
             binding.ty = ty;
             return binding;
         }
-        let mut binding = ir::Node::named(Kind::Other, line, "let")
-            .with(value.into_iter().chain(parts).chain(otherwise).collect());
+        let mut binding = ir::Node::binding(line, parts, value);
+        if !otherwise.is_empty() {
+            binding = ir::Node::new(Kind::Branch, line)
+                .with(std::iter::once(binding).chain(otherwise).collect());
+        }
         binding.ty = ty;
         binding
     }
 
     /// What a pattern binds, as one `let` when it binds a name and is no
-    /// more, and as an `other let` of its parts otherwise.
+    /// more, and as a `bind` of its parts otherwise.
     fn binding(
         &mut self,
         pattern: Node<'_>,
@@ -418,8 +422,7 @@ impl Lowerer<'_> {
             binding.ty = ty;
             return binding;
         }
-        let mut binding = ir::Node::named(Kind::Other, line, "let")
-            .with(value.into_iter().chain(parts).collect());
+        let mut binding = ir::Node::binding(line, parts, value);
         binding.ty = ty;
         binding
     }
