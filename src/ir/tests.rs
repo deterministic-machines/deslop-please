@@ -106,6 +106,36 @@ fn code_nested_deeper_than_json_readers_allow_reads_back() {
 }
 
 #[test]
+fn code_nested_past_what_a_reader_follows_is_an_error() {
+    let deep = |levels: usize| {
+        format!(
+            "{{\"version\":0}}\n{{\"def\":{{\"symbol\":\"f\",\"kind\":\"function\",\"body\":{}{}{}}}}}\n",
+            "{\"kind\":\"op\",\"line\":1,\"children\":[".repeat(levels),
+            "{\"kind\":\"lit\",\"line\":1}",
+            "]}".repeat(levels),
+        )
+    };
+    let read_on_a_wide_stack = |text: String| {
+        // What is read back is as deep as the text, and so is dropping it.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || read(&text).map(|workspace| workspace.defs.len()))
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    assert_eq!(read_on_a_wide_stack(deep(4_000)), Ok(1));
+    let error = read_on_a_wide_stack(deep(5_000)).unwrap_err();
+    assert!(error.contains("line 2: nested 10003 deep"), "{error}");
+    // A bracket in a string nests nothing.
+    let text = format!(
+        "{{\"version\":0}}\n{{\"def\":{{\"symbol\":\"{}\",\"kind\":\"type\"}}}}\n",
+        "[{\\\"".repeat(9_000)
+    );
+    assert_eq!(read(&text).map(|workspace| workspace.defs.len()), Ok(1));
+}
+
+#[test]
 fn a_line_holds_one_value() {
     assert!(read("{\"version\":0}\n{\"def\":{\"symbol\":\"x\",\"kind\":\"type\"}} {}").is_err());
 }
