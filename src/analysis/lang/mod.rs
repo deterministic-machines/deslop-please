@@ -13,9 +13,9 @@ mod typescript;
 mod tests;
 
 use super::Language;
-use crate::ir::{Def, Kind, Node, Type};
+use crate::ir::{Kind, Node, Type};
 
-pub(super) use super::access::{Access, first_of, is_callee};
+pub(super) use super::access::{Access, is_callee};
 
 pub(super) fn access(language: Option<Language>, node: &Node, above: &[&Node]) -> Access {
     super::access::access(language, methods(language), node, above)
@@ -39,9 +39,19 @@ pub(super) fn methods(language: Option<Language>) -> &'static super::access::Met
     }
 }
 
+/// The names of the language's types that change how a signature reads.
+pub(super) fn types(language: Option<Language>) -> &'static Types {
+    match language {
+        Some(Language::Rust) => &rust::TYPES,
+        Some(Language::Go | Language::Python | Language::TypeScript) | None => &Types::EMPTY,
+    }
+}
+
 pub(super) use body::{Body, body};
 pub(super) use receiver::{Receiver, receiver};
-pub(super) use types::{Shape, is_plain_data, is_reference_field, is_scalar, shape};
+pub(super) use types::{
+    OPTIONAL, Shape, Types, is_plain_data, is_reference_field, is_scalar, shape,
+};
 
 /// Whether a name is used on its own.
 pub(super) fn is_use(node: &Node) -> bool {
@@ -71,52 +81,31 @@ pub(super) fn queried_members(ty: &Type) -> impl Iterator<Item = &str> {
         })
 }
 
-/// Whether a method implements a property write.
-pub(super) fn is_setter(def: &Def) -> bool {
-    def.property == Some(crate::ir::Property::Setter)
-}
-
-fn is_getter(def: &Def) -> bool {
-    def.property == Some(crate::ir::Property::Getter)
-}
-
 /// Whether a field of type `ty` holds nothing: a marker plays no part.
 pub(super) fn holds_nothing(language: Option<Language>, ty: &Type) -> bool {
-    let markers = match language {
-        Some(Language::Rust) => rust::MARKERS,
-        _ => &[],
-    };
-    let name = ty.name.rsplit("::").next().unwrap_or(&ty.name);
-    markers.contains(&name)
+    types(language).markers.contains(&last(&ty.name))
+}
+
+/// The last name of a path.
+pub(super) fn last(path: &str) -> &str {
+    let after_dot = path.rsplit('.').next().unwrap_or(path);
+    after_dot.rsplit("::").next().unwrap_or(after_dot)
 }
 
 /// Every node in `node`, each with what holds it, its parent last, in the
 /// order they are written.
 pub(super) fn walk<'w>(node: &'w Node, visit: &mut impl FnMut(&'w Node, &[&'w Node])) {
-    walk_code(node, true, visit);
-}
-
-/// Every node of the code, optionally including the functions written in it.
-fn walk_code<'w>(
-    node: &'w Node,
-    into_closures: bool,
-    visit: &mut impl FnMut(&'w Node, &[&'w Node]),
-) {
     fn go<'w>(
         node: &'w Node,
         above: &mut Vec<&'w Node>,
-        into_closures: bool,
         visit: &mut impl FnMut(&'w Node, &[&'w Node]),
     ) {
         visit(node, above);
-        if !into_closures && node.kind == Kind::Closure {
-            return;
-        }
         above.push(node);
         for child in &node.children {
-            go(child, above, into_closures, visit);
+            go(child, above, visit);
         }
         above.pop();
     }
-    go(node, &mut Vec::new(), into_closures, visit);
+    go(node, &mut Vec::new(), visit);
 }

@@ -1,7 +1,6 @@
 //! Python's rules, on what the producer writes of Python.
 
 use super::*;
-use crate::analysis::lang::is_setter;
 
 fn python(source: &str) -> Workspace {
     workspace(&[
@@ -42,7 +41,7 @@ fn a_method_forwards_reads_or_computes() {
          \x20       return self.limit <= len(self.items)\n",
     );
     let push = body_of(&workspace, Language::Python, "push");
-    assert!(!push.computes);
+    assert!(push.computes);
     let forwarding = push.forwarding.expect("push forwards");
     assert_eq!(
         (forwarding.callee.kind, forwarding.callee.name()),
@@ -52,8 +51,8 @@ fn a_method_forwards_reads_or_computes() {
 
     let getter = nth(&workspace, "size", 0);
     let setter = nth(&workspace, "size", 1);
-    assert!(!is_setter(getter), "a getter only reads");
-    assert!(is_setter(setter), "a setter writes");
+    let setter = body(Some(Language::Python), setter);
+    assert!(setter.accessor.expect("a setter").ops["limit"].write);
     let getter = body(Some(Language::Python), getter);
     assert!(!getter.computes);
     let accessor = getter.accessor.expect("a getter");
@@ -161,15 +160,15 @@ fn a_member_is_read_from_self_a_local_or_a_class() {
 #[test]
 fn a_closure_in_a_default_is_not_the_functions_work() {
     let workspace = python(
-        "def push(self, item, key=lambda x: x + 1):\n\
-         \x20   self.items.append(item)\n",
+        "def push(queue, item, key=lambda x: x + 1):\n\
+         \x20   queue.append(item)\n",
     );
     let push = body_of(&workspace, Language::Python, "push");
     assert!(
         push.forwarding.is_some(),
         "the closure in the default argument computes nothing for the function"
     );
-    assert!(!push.computes);
+    assert!(push.computes);
 }
 
 #[test]
@@ -200,5 +199,60 @@ fn comprehensions_loops_raises_and_withs_compute() {
             body_of(&workspace, Language::Python, "f").computes,
             "{source}"
         );
+    }
+}
+
+#[test]
+fn wrapper_bodies_follow_the_shared_rule() {
+    let workspace = python(
+        r#"
+class Holder:
+    item: list[int]
+    def forward(self, input):
+        return helper(input)
+    def forward_self(self):
+        return helper(self)
+    def get(self):
+        result = self.item
+        return result
+    def set(self, input):
+        self.item = input
+    def reset(self):
+        self.item = []
+    def peek(self):
+        return self.item[0]
+    def nested(self):
+        f = lambda x: x + 1
+        return self.item
+"#,
+    );
+    check_wrapper_bodies(&workspace, Language::Python, "");
+}
+
+#[test]
+fn a_free_parameter_named_self_has_no_receiver_fields() {
+    let workspace = python("def f(self, item):\n    self.items.append(item)\n");
+    assert!(
+        body_of(&workspace, Language::Python, "f")
+            .forwarding
+            .is_none()
+    );
+}
+
+#[test]
+fn removing_or_declaring_a_field_does_not_store_a_parameter() {
+    let workspace = python(
+        r#"
+class Holder:
+    def remove(self):
+        del self.item
+    def declare(self):
+        self.item: int
+"#,
+    );
+    for name in ["remove", "declare"] {
+        let body = body_of(&workspace, Language::Python, name);
+        assert!(!body.computes);
+        assert!(body.accessor.is_none());
     }
 }

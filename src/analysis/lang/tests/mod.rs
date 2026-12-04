@@ -86,3 +86,34 @@ fn modes(workspace: &Workspace, language: Language, member: &str, called: bool) 
 fn field_names(fields: &[&Node]) -> Vec<String> {
     fields.iter().map(|field| field.name().to_owned()).collect()
 }
+
+/// The same bodies give the same answers in each language.
+fn check_wrapper_bodies(workspace: &Workspace, language: Language, prefix: &str) {
+    let find = |name| body_of(workspace, language, &format!("{prefix}{name}"));
+    for name in ["forward", "forward_self"] {
+        let body = find(name);
+        assert!(body.computes, "{name} calls a helper");
+        assert!(body.forwarding.is_some(), "{name}");
+        assert!(body.accessor.is_none(), "{name}");
+    }
+    let get = find("get");
+    assert!(!get.computes);
+    let get = get.accessor.expect("the local does not change the read");
+    assert_eq!(get.ops.len(), 1);
+    assert!(!get.ops["item"].write);
+    assert!(!get.ops["item"].lent);
+
+    let set = find("set");
+    assert!(!set.computes);
+    let set = set.accessor.expect("storing a parameter is a write");
+    assert_eq!(set.ops.len(), 1);
+    assert!(set.ops["item"].write);
+    assert!(set.ops["item"].lent);
+
+    for name in ["reset", "peek"] {
+        let body = find(name);
+        assert!(!body.computes, "{name}");
+        assert!(body.accessor.is_none(), "{name}");
+    }
+    assert!(find("nested").computes, "the closure computes");
+}

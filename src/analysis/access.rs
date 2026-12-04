@@ -69,20 +69,36 @@ fn projects(parent: &Node, node: &Node) -> bool {
 fn places<'w, 'a>(
     node: &'w Node,
     above: &'a [&'w Node],
+    through_wrappers: bool,
 ) -> impl Iterator<Item = (&'w Node, &'a [&'w Node])> {
-    std::iter::successors(Some((node, above)), |&(node, above)| {
+    std::iter::successors(Some((node, above)), move |&(node, above)| {
         let (&parent, rest) = above.split_last()?;
-        projects(parent, node).then_some((parent, rest))
+        let wraps = through_wrappers
+            && matches!(parent.kind, Kind::Ref | Kind::Address | Kind::Await)
+            && first_of(parent, node);
+        (projects(parent, node) || wraps).then_some((parent, rest))
     })
 }
 
 /// The assignment whose target contains this place, if there is one.
 pub(super) fn assignment<'w>(node: &'w Node, above: &[&'w Node]) -> Option<&'w Node> {
-    let (place, above) = places(node, above).last()?;
+    let (place, above) = places(node, above, false).last()?;
     above.last().copied().filter(|parent| {
         matches!(parent.kind, Kind::Assign | Kind::Declare | Kind::Remove)
             && first_of(parent, place)
     })
+}
+
+/// Whether the code uses a part of the place and not the whole of it: a
+/// member of what it holds, or an element.
+pub(super) fn reaches_inside(node: &Node, above: &[&Node]) -> bool {
+    places(node, above, true)
+        .skip(1)
+        .any(|(place, above)| match place.kind {
+            Kind::Index | Kind::Lookup | Kind::Slice => true,
+            Kind::Field => !is_callee(place, above),
+            _ => false,
+        })
 }
 
 fn place_access(node: &Node, above: &[&Node], methods: &Methods) -> Option<Access> {
@@ -90,7 +106,7 @@ fn place_access(node: &Node, above: &[&Node], methods: &Methods) -> Option<Acces
         return Some(Access::Work);
     }
     let mut indexed = false;
-    for (place, above) in places(node, above) {
+    for (place, above) in places(node, above, false) {
         indexed |= matches!(place.kind, Kind::Index | Kind::Lookup | Kind::Slice);
         let Some((&parent, outer)) = above.split_last() else {
             break;

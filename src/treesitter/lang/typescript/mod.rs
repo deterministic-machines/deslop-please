@@ -271,7 +271,7 @@ export function run(queue: Queue, item: Item): void {
             }) => {
                 assert_eq!(copied, &[crate::analysis::ItemId::new(head_field)]);
                 assert!(lent.is_empty());
-                assert!(to_read);
+                assert!(!to_read);
             }
             other => panic!("Queue.headValue is no accessor: {other:?}"),
         }

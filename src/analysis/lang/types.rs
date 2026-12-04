@@ -2,6 +2,51 @@
 
 use crate::ir::{Form, Sharing, Type};
 
+/// The names of a language's types that change how a signature reads.
+pub(in crate::analysis) struct Types {
+    /// Types that hold nothing.
+    pub markers: &'static [&'static str],
+    /// Types that hold one value of another type. A signature that writes
+    /// the held type writes the holder's.
+    pub holders: &'static [&'static str],
+    /// Types whose elements a signature may write as a slice of them.
+    pub sequences: &'static [&'static str],
+    /// Types, each with what a signature may write in its place.
+    pub handed_out: &'static [(&'static str, &'static str)],
+    /// Types that lend what they were made from, each with whether what it
+    /// lends can be written.
+    pub lenders: &'static [(&'static str, bool)],
+    /// How the names of other such types end. The first that fits decides.
+    pub lender_endings: &'static [(&'static str, bool)],
+}
+
+impl Types {
+    pub const EMPTY: Self = Self {
+        markers: &[],
+        holders: &[],
+        sequences: &[],
+        handed_out: &[],
+        lenders: &[],
+        lender_endings: &[],
+    };
+
+    /// Whether a type of this name lends what it was made from, and if so
+    /// whether to write.
+    pub fn lends(&self, name: &str) -> Option<bool> {
+        let named = self.lenders.iter().find(|(lender, _)| *lender == name);
+        let ending = || {
+            self.lender_endings
+                .iter()
+                .find(|(ending, _)| name.ends_with(ending))
+        };
+        named.or_else(ending).map(|&(_, to_write)| to_write)
+    }
+}
+
+/// The shape of a value that may be absent, in any language. A signature
+/// that writes the type of the value writes the optional's.
+pub(in crate::analysis) const OPTIONAL: &str = "Option";
+
 /// A type as a lint weighs it: its path, what it is applied to, and how it
 /// is held. A reference type's shape is what it refers to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +105,7 @@ pub(in crate::analysis) fn shape(ty: &Type) -> Option<Shape> {
             .filter_map(shape)
             .find(|part| !matches!(part.name(), Some("None" | "NoneType")))?,
         Some(Form::Intersection | Form::Projection) => shape(args.next()?)?,
-        Some(Form::Optional) => named("Option", vec![shape(args.next()?)?]),
+        Some(Form::Optional) => named(OPTIONAL, vec![shape(args.next()?)?]),
         Some(Form::Map) => named("Map", vec![shape(args.next()?)?, shape(args.next()?)?]),
         Some(Form::Channel) => named("chan", args.next().and_then(shape).into_iter().collect()),
         Some(Form::Lifetime) => return None,

@@ -1,47 +1,16 @@
-//! Forwarders and accessors, from each function's body.
+//! Forwarders call a workspace function with their parameters or receiver.
+//! Accessors hand out or store fields of their type. Their signatures say
+//! which field types can cross the boundary and whether the values are lent
+//! or copied. Methods written for a trait or interface are skipped.
 //!
-//! A forwarder only calls one other function of the workspace, passing its
-//! parameters on (`fn push(&mut self, x: T) { self.inner.push(x) }`). An
-//! accessor is a method that takes its receiver, computes nothing, and only
-//! hands out or overwrites fields of its own type
-//! (`fn items(&self) -> &[u32] { &self.items }`). A function of a trait's
-//! `impl` block is neither: the trait asks for it.
-//!
-//! Chains of forwarders are kept acyclic: a function is a forwarder only when
-//! following the forwarders from its target cannot lead back to it.
+//! Chains of forwarders are kept acyclic.
 
 use std::collections::HashMap;
 
 use super::code::Code;
-use super::lang::{self, Access, Body, Shape};
+use super::lang::{self, Access, Body, Shape, Types};
 use super::{ItemId, ItemKind, Language, Program, Wrapper};
-use crate::ir::{Def, Passing};
-
-/// Single-argument holders peeled off a field's type when checking that an
-/// accessor's signature writes it.
-const HOLDERS: [&str; 8] = [
-    "Option", "Cell", "RefCell", "Rc", "Arc", "Box", "Mutex", "RwLock",
-];
-
-/// Types and what a getter of one may hand out instead: what it dereferences
-/// to, or the value an atomic holds.
-const HANDED_OUT: [(&str, &str); 15] = [
-    ("String", "str"),
-    ("PathBuf", "Path"),
-    ("OsString", "OsStr"),
-    ("CString", "CStr"),
-    ("AtomicBool", "bool"),
-    ("AtomicI8", "i8"),
-    ("AtomicI16", "i16"),
-    ("AtomicI32", "i32"),
-    ("AtomicI64", "i64"),
-    ("AtomicIsize", "isize"),
-    ("AtomicU8", "u8"),
-    ("AtomicU16", "u16"),
-    ("AtomicU32", "u32"),
-    ("AtomicU64", "u64"),
-    ("AtomicUsize", "usize"),
-];
+use crate::ir::{Form, Passing, Type};
 
 /// Every wrapper of the workspace.
 pub(super) fn find(program: &Program, code: &Code<'_>) -> HashMap<ItemId, Wrapper> {
@@ -145,14 +114,40 @@ fn accessor(program: &Program, code: &Code<'_>, item: ItemId, body: &Body<'_>) -
         return None;
     }
     let def = code.index.def(item);
-    let passing = def
-        .params
-        .first()
-        .filter(|param| param.receiver)
-        .and_then(|param| param.passing);
-    let mut lent: Vec<ItemId> = Vec::new();
-    let mut copied: Vec<ItemId> = Vec::new();
-    let mut any_write = false;
+    let passing = def.params.first().and_then(|param| param.passing);
+    let types = lang::types(language(program, item));
+    let written: Vec<_> = def
+        .ty
+        .iter()
+        .chain(def.params.iter().filter_map(|param| param.ty.as_ref()))
+        .flat_map(Type::walk)
+        .map(|ty| (ty, lang::shape(ty)))
+        .collect();
+    let whole = passing == Some(Passing::Owned);
+    let lends_to_write = candidate.lends_to_write
+        || def.ty.as_ref().is_some_and(|ty| {
+            ty.walk().into_iter().any(|part| {
+                matches!(part.form, Some(Form::MutableReference | Form::Pointer))
+                    || types.lends(lang::last(&part.name)) == Some(true)
+            })
+        });
+    let writes = candidate.ops.values().any(|op| op.write);
+    let to_read = passing == Some(Passing::SharedBorrow) && !writes && !lends_to_write;
+    let copies_out = matches!(passing, Some(Passing::SharedBorrow | Passing::Copy))
+        && !writes
+        && !lends_to_write
+        && def.ty.as_ref().is_some_and(|ty| {
+            !ty.walk().into_iter().any(|part| {
+                matches!(
+                    part.form,
+                    Some(Form::Reference | Form::MutableReference | Form::Pointer | Form::Lifetime)
+                ) || types.lends(lang::last(&part.name)).is_some()
+                    || shares(code, part, lang::shape(part).as_ref())
+            })
+        });
+
+    let mut lent = Vec::new();
+    let mut copied = Vec::new();
     for op in candidate.ops.values() {
         let field = code.index.item(op.field.as_deref())?;
         let entry = &program.items[field.index()];
@@ -161,24 +156,17 @@ fn accessor(program: &Program, code: &Code<'_>, item: ItemId, body: &Body<'_>) -
         }
         let ty = code.index.def(field).ty.as_ref();
         let shape = ty.and_then(lang::shape);
-        if !type_mentioned(passing, def, shape.as_ref()) {
+        if let Some(ty) = ty
+            && !type_mentioned(types, &written, ty, shape.as_ref())
+        {
             return None;
         }
-        any_write |= op.write;
-        let implicit_object_ref = ty.is_some_and(|ty| {
-            let instances = code
-                .index
-                .item(ty.symbol.as_deref())
-                .and_then(|item| code.index.def(item).instances);
-            lang::is_reference_field(ty, shape.as_ref(), instances)
-        });
-        let lent_op = op.lent
-            || (op.shared_borrow && !code.field_copies(program, field, Access::SharedBorrow));
-        if candidate.by_value || candidate.returns_copies {
-            if !lent.contains(&field) && !copied.contains(&field) {
-                copied.push(field);
-            }
-        } else if lent_op || implicit_object_ref {
+        let lends = !whole
+            && !copies_out
+            && (op.lent
+                || (op.shared_borrow && !code.field_copies(program, field, Access::SharedBorrow))
+                || ty.is_some_and(|ty| shares(code, ty, shape.as_ref())));
+        if lends {
             if !lent.contains(&field) {
                 lent.push(field);
             }
@@ -187,18 +175,6 @@ fn accessor(program: &Program, code: &Code<'_>, item: ItemId, body: &Body<'_>) -
             copied.push(field);
         }
     }
-    if lent.is_empty() && copied.is_empty() {
-        return None;
-    }
-    let shared = match passing {
-        Some(Passing::SharedBorrow | Passing::Copy) => true,
-        Some(Passing::Object) => !lang::is_setter(def),
-        _ => false,
-    };
-    let to_read = shared
-        && !any_write
-        && !candidate.lends_to_write
-        && (passing == Some(Passing::SharedBorrow) || lent.is_empty());
     Some(Wrapper::Accessor {
         lent,
         copied,
@@ -206,110 +182,80 @@ fn accessor(program: &Program, code: &Code<'_>, item: ItemId, body: &Body<'_>) -
     })
 }
 
-/// Whether the method's signature writes the field's type, after peeling
-/// holders and allowing what a getter may hand out instead: the type itself,
-/// `[T]` for `Vec<T>`, or what a `String`-like type hands out. A field with
-/// no type always passes, as in an untyped file.
-fn type_mentioned(passing: Option<Passing>, def: &Def, field: Option<&Shape>) -> bool {
-    let Some(ty) = field else {
-        return true;
-    };
-    // A method declared on a copied value or pointer names that type in
-    // its signature.
-    let params: Vec<&crate::ir::Param> = def
-        .params
-        .iter()
-        .filter(|param| {
-            !param.receiver || matches!(passing, Some(Passing::Copy | Passing::Pointer))
-        })
-        .collect();
-    if passing == Some(Passing::Object) && def.ty.is_none() && params.is_empty() {
-        return true;
-    }
-    let written: Vec<Shape> = params
-        .iter()
-        .filter_map(|param| param.ty.as_ref())
-        .chain(def.ty.as_ref())
-        .filter_map(lang::shape)
-        .collect();
-    let written: Vec<&Shape> = written.iter().collect();
-    let peeled = peel_holder(ty);
-    written.iter().any(|candidate| mentions(candidate, peeled)) || hands_out(&written, peeled)
+/// Whether copying a value still shares what it holds.
+fn shares(code: &Code<'_>, ty: &Type, shape: Option<&Shape>) -> bool {
+    let instances = code
+        .index
+        .item(ty.symbol.as_deref())
+        .and_then(|item| code.index.def(item).instances);
+    lang::is_reference_field(ty, shape, instances)
 }
 
-/// Whether a written type is `target`, or holds it.
-fn mentions(written: &Shape, target: &Shape) -> bool {
-    if written.path == target.path
-        && written.args.len() == target.args.len()
-        && written
-            .args
-            .iter()
-            .zip(&target.args)
-            .all(|(written, target)| mentions(written, target))
-    {
+/// Whether the signature writes the field type or what it hands out.
+fn type_mentioned(
+    types: &Types,
+    written: &[(&Type, Option<Shape>)],
+    field: &Type,
+    shape: Option<&Shape>,
+) -> bool {
+    if written.is_empty() {
         return true;
     }
-    written
-        .args
+    let Some(shape) = shape else {
+        return written.iter().any(|(ty, _)| same_type(ty, field));
+    };
+    let peeled = peel_holder(types, shape);
+    let name = peeled.path.last().map(String::as_str);
+    let handed_out = types
+        .handed_out
         .iter()
-        .any(|argument| mentions(argument, target))
-}
-
-/// Whether a getter may hand out the peeled field type in another form:
-/// `[T]` for `Vec<T>`, and what a `String`-like type or an atomic hands out.
-fn hands_out(written: &[&Shape], peeled: &Shape) -> bool {
-    let handled = match peeled.path.last().map(String::as_str) {
-        Some("Vec") if peeled.args.len() == 1 => Some(Handed::Array(&peeled.args[0])),
-        Some(name) => HANDED_OUT
-            .iter()
-            .find(|(from, _)| *from == name)
-            .map(|(_, to)| Handed::Name(to)),
-        None => None,
-    };
-    let Some(handled) = handled else {
-        return false;
-    };
-    written.iter().any(|candidate| match handled {
-        Handed::Array(element) => mentions_array(candidate, element),
-        Handed::Name(name) => mentions_name(candidate, name),
+        .find_map(|&(from, to)| (Some(from) == name).then_some(to));
+    let sequence = name.is_some_and(|name| types.sequences.contains(&name));
+    written.iter().any(|(ty, candidate)| {
+        let Some(candidate) = candidate else {
+            return false;
+        };
+        same_shape(candidate, shape)
+            || same_shape(candidate, peeled)
+            || handed_out.is_some_and(|name| candidate.path.last().is_some_and(|part| part == name))
+            || (sequence
+                && ty.form == Some(Form::Slice)
+                && matches!((&candidate.args[..], &peeled.args[..]), ([slice], [element]) if same_shape(slice, element)))
     })
 }
 
-enum Handed<'a> {
-    Array(&'a Shape),
-    Name(&'a str),
-}
-
-/// Whether a written type is the array `element` writes, or holds it.
-fn mentions_array(written: &Shape, element: &Shape) -> bool {
-    (written.path.is_empty() && written.args.len() == 1 && mentions(&written.args[0], element))
-        || written
+fn same_type(left: &Type, right: &Type) -> bool {
+    left.name == right.name
+        && left.form == right.form
+        && left.args.len() == right.args.len()
+        && left
             .args
             .iter()
-            .any(|argument| mentions_array(argument, element))
+            .zip(&right.args)
+            .all(|(left, right)| same_type(left, right))
 }
 
-/// Whether a written type names `name` somewhere.
-fn mentions_name(written: &Shape, name: &str) -> bool {
-    written.path.last().is_some_and(|segment| segment == name)
-        || written
+/// Whether two types have the same shape once references are taken off.
+fn same_shape(left: &Shape, right: &Shape) -> bool {
+    left.path == right.path
+        && left.args.len() == right.args.len()
+        && left
             .args
             .iter()
-            .any(|argument| mentions_name(argument, name))
+            .zip(&right.args)
+            .all(|(left, right)| same_shape(left, right))
 }
 
-fn peel_holder(ty: &Shape) -> &Shape {
-    let mut current = ty;
-    loop {
-        let Some(name) = current.path.last().map(String::as_str) else {
-            return current;
-        };
-        if HOLDERS.contains(&name) && current.args.len() == 1 {
-            current = &current.args[0];
-        } else {
-            return current;
-        }
+fn peel_holder<'a>(types: &Types, mut shape: &'a Shape) -> &'a Shape {
+    while let [inner] = shape.args.as_slice()
+        && shape
+            .path
+            .last()
+            .is_some_and(|name| name == lang::OPTIONAL || types.holders.contains(&name.as_str()))
+    {
+        shape = inner;
     }
+    shape
 }
 
 /// Where code reads only what an accessor that lends to read hands out,

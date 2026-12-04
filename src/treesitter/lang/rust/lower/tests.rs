@@ -486,3 +486,28 @@ fn check(state: &mut State, order: Order) {
             )
     }));
 }
+
+#[test]
+fn a_called_parameter_or_local_is_a_local_and_a_called_function_a_name() {
+    let lowered = lowered(
+        r#"
+fn run(each: impl Fn(u32) -> u32) -> u32 {
+    let twice = |x| each(x);
+    helper(twice(1))
+}
+"#,
+    );
+    let callee = |name: &str| {
+        let found: Vec<_> = nodes(&lowered)
+            .into_iter()
+            .filter(|node| node.kind == Kind::Call)
+            .filter_map(|call| call.children.first())
+            .filter(|callee| callee.name() == name)
+            .collect();
+        assert_eq!(found.len(), 1, "one call of `{name}`");
+        (found[0].kind, found[0].symbol.is_some())
+    };
+    assert_eq!(callee("each"), (Kind::Local, false));
+    assert_eq!(callee("twice"), (Kind::Local, false));
+    assert_eq!(callee("helper"), (Kind::Name, true));
+}

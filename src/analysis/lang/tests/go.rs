@@ -105,11 +105,10 @@ func (q *Queue) Run() {
 	work := func() {
 		q.items = nil
 	}
-	work()
 }
 "#);
     let push = body_of(&workspace, Language::Go, "Queue::Push");
-    assert!(!push.computes, "a forwarder computes nothing");
+    assert!(push.computes, "Push does work");
     let forwarding = push.forwarding.expect("`Push` forwards");
     assert_eq!(
         (forwarding.callee.kind, forwarding.callee.name()),
@@ -137,7 +136,7 @@ func (q *Queue) Run() {
         body_of(&workspace, Language::Go, "Queue::Run")
             .accessor
             .is_none(),
-        "a write inside a function literal is not the method's own work"
+        "a constant write inside a function literal still disqualifies the method"
     );
 }
 
@@ -167,4 +166,41 @@ fn test_files_hold_test_code() {
             assert!(reference.test);
         }
     }
+}
+
+#[test]
+fn wrapper_bodies_follow_the_shared_rule() {
+    let workspace = go(r#"
+package example
+
+type Holder struct { item []int }
+func (h *Holder) forward(input int) int { return helper(input) }
+func (h *Holder) forward_self() int { return helper(h) }
+func (h *Holder) get() []int { result := h.item; return result }
+func (h *Holder) set(input []int) { h.item = input }
+func (h *Holder) reset() { h.item = nil }
+func (h *Holder) peek() int { return h.item[0] }
+func (h *Holder) nested() []int { f := func(x int) int { return x + 1 }; return h.item }
+"#);
+    check_wrapper_bodies(&workspace, Language::Go, "Holder::");
+}
+
+#[test]
+fn a_group_of_parameters_can_be_stored() {
+    let workspace = go(r#"
+package example
+
+type Pair struct { a, b int }
+func (p *Pair) set(a, b int) { p.a, p.b = a, b }
+func (p *Pair) reset(a int) { p.a, p.b = a, 1 }
+"#);
+    let set = body_of(&workspace, Language::Go, "Pair::set")
+        .accessor
+        .unwrap();
+    assert!(set.ops["a"].write && set.ops["b"].write);
+    assert!(
+        body_of(&workspace, Language::Go, "Pair::reset")
+            .accessor
+            .is_none()
+    );
 }
