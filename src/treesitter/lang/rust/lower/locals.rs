@@ -64,12 +64,8 @@ impl Lowerer<'_> {
                 if parameter.kind() != "parameter" {
                     continue;
                 }
-                let name = parameter
-                    .child_by_field_name("pattern")
-                    .map(|pattern| self.pattern_name(pattern))
-                    .unwrap_or_default();
-                if name != "self" {
-                    found.names.insert(name);
+                if let Some(pattern) = parameter.child_by_field_name("pattern") {
+                    found.names.extend(self.pattern_names(pattern));
                 }
             }
         }
@@ -264,17 +260,31 @@ impl Lowerer<'_> {
         }
     }
 
-    /// The names a pattern binds directly: those under `mut`, `ref`, `&` and
-    /// `@`, and none inside a struct, a tuple or a variant.
+    /// The names a pattern binds.
     fn pattern_names(&self, pattern: Node<'_>) -> Vec<String> {
         let mut names = Vec::new();
         let mut stack = vec![pattern];
         while let Some(node) = stack.pop() {
             match node.kind() {
-                "identifier" | "metavariable" => names.push(self.text(node).to_owned()),
-                "mut_pattern" | "ref_pattern" | "captured_pattern" | "reference_pattern" => {
+                "identifier" | "metavariable" | "shorthand_field_identifier" => {
+                    names.push(self.text(node).to_owned());
+                }
+                "mut_pattern"
+                | "ref_pattern"
+                | "captured_pattern"
+                | "reference_pattern"
+                | "tuple_pattern"
+                | "slice_pattern"
+                | "or_pattern"
+                | "field_pattern"
+                | "struct_pattern"
+                | "tuple_struct_pattern" => {
+                    let ty = node.child_by_field_name("type");
                     let mut cursor = node.walk();
-                    stack.extend(node.named_children(&mut cursor));
+                    stack.extend(
+                        node.named_children(&mut cursor)
+                            .filter(|child| Some(*child) != ty),
+                    );
                 }
                 _ => {}
             }

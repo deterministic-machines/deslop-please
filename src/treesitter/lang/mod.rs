@@ -36,6 +36,8 @@ pub struct WorkspaceLayout {
     pub files: Vec<DiscoveredFile>,
     /// By workspace-relative path, the module a file belongs to.
     pub file_to_module: HashMap<String, NodeId>,
+    /// Rust module names with a single source declaration.
+    pub module_declarations: HashMap<NodeId, Option<ModuleDeclaration>>,
     /// Map from package name (and crate-normalized snake_case name for Rust) to package `NodeId`.
     pub package_names: HashMap<String, NodeId>,
     /// The files of benchmark targets, by workspace-relative path: test
@@ -50,10 +52,18 @@ impl WorkspaceLayout {
             tree: Tree::new(),
             files: Vec::new(),
             file_to_module: HashMap::new(),
+            module_declarations: HashMap::new(),
             package_names: HashMap::new(),
             benchmarks: HashSet::new(),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleDeclaration {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
 }
 
 /// Result of resolving a language-specific import statement to a workspace target.

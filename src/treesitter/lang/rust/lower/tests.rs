@@ -364,6 +364,56 @@ fn macro_arguments_are_code_at_the_lines_they_are_written_on() {
 }
 
 #[test]
+fn shorthand_initializers_use_locals_from_parameters_and_let_bindings() {
+    let lowered = lowered(
+        "struct Run { stdout: String, stderr: String }
+         fn run(Output { stderr, .. }: Output) -> Run {
+             let stdout = String::new();
+             Run { stdout, stderr }
+         }",
+    );
+    let fields = nodes(&lowered)
+        .into_iter()
+        .filter(|node| node.kind == Kind::Init);
+    let values: Vec<_> = fields
+        .map(|field| (&field.children[0], field.name()))
+        .collect();
+    assert_eq!(values.len(), 2);
+    for (value, name) in values {
+        assert_eq!(
+            (value.kind, value.name(), value.column),
+            (Kind::Local, name, None)
+        );
+    }
+}
+
+#[test]
+fn source_names_use_their_token_positions() {
+    let lowered = lowered(
+        "fn\n    f(x: &a::\n    C<T>) {
+    outer!(inner!(\"é\", x\n        .item));
+    outer!(inner!(\"é\", a::make()));
+}",
+    );
+    let def = &decl(&lowered, "f").1.def;
+    assert_eq!((def.line, def.column), (2, Some(5)));
+    let ty = def.params[0].ty.as_ref().unwrap();
+    assert_eq!(ty.column, None);
+    assert_eq!((ty.args[0].line, ty.args[0].column), (3, Some(5)));
+    let found = nodes(&lowered);
+    assert!(
+        found
+            .iter()
+            .any(|node| (node.name(), node.line, node.column) == ("item", 5, Some(10)))
+    );
+    assert!(
+        found
+            .iter()
+            .any(|node| (node.name(), node.line, node.column) == ("a::make", 6, Some(28)))
+    );
+}
+
+#[test]
 fn a_file_reports_its_path_language_and_line_count() {
     let lowered = lowered("//! docs\n\npub fn f() {}\n\n");
     assert_eq!(lowered.path, "src/lib.rs");

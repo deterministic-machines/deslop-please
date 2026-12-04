@@ -203,6 +203,16 @@ mod tests {
         let queue = lower(&layout, "crates/lib/src/queue.rs");
         assert!(queue.decls.iter().any(|decl| decl.name == "RunQueue"));
         assert!(queue.decls.iter().any(|decl| decl.name == "new"));
+        let workspace = crate::treesitter::ir(&root, &Configuration::default(), &[]).unwrap();
+        let module = workspace
+            .defs
+            .iter()
+            .find(|def| def.symbol == "lib::queue")
+            .unwrap();
+        assert_eq!(
+            (module.file.as_deref(), module.line, module.column),
+            (Some("crates/lib/src/lib.rs"), 1, Some(9))
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }
