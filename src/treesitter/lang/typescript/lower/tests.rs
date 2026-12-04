@@ -188,14 +188,45 @@ export class Queue<T> {
 
     let sizes = named(&lowered, "size");
     assert_eq!(sizes.len(), 2, "a getter and a setter");
-    assert_eq!(sizes[0].1.def.property, Some(ir::Property::Getter));
-    assert_eq!(sizes[1].1.def.property, Some(ir::Property::Setter));
+    assert!(sizes.iter().all(|(_, size)| size.def.params[0].receiver));
 
     let (_, peek) = decl(&lowered, "peek");
     assert_eq!(
         peek.def.ty.as_ref().map(written).as_deref(),
         Some("|[Item, undefined]")
     );
+}
+
+#[test]
+fn delete_wraps_an_assignment_without_a_value() {
+    let lowered = lowered("src/f.ts", "function f(x) { return delete x.y; }");
+    let (_, function) = decl(&lowered, "f");
+    let body = function.def.body.as_ref().unwrap();
+    let result = &body.children[0].children[0];
+    assert_eq!((result.kind, result.name()), (Kind::Op, "delete"));
+    let [assignment] = result.children.as_slice() else {
+        panic!("expected the effect of {result:?}");
+    };
+    assert_eq!(
+        (assignment.kind, assignment.name()),
+        (Kind::Assign, "delete")
+    );
+    let [target] = assignment.children.as_slice() else {
+        panic!("expected one place in {assignment:?}");
+    };
+    assert_eq!((target.kind, target.name()), (Kind::Field, "y"));
+    assert_eq!(target.children[0].name(), "x");
+}
+
+#[test]
+fn a_template_literal_holds_its_expressions() {
+    let lowered = lowered("src/f.ts", "function f(x, y) { return `${x} ${y}`; }");
+    let (_, function) = decl(&lowered, "f");
+    let body = function.def.body.as_ref().unwrap();
+    let string = &body.children[0].children[0];
+    assert_eq!((string.kind, string.name()), (Kind::Lit, "str"));
+    let names: Vec<_> = string.children.iter().map(ir::Node::name).collect();
+    assert_eq!(names, ["x", "y"]);
 }
 
 #[test]

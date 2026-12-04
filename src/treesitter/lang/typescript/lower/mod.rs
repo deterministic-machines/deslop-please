@@ -194,7 +194,6 @@ struct Contents {
     params: Vec<ir::Param>,
     bounds: Vec<ir::Type>,
     annotations: Vec<ir::Node>,
-    property: Option<ir::Property>,
     body: Option<ir::Node>,
     bindings: Vec<Binding>,
 }
@@ -223,7 +222,6 @@ impl<'s, 't> Lowerer<'s, 't> {
             decl.def.params = contents.params;
             decl.def.bounds = contents.bounds;
             decl.def.annotations = contents.annotations;
-            decl.def.property = contents.property;
             decl.def.body = contents.body;
             decl.bindings = contents.bindings;
         }
@@ -689,21 +687,14 @@ impl<'s, 't> Lowerer<'s, 't> {
     fn function_contents(&mut self, index: usize, node: Node<'_>) -> Contents {
         let mut contents = Contents::default();
         let method = self.out.decls[index].parent.is_some();
-        if method {
-            contents.property = match (has_token(node, "get"), has_token(node, "set")) {
-                (true, _) => Some(ir::Property::Getter),
-                (_, true) => Some(ir::Property::Setter),
-                _ => None,
-            };
-            if !has_token(node, "static") {
-                contents.params.push(ir::Param {
-                    name: "this".to_owned(),
-                    ty: None,
-                    receiver: true,
-                    passing: Some(ir::Passing::Object),
-                    default: None,
-                });
-            }
+        if method && !has_token(node, "static") {
+            contents.params.push(ir::Param {
+                name: "this".to_owned(),
+                ty: None,
+                receiver: true,
+                passing: Some(ir::Passing::Object),
+                default: None,
+            });
         }
         let (params, decorators) = self.parameters(node);
         contents.params.extend(params);

@@ -14,8 +14,7 @@
 use serde_json::{Map, Value, json};
 
 use super::{
-    Def, DefKind, File, Form, Kind, Node, Param, Passing, Property, Qualifier, Sharing, Type,
-    Workspace,
+    Def, DefKind, File, Form, Kind, Node, Param, Passing, Qualifier, Sharing, Type, Workspace,
 };
 
 /// The most brackets a line nests in. A node with children is two of them,
@@ -187,13 +186,6 @@ fn def_value(def: &Def) -> Value {
     }
     put_flag(&mut map, "test", def.test);
     put_flag(&mut map, "exported", def.exported);
-    if let Some(property) = def.property {
-        let name = match property {
-            Property::Getter => "get",
-            Property::Setter => "set",
-        };
-        map.insert("property".into(), json!(name));
-    }
     if let Some(instances) = def.instances {
         map.insert("instances".into(), json!(instances.name()));
     }
@@ -229,11 +221,6 @@ fn read_def(value: &Value) -> Result<Def, String> {
         language: string(value, "language"),
         test: flag(value, "test"),
         exported: flag(value, "exported"),
-        property: match value.get("property").and_then(Value::as_str) {
-            Some("get") => Some(Property::Getter),
-            Some("set") => Some(Property::Setter),
-            _ => None,
-        },
         instances: value
             .get("instances")
             .and_then(Value::as_str)

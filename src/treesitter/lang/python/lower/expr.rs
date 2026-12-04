@@ -152,7 +152,7 @@ impl Lowerer<'_> {
                     .map(|target| self.target(target))
                     .collect();
                 let target = ir::Node::new(Kind::Group, line).with(parts);
-                node_at(Kind::Remove, line, "del", vec![target])
+                node_at(Kind::Assign, line, "del", vec![target])
             }
             "pass_statement" | "break_statement" | "continue_statement" => {
                 let name = node.kind().trim_end_matches("_statement");
@@ -318,7 +318,7 @@ impl Lowerer<'_> {
                     (Some(target), Some(value)) => {
                         ir::Node::new(Kind::Assign, line).with(vec![target, value])
                     }
-                    (Some(target), None) => ir::Node::new(Kind::Declare, line).with(vec![target]),
+                    (Some(target), None) => ir::Node::new(Kind::Assign, line).with(vec![target]),
                     (None, value) => {
                         ir::Node::new(Kind::Other, line).with(value.into_iter().collect())
                     }
@@ -477,7 +477,7 @@ impl Lowerer<'_> {
                     1 => indices.remove(0),
                     _ => node_at(Kind::Other, line, ",", indices),
                 };
-                ir::Node::new(Kind::Lookup, line).with(vec![value, index])
+                ir::Node::new(Kind::Index, line).with(vec![value, index])
             }
             "slice" => {
                 let parts = self.all(node);
@@ -627,17 +627,21 @@ impl Lowerer<'_> {
                     .filter_map(|field| field.child_by_field_name("expression"))
                     .map(|expression| self.value(expression))
                     .collect();
-                node_at(Kind::Template, line, "str", parts)
+                node_at(Kind::Lit, line, "str", parts)
             }
             "concatenated_string" => {
                 let parts: Vec<ir::Node> = children(node)
                     .into_iter()
                     .map(|part| self.expr(part))
                     .collect();
-                if parts.iter().all(|part| part.kind == Kind::Lit) {
+                // Parts that hold expressions to fill are kept as they are.
+                if parts
+                    .iter()
+                    .all(|part| part.kind == Kind::Lit && part.children.is_empty())
+                {
                     return ir::Node::named(Kind::Lit, line, self.text(node));
                 }
-                node_at(Kind::Template, line, "str", parts)
+                node_at(Kind::Lit, line, "str", parts)
             }
             // A dotted path in a pattern or a `print >>` names a value as
             // written, which Python's reading never looked up.
@@ -704,7 +708,7 @@ pub(super) fn self_fields(
                     }
                 } else if !above
                     .last()
-                    .is_some_and(|parent| parent.kind == Kind::Lookup && first_of(parent, node))
+                    .is_some_and(|parent| parent.kind == Kind::Index && first_of(parent, node))
                 {
                     found(node.name(), false, return_position(above));
                 }
@@ -729,14 +733,14 @@ fn first_of(parent: &ir::Node, node: &ir::Node) -> bool {
         .is_some_and(|first| std::ptr::eq(first, node))
 }
 
-/// A write or declaration of a place, through a group of targets.
+/// A write to a place, through groups of targets and indexing.
 fn write_position(node: &ir::Node, above: &[&ir::Node]) -> bool {
     let mut current = node;
     for parent in above.iter().rev() {
         match parent.kind {
             Kind::Group => {}
-            Kind::Lookup if first_of(parent, current) => {}
-            Kind::Assign | Kind::Declare | Kind::Remove => return first_of(parent, current),
+            Kind::Index if first_of(parent, current) => {}
+            Kind::Assign => return first_of(parent, current),
             _ => return false,
         }
         current = parent;
@@ -754,7 +758,7 @@ fn return_position(above: &[&ir::Node]) -> bool {
 fn assigned_param(node: &ir::Node, above: &[&ir::Node], params: &[&str]) -> bool {
     let mut current = node;
     for parent in above.iter().rev() {
-        if parent.kind == Kind::Lookup {
+        if parent.kind == Kind::Index {
             if !first_of(parent, current) {
                 return false;
             }

@@ -152,6 +152,19 @@ fn a_kind_a_reader_does_not_know_is_other() {
 }
 
 #[test]
+fn a_removed_node_kind_reads_as_other_and_keeps_its_children() {
+    let text = r#"{"version":0}
+{"file":{"path":"a.py","module":"m","body":{"kind":"lookup","line":3,"children":[{"kind":"local","line":3,"name":"x"},{"kind":"lit","line":3,"name":"0"}]}}}
+"#;
+    let workspace = read(text).unwrap();
+    let body = workspace.files[0].body.as_ref().unwrap();
+    assert_eq!(body.kind, Kind::Other);
+    assert_eq!(body.children.len(), 2);
+    assert_eq!(body.children[0].name(), "x");
+    assert_eq!(body.children[1].name(), "0");
+}
+
+#[test]
 fn a_well_formed_workspace_has_no_problems_and_a_broken_one_says_what_is_wrong() {
     let mut workspace = run_queue();
     assert_eq!(validate(&workspace), Vec::<String>::new());

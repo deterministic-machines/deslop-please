@@ -58,15 +58,17 @@ pub(super) fn is_use(node: &Node) -> bool {
     node.qualifier.is_none()
 }
 
-/// A call through an imported namespace can only name an export. A chain
-/// through an indexing protocol has no statically addressable base.
-pub(super) fn counts_unplaced(node: &Node, above: &[&Node]) -> bool {
+/// A call through an imported namespace can only name an export. A Python
+/// member reached through a subscript gives no evidence of a field escape.
+pub(super) fn counts_unplaced(node: &Node, above: &[&Node], language: Option<Language>) -> bool {
     let namespace_call = is_callee(node, above)
         && node
             .children
             .first()
             .is_some_and(|base| base.qualifier == Some(crate::ir::Qualifier::Namespace));
-    !namespace_call && receiver::chain(node).is_some_and(|(base, _)| base.kind != Kind::Lookup)
+    !namespace_call
+        && receiver::chain(node)
+            .is_some_and(|(base, _)| language != Some(Language::Python) || base.kind != Kind::Index)
 }
 
 /// The members a type query reads through a value.

@@ -53,6 +53,18 @@ fn written(ty: &ir::Type) -> String {
 }
 
 #[test]
+fn a_full_slice_is_an_index_with_each_bound() {
+    let lowered =
+        lowered("package queue\nfunc slice(x []int, i, j, k int) []int { return x[i:j:k] }");
+    let (_, function) = decl(&lowered, "slice", DefKind::Function);
+    let body = function.def.body.as_ref().unwrap();
+    let index = &body.children[0].children[0];
+    assert_eq!((index.kind, index.name()), (Kind::Index, "[:]"));
+    let names: Vec<_> = index.children.iter().map(ir::Node::name).collect();
+    assert_eq!(names, ["x", "i", "j", "k"]);
+}
+
+#[test]
 fn imports_bind_the_package_name_an_unaliased_import_uses() {
     let lowered = lowered(
         r#"

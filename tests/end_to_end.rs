@@ -971,6 +971,19 @@ fn a_python_workspace_reports_its_cycle_tangle_property_leak_and_skips_test_file
 }
 
 #[test]
+fn a_python_subscript_does_not_make_a_same_named_field_escape() {
+    let workspace = workspace("python", None, "python_subscript_field");
+    let consumer = workspace.join("app/consumer.py");
+    let mut source = std::fs::read_to_string(&consumer).unwrap();
+    source.push_str("\n\ndef first_limit(queues):\n    return queues[0]._limit\n");
+    std::fs::write(consumer, source).unwrap();
+
+    let result = run(&workspace, &[]);
+    assert_eq!(result.code, Some(1));
+    assert!(result.stdout.contains("kept: _limit"), "{}", result.stdout);
+}
+
+#[test]
 fn a_mixed_workspace_reports_every_language_and_lang_chooses_one() {
     let go = "field-leak example.com/mixed/gosvc/Queue::Items";
     let rust = "field-leak core::ring::Ring::items";

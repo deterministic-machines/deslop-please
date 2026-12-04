@@ -88,6 +88,60 @@ fn nodes(lowered: &Lowered) -> Vec<&ir::Node> {
 }
 
 #[test]
+fn a_subscript_is_an_index() {
+    let lowered = lowered("app/f.py", "def f(x, i):\n    return x[i]\n");
+    let lowered_nodes = nodes(&lowered);
+    let index = lowered_nodes
+        .iter()
+        .find(|node| node.kind == Kind::Index)
+        .unwrap();
+    let names: Vec<_> = index.children.iter().map(ir::Node::name).collect();
+    assert_eq!(names, ["x", "i"]);
+}
+
+#[test]
+fn deletion_and_annotation_only_declarations_are_assignments_without_values() {
+    let lowered = lowered("app/f.py", "def f(x):\n    del x.y\n    z: int\n");
+    let (_, function) = decl(&lowered, "f");
+    let body = function.def.body.as_ref().unwrap();
+    let [deletion, declaration] = body.children.as_slice() else {
+        panic!("expected two statements in {body:?}");
+    };
+    assert_eq!((deletion.kind, deletion.name()), (Kind::Assign, "del"));
+    let [target] = deletion.children.as_slice() else {
+        panic!("expected one place in {deletion:?}");
+    };
+    assert_eq!(target.kind, Kind::Group);
+    assert_eq!(target.children.len(), 1);
+    let field = &target.children[0];
+    assert_eq!((field.kind, field.name()), (Kind::Field, "y"));
+    assert_eq!(field.children[0].name(), "x");
+
+    assert_eq!((declaration.kind, declaration.name()), (Kind::Assign, ""));
+    let [target] = declaration.children.as_slice() else {
+        panic!("expected one place in {declaration:?}");
+    };
+    assert_eq!((target.kind, target.name()), (Kind::Local, "z"));
+    assert_eq!(declaration.ty.as_ref().unwrap().name, "int");
+}
+
+#[test]
+fn f_strings_keep_their_expressions_when_concatenated() {
+    let lowered = lowered("app/f.py", "def f(x, y):\n    return 'prefix' f'{x}{y}'\n");
+    let (_, function) = decl(&lowered, "f");
+    let body = function.def.body.as_ref().unwrap();
+    let string = &body.children[0].children[0];
+    assert_eq!((string.kind, string.name()), (Kind::Lit, "str"));
+    let [prefix, interpolated] = string.children.as_slice() else {
+        panic!("expected two string parts in {string:?}");
+    };
+    assert_eq!((prefix.kind, prefix.name()), (Kind::Lit, "'prefix'"));
+    assert_eq!((interpolated.kind, interpolated.name()), (Kind::Lit, "str"));
+    let names: Vec<_> = interpolated.children.iter().map(ir::Node::name).collect();
+    assert_eq!(names, ["x", "y"]);
+}
+
+#[test]
 fn every_import_form_is_lowered() {
     let lowered = lowered(
         "app/main.py",

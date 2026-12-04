@@ -89,7 +89,7 @@ pub fn validate(workspace: &Workspace) -> Vec<String> {
 fn check_node(node: &Node, holder: &str, problems: &mut Vec<String>) {
     let count = node.children.len();
     let fits = match node.kind {
-        Kind::Local | Kind::Lit => count == 0,
+        Kind::Local => count == 0,
         Kind::Field
         | Kind::Init
         | Kind::Ref
@@ -98,10 +98,8 @@ fn check_node(node: &Node, holder: &str, problems: &mut Vec<String>) {
         | Kind::Propagate
         | Kind::Await
         | Kind::View
-        | Kind::Spread
-        | Kind::Declare
-        | Kind::Remove => count == 1,
-        Kind::Index | Kind::Lookup => count == 2,
+        | Kind::Spread => count == 1,
+        Kind::Index => (1..=4).contains(&count),
         Kind::Assign => (1..=2).contains(&count),
         Kind::Bind => {
             (1..=2).contains(&count)
@@ -110,7 +108,6 @@ fn check_node(node: &Node, holder: &str, problems: &mut Vec<String>) {
                     .last()
                     .is_some_and(|pattern| pattern.kind == Kind::Group)
         }
-        Kind::Slice => (1..=4).contains(&count),
         Kind::Call => count >= 1,
         Kind::Let | Kind::Return => count <= 1,
         Kind::Branch | Kind::Loop | Kind::Closure => count >= 1,
@@ -122,7 +119,7 @@ fn check_node(node: &Node, holder: &str, problems: &mut Vec<String>) {
             matches!(child.kind, Kind::Init | Kind::Name)
                 || (child.kind == Kind::Other && child.name() == "..")
         }),
-        Kind::Block | Kind::Op | Kind::Other | Kind::Group | Kind::Template => true,
+        Kind::Block | Kind::Op | Kind::Other | Kind::Group | Kind::Lit => true,
     };
     if !fits {
         problems.push(format!(

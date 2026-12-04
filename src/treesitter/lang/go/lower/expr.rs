@@ -60,7 +60,7 @@ impl Lowerer<'_> {
             }
             "slice_expression" => {
                 let parts = self.parts(node, &["operand", "start", "end", "capacity"]);
-                super::node(Kind::Slice, line, "[:]", parts)
+                super::node(Kind::Index, line, "[:]", parts)
             }
             "type_assertion_expression" => {
                 let mut parts = self.parts(node, &["operand"]);

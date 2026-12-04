@@ -190,7 +190,8 @@ impl Reader<'_> {
                 .children
                 .first()
                 .map_or(Callee::Path(Vec::new()), |made| self.callee(made)),
-            (Language::Go, Kind::Index) => node
+            // A Go index in call position may supply a type argument.
+            (Language::Go, Kind::Index) if node.name().is_empty() => node
                 .children
                 .first()
                 .map_or(Callee::Path(Vec::new()), |operand| self.callee(operand)),
