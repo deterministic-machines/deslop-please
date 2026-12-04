@@ -67,6 +67,8 @@ fn bound(&self) -> u32 { self.target(self.inner) }
 fn added(&self, x: u32) -> u32 { self.inner.get(x + 1) }
 fn twice(&self, x: u32) -> u32 { let y = self.inner.get(x); y }
 fn plain(x: u32) -> u32 { helper(x) }
+fn unary(&self, x: i32) -> i32 { helper(-x) }
+fn associated(&self, x: u32) -> u32 { Self::plain(x) }
 fn tail(&self, x: u32) -> u32 { return helper(x); }
 fn commented(&self, x: u32) -> u32 {
     // a note
@@ -97,10 +99,12 @@ fn commented(&self, x: u32) -> u32 {
         forwarding("span"),
         Some((Kind::Name, "helper".to_owned(), vec![]))
     );
-    for name in ["bound", "added", "twice", "tail"] {
+    for name in ["bound", "added", "twice", "unary"] {
         assert_eq!(forwarding(name), None, "{name}");
     }
-    assert!(forwarding("plain").is_some());
+    for name in ["plain", "tail", "associated"] {
+        assert!(forwarding(name).is_some(), "{name}");
+    }
     assert_eq!(
         forwarding("commented"),
         Some((Kind::Name, "helper".to_owned(), vec![]))
@@ -128,6 +132,7 @@ struct Table { values: Vec<u32> }
 impl Table {
 fn value(&self, at: usize) -> u32 { self.values[at] }
 fn put(&mut self, at: usize, value: u32) { self.values[at] = value; }
+fn borrowed(&self, at: usize) -> u32 { (&self.values)[at] }
 }
 "#,
     );
@@ -155,12 +160,11 @@ fn put(&mut self, at: usize, value: u32) { self.values[at] = value; }
             .is_none(),
         "len computes"
     );
-    assert!(
-        accessor("Table::value").returns_copies,
-        "returning a value that points nowhere copies, even through an index"
-    );
-    assert!(!op("Table::value", "values").2);
-    assert_eq!(op("Table::put", "values"), (true, false, true));
+    for name in ["Table::value", "Table::put", "Table::borrowed"] {
+        let body = body_of(&workspace, Language::Rust, name);
+        assert!(!body.computes, "{name}");
+        assert!(body.accessor.is_none(), "{name} reaches into the field");
+    }
 }
 
 #[test]
@@ -171,7 +175,7 @@ struct State { items: Mutex<Vec<u32>>, head: Cell<usize>, count: usize }
 impl State {
     fn lock_items(&self) -> MutexGuard<'_, Vec<u32>> { self.items.lock().unwrap() }
     fn set_head(&self, head: usize) { self.head.set(head); }
-    fn with_items<R>(&self, f: impl Fn(&Mutex<Vec<u32>>) -> R) -> R { f(&self.items) }
+    fn with_items<R>(&self, f: impl Fn(&Mutex<Vec<u32>>) -> R) -> R { (f)(&self.items) }
     fn with_count(mut self, count: usize) -> Self { self.count = count; self }
 }
 "#,
@@ -182,13 +186,13 @@ impl State {
             .unwrap_or_else(|| panic!("{name} is an accessor"))
     };
     let locked = accessor("lock_items");
-    assert!(locked.lends_to_write);
+    assert!(!locked.lends_to_write);
     assert!(locked.ops["items"].lent);
     let set_head = accessor("set_head");
     assert!(set_head.lends_to_write);
     assert!(set_head.ops["head"].write);
     assert!(accessor("with_items").lends_to_write);
-    assert!(accessor("with_count").by_value);
+    assert!(accessor("with_count").ops["count"].write);
 }
 
 #[test]
@@ -364,4 +368,55 @@ impl Cache {
             .is_some(),
         "a typed self receiver still forwards"
     );
+}
+
+#[test]
+fn wrapper_bodies_follow_the_shared_rule() {
+    let workspace = rust(
+        r#"
+struct Holder { item: Vec<u32> }
+impl Holder {
+    fn forward(&self, input: u32) -> u32 { return helper(input); }
+    fn forward_self(&self) -> u32 { return helper(self); }
+    fn get(&self) -> Vec<u32> { let result = self.item; result }
+    fn set(&mut self, input: Vec<u32>) { self.item = input; }
+    fn reset(&mut self) { self.item = []; }
+    fn peek(&self) -> u32 { self.item[0] }
+    fn nested(&self) -> Vec<u32> { let f = |x| x + 1; self.item }
+}
+"#,
+    );
+    check_wrapper_bodies(&workspace, Language::Rust, "Holder::");
+}
+
+#[test]
+fn storing_parameters_through_pass_through_calls() {
+    let workspace = rust(
+        r#"
+struct Holder { item: Option<Vec<u32>>, slot: Cell<Vec<u32>> }
+impl Holder {
+    fn store(&mut self, item: Vec<u32>) { self.item = Some(item.clone()); }
+    fn put(&self, item: Vec<u32>) { self.slot.set(item.clone()); }
+    fn take(&self) -> Vec<u32> { self.slot.take() }
+    fn put_constant(&self) { self.slot.set([]); }
+    fn callback(&self, clone: impl Fn(&Option<Vec<u32>>)) { (clone)(&self.item); }
+    fn path_call(&self, f: impl Fn(&Option<Vec<u32>>)) { f(&self.item); }
+    fn method(&self, other: Other, update: u32) { other.update(update); }
+}
+"#,
+    );
+    let find = |name| body_of(&workspace, Language::Rust, &format!("Holder::{name}"));
+    assert!(find("store").accessor.unwrap().ops["item"].write);
+    for name in ["put", "take"] {
+        let accessor = find(name).accessor.unwrap();
+        assert!(accessor.ops["slot"].write);
+        assert!(accessor.lends_to_write);
+    }
+    assert!(find("put_constant").accessor.is_none());
+    for name in ["callback", "path_call"] {
+        let found = find(name);
+        assert!(!found.computes, "{name}: calling a parameter passes on");
+        assert!(found.accessor.unwrap().lends_to_write, "{name}");
+    }
+    assert!(find("method").computes);
 }

@@ -128,3 +128,132 @@ pub fn workspace(files: &[(&str, &str)]) -> ir::Workspace {
     let _ = std::fs::remove_dir_all(&root);
     workspace.expect("the workspace lowers")
 }
+
+#[test]
+fn accessor_signatures_determine_whether_fields_are_lent_or_copied() {
+    let workspace = workspace(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            r#"
+struct Part;
+struct State { count: Mutex<u32>, items: Vec<Part>, label: String }
+impl State {
+    fn with_count(mut self, count: u32) -> Self { self.count = Mutex::new(count); self }
+    fn replace_count(mut self, count: u32) -> Self { self.count.replace(count); self }
+    fn count(&self) -> u32 { *self.count.lock().unwrap() }
+    fn lock_count(&self) -> MutexGuard<'_, u32> { self.count.lock().unwrap() }
+    fn items(&self) -> &[Part] { self.items.as_slice() }
+    fn set_items(&mut self, items: Vec<Part>) { self.items = items; }
+    fn label(&self) -> &str { self.label.as_str() }
+    fn size(&self) -> usize { self.items }
+}
+"#,
+        ),
+    ]);
+    let program = analyze(&workspace);
+    let find = |name: &str| {
+        let name = format!("State::{name}");
+        let item = program
+            .items
+            .iter()
+            .position(|item| item.kind == ItemKind::Function && item.name == name)?;
+        program.wrappers.get(&ItemId::new(item))
+    };
+    let check = |name, held, copied_out, reads| {
+        let Some(Wrapper::Accessor {
+            lent,
+            copied,
+            to_read,
+        }) = find(name)
+        else {
+            panic!("{name} is an accessor");
+        };
+        let (matching, empty) = if copied_out {
+            (copied, lent)
+        } else {
+            (lent, copied)
+        };
+        assert!(empty.is_empty(), "{name}");
+        let [field] = matching.as_slice() else {
+            panic!("{name} accesses one field");
+        };
+        assert_eq!(program.items[field.index()].name, format!("State::{held}"));
+        assert_eq!(*to_read, reads, "{name}");
+    };
+    check("replace_count", "count", true, false);
+    check("count", "count", true, true);
+    check("lock_count", "count", false, false);
+    check("items", "items", false, true);
+    check("set_items", "items", false, false);
+    check("label", "label", true, true);
+    assert!(find("with_count").is_none(), "a constructor call computes");
+    assert!(
+        find("size").is_none(),
+        "the signature never writes the field type"
+    );
+}
+
+#[test]
+fn accessor_signatures_include_written_receiver_types_and_allow_untyped_methods() {
+    let workspace = workspace(&[
+        ("go.mod", "module example.com/shared\n"),
+        (
+            "ring.go",
+            r#"
+package shared
+type Ring struct { next *Ring; items []int }
+func (r *Ring) Next() any { return r.next }
+func (r Ring) Items() []int { return r.items }
+"#,
+        ),
+        ("pyproject.toml", "[project]\nname = \"app\"\n"),
+        ("app/__init__.py", ""),
+        (
+            "app/ring.py",
+            r#"
+from typing import Optional
+class Ring:
+    items: list[int]
+    def items_untyped(self):
+        result = self.items
+        return result
+    def items_typed(self, arg: str):
+        result = self.items
+        return result
+class Label:
+    text: Optional[str]
+    def set_text(self, text: str) -> None:
+        self.text = text
+"#,
+        ),
+    ]);
+    let program = analyze(&workspace);
+    let find = |name| {
+        let item = program
+            .items
+            .iter()
+            .position(|item| item.name == name)
+            .unwrap();
+        program.wrappers.get(&ItemId::new(item))
+    };
+    for name in ["Ring::Next", "Ring::Items"] {
+        let wrapper = find(name);
+        assert!(
+            matches!(wrapper, Some(Wrapper::Accessor { lent, to_read: false, .. }) if lent.len() == 1),
+            "{name}: {wrapper:?}"
+        );
+    }
+    assert!(matches!(
+        find("items_untyped"),
+        Some(Wrapper::Accessor { .. })
+    ));
+    assert!(find("items_typed").is_none());
+    assert!(
+        matches!(find("set_text"), Some(Wrapper::Accessor { .. })),
+        "a signature that writes the value's type writes the optional's"
+    );
+}

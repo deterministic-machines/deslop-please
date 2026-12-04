@@ -451,17 +451,25 @@ answer it holds is read from the IR so:
 | `Reference` | a node or a type with a symbol, in the def that holds it |
 | `Reference.copies` | what holds the node, and what copying, borrowing or calling on a value of its type can reach |
 | `Reference.fresh` | the value is a local a `let` bound to a `new`, and a `return` gives it back |
-| `Wrapper::Forwarder` | a body that is one `call`, each argument a parameter |
-| `Wrapper::Accessor` | a body with no `op`, `branch` or `loop`, that only reads, borrows or writes fields of its receiver |
+| `Wrapper::Forwarder` | a single call or returned call to a workspace function, with only parameters or the receiver as arguments |
+| `Wrapper::Accessor` | a method that computes nothing and uses only whole fields of its receiver. It reads those fields or stores parameters in them. Its signature, when typed, names what each field hands out or takes in |
 | `ClockUse` | a `call` of a symbol outside the workspace, in a test def |
 | `ClockUse`, a wait of zero | the last argument is a `lit` |
 | a clock that starts paused | an annotation |
 
+A body computes if it has an `op`, `branch`, `loop` or a call that does
+more than pass a value on. A call of a parameter passes a value on. Code
+in closures counts as part of the body.
+
+The receiver and return type say whether an accessor hands out a copy or
+lends a field. A shared borrow with no write or writable loan lends to
+read.
+
 The tables of method names (`push` changes what it is called on, `clone`
 copies it out, `unwrap` only passes a value on) are deslop-please's, by
-language. They are looked up by a node's `name`, so they
-work on what a producer could not resolve, and by its `symbol` where there is
-one.
+language. The tables also name calls that overwrite and types that hold or
+lend values. A name in a table works even when the producer could not
+resolve it.
 
 ## Open
 

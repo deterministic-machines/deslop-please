@@ -290,6 +290,8 @@ impl Lowerer<'_> {
     fn callee(&mut self, function: Node<'_>) -> ir::Node {
         match function.kind() {
             "field_expression" => self.field(function),
+            // A parameter or a local that is called is still a local.
+            "identifier" if self.locals.contains(self.text(function)) => self.identifier(function),
             "identifier"
             | "scoped_identifier"
             | "scoped_type_identifier_in_expression_position" => self.path_name(function, true),

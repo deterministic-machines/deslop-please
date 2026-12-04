@@ -36,7 +36,7 @@ export class Queue<T> {
     );
     let ts = Some(Language::TypeScript);
     let push = body_of(&workspace, Language::TypeScript, "push");
-    assert!(!push.computes);
+    assert!(push.computes);
     let forwarding = push.forwarding.expect("push forwards");
     assert_eq!(
         (forwarding.callee.kind, forwarding.callee.name()),
@@ -89,7 +89,7 @@ const plain = function (a: string) { return helper(a); };
 "#,
     );
     let forward = body_of(&workspace, Language::TypeScript, "forward");
-    assert!(!forward.computes, "a bare forwarding call computes nothing");
+    assert!(forward.computes);
     let forwarding = forward.forwarding.expect("forward forwards");
     assert_eq!(forwarding.callee.name(), "push");
     assert!(forwarding.fields.is_empty());
@@ -99,7 +99,7 @@ const plain = function (a: string) { return helper(a); };
     );
     assert!(body_of(&workspace, Language::TypeScript, "arrow").computes);
     let plain = body_of(&workspace, Language::TypeScript, "plain");
-    assert!(!plain.computes);
+    assert!(plain.computes);
     let forwarding = plain.forwarding.expect("plain forwards");
     assert_eq!(
         (forwarding.callee.kind, forwarding.callee.name()),
@@ -199,4 +199,24 @@ export function App({ items }: Props): JSX.Element {
     let map = &uses(&workspace, Language::TypeScript, "map")[0];
     assert!(map.called);
     assert_eq!(map.receiver, Receiver::Local("items"));
+}
+
+#[test]
+fn wrapper_bodies_follow_the_shared_rule() {
+    let workspace = typescript(
+        "src/holder.ts",
+        r#"
+class Holder {
+    private item: number[];
+    forward(input: number) { return helper(input); }
+    forward_self() { return helper(this); }
+    get() { const result = this.item; return result; }
+    set(input: number[]) { this.item = input; }
+    reset() { this.item = []; }
+    peek() { return this.item[0]; }
+    nested() { const f = (x: number) => x + 1; return this.item; }
+}
+"#,
+    );
+    check_wrapper_bodies(&workspace, Language::TypeScript, "");
 }

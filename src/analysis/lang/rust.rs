@@ -1,5 +1,6 @@
 //! Names that affect how Rust code is read.
 
+use super::types::Types;
 use crate::analysis::access::Methods;
 
 /// Methods that only copy their receiver out.
@@ -87,11 +88,31 @@ const PASSES: [&str; 32] = [
     "write",
 ];
 
-/// Marker types with no stored state.
-pub(super) const MARKERS: &[&str] = &["PhantomData", "PhantomPinned"];
+pub(super) const TYPES: Types = Types {
+    markers: &["PhantomData", "PhantomPinned"],
+    holders: &["Cell", "RefCell", "Rc", "Arc", "Box", "Mutex", "RwLock"],
+    sequences: &["Vec"],
+    handed_out: &HANDED_OUT,
+    lenders: &[("Ref", false), ("RefMut", true), ("impl", true)],
+    lender_endings: &[("ReadGuard", false), ("Guard", true), ("Mut", true)],
+};
 
-/// Names of types that lend access to the values they hold.
-pub(super) const BORROW_TYPES: &[&str] = &["Ref", "RefMut"];
-pub(super) const MUTABLE_SUFFIX: &str = "Mut";
-pub(super) const GUARD_SUFFIX: &str = "Guard";
-pub(super) const READ_GUARD_SUFFIX: &str = "ReadGuard";
+/// What a getter hands out for a type: what it dereferences to, or the value
+/// an atomic holds.
+const HANDED_OUT: [(&str, &str); 15] = [
+    ("String", "str"),
+    ("PathBuf", "Path"),
+    ("OsString", "OsStr"),
+    ("CString", "CStr"),
+    ("AtomicBool", "bool"),
+    ("AtomicI8", "i8"),
+    ("AtomicI16", "i16"),
+    ("AtomicI32", "i32"),
+    ("AtomicI64", "i64"),
+    ("AtomicIsize", "isize"),
+    ("AtomicU8", "u8"),
+    ("AtomicU16", "u16"),
+    ("AtomicU32", "u32"),
+    ("AtomicU64", "u64"),
+    ("AtomicUsize", "usize"),
+];
