@@ -741,6 +741,77 @@ fn a_binary_that_includes_another_binarys_root_changes_nothing_however_the_two_s
 }
 
 #[test]
+fn a_path_in_a_crate_root_reaches_its_own_private_imports() {
+    // With an integration test, `src/lib.rs` is one of two crate roots.
+    let workspace = workspace("clean", None, "private_import_of_its_own_root");
+    write(&workspace, "tests/it.rs", "#[test]\nfn runs() {}\n");
+    write(
+        &workspace,
+        "src/vault.rs",
+        "pub struct Vault {\n    secret: u32,\n    pub leaked: u32,\n}\n\n\
+         impl Vault {\n    pub fn next(&self) -> u32 {\n        self.secret + 1\n    }\n}\n",
+    );
+    write(
+        &workspace,
+        "src/lib.rs",
+        "mod vault;\nuse crate::vault::Vault;\n\n\
+         pub fn bump(vault: &mut crate::Vault) {\n    vault.leaked += 1;\n}\n",
+    );
+    assert_eq!(keys(&workspace), ["field-leak clean::vault::Vault::leaked"]);
+}
+
+#[test]
+fn a_path_does_not_reach_a_private_import_of_another_crate_root() {
+    // `src/main.rs` and `src/lib.rs` are two crates, so the binary's private
+    // `use clean::second::Store` names nothing in the library. Read through
+    // it, `make` would use `second` and close a circle with it.
+    let workspace = workspace("clean", None, "private_import_of_another_root");
+    write(
+        &workspace,
+        "src/main.rs",
+        "use clean::second::Store;\n\nfn main() {\n    let _ = Store::new();\n}\n",
+    );
+    write(
+        &workspace,
+        "src/first.rs",
+        "pub struct Store;\n\nimpl Store {\n    pub fn new() -> Self {\n        Store\n    }\n}\n",
+    );
+    write(
+        &workspace,
+        "src/second.rs",
+        "pub struct Store(pub u32);\n\nimpl Store {\n    pub fn new() -> Self {\n        \
+         Store(crate::make::seed())\n    }\n}\n",
+    );
+    let seed = "pub fn seed() -> u32 {\n    7\n}\n";
+
+    // `crate::Store` is the library's re-export of `first::Store`.
+    write(
+        &workspace,
+        "src/lib.rs",
+        "pub mod first;\npub mod make;\npub mod second;\npub use crate::first::*;\n",
+    );
+    write(
+        &workspace,
+        "src/make.rs",
+        &format!("{seed}\npub fn store() -> crate::Store {{\n    crate::Store::new()\n}}\n"),
+    );
+    assert_eq!(keys(&workspace), Vec::<String>::new());
+
+    // `super::Store` is the library's private import of `first::Store`.
+    write(
+        &workspace,
+        "src/lib.rs",
+        "pub mod first;\npub mod make;\npub mod second;\nuse crate::first::*;\n",
+    );
+    write(
+        &workspace,
+        "src/make.rs",
+        &format!("use super::Store;\n\n{seed}\npub fn store() -> Store {{\n    Store::new()\n}}\n"),
+    );
+    assert_eq!(keys(&workspace), Vec::<String>::new());
+}
+
+#[test]
 fn a_file_included_inside_a_module_is_that_module() {
     let flags = run(&workspace("included_module", None, "included_module"), &[]);
     assert_eq!(flags.code, Some(1));
