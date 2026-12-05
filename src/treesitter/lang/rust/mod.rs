@@ -294,7 +294,12 @@ mod fixture_tests {
     #[test]
     fn the_gated_fixture_honours_the_target_and_features() {
         let fixtures = fixtures();
-        let default = discover(&fixtures.join("gated"), &Configuration::default());
+        let linux_x86_64 = || {
+            let mut configuration = Configuration::default();
+            configuration.target("x86_64-unknown-linux-gnu").unwrap();
+            configuration
+        };
+        let default = discover(&fixtures.join("gated"), &linux_x86_64());
         assert_eq!(
             modules(&default),
             [
@@ -303,7 +308,7 @@ mod fixture_tests {
                 "gated::metrics::sink",
             ]
         );
-        let mut all = Configuration::default();
+        let mut all = linux_x86_64();
         all.all_features();
         let with_all = discover(&fixtures.join("gated"), &all);
         assert_eq!(
@@ -317,7 +322,7 @@ mod fixture_tests {
                 "gated::metrics::sink",
             ]
         );
-        let mut export = Configuration::default();
+        let mut export = linux_x86_64();
         export.features("export");
         export.no_default_features();
         let with_export = discover(&fixtures.join("gated"), &export);
