@@ -18,6 +18,11 @@ pub(in crate::analysis) struct Types {
     pub lenders: &'static [(&'static str, bool)],
     /// How the names of other such types end. The first that fits decides.
     pub lender_endings: &'static [(&'static str, bool)],
+    /// Scalar values: a method call on one cannot reach past its value.
+    pub scalars: &'static [&'static str],
+    /// Other types whose values are plain data: a borrow of a scalar or of
+    /// one of these reads a value, no matter how the owning type keeps it.
+    pub plain: &'static [&'static str],
 }
 
 impl Types {
@@ -28,6 +33,8 @@ impl Types {
         handed_out: &[],
         lenders: &[],
         lender_endings: &[],
+        plain: &[],
+        scalars: &[],
     };
 
     /// Whether a type of this name lends what it was made from, and if so
@@ -138,6 +145,7 @@ pub(in crate::analysis) fn is_reference_field(
     ty: &Type,
     shape: Option<&Shape>,
     instances: Option<Sharing>,
+    types: &Types,
 ) -> bool {
     match ty
         .sharing
@@ -145,144 +153,34 @@ pub(in crate::analysis) fn is_reference_field(
         .or(instances)
     {
         Some(Sharing::Handle) => true,
-        Some(Sharing::Object) => shape.is_none_or(|shape| !is_plain_data(shape)),
+        Some(Sharing::Object) => shape.is_none_or(|shape| !is_plain_data(shape, types)),
         None => false,
     }
 }
 
-/// Types whose values are plain data: a borrow of one reads a value, no matter
-/// how the owning struct keeps it.
-const PLAIN_DATA: [&str; 59] = [
-    "bool",
-    "char",
-    "i8",
-    "i16",
-    "i32",
-    "i64",
-    "i128",
-    "u8",
-    "u16",
-    "u32",
-    "u64",
-    "u128",
-    "isize",
-    "usize",
-    "f32",
-    "f64",
-    "str",
-    "String",
-    "Path",
-    "PathBuf",
-    "OsStr",
-    "OsString",
-    "CStr",
-    "CString",
-    "Ipv4Addr",
-    "Ipv6Addr",
-    "IpAddr",
-    "SocketAddr",
-    "Duration",
-    "SystemTime",
-    "Instant",
-    "number",
-    "string",
-    "boolean",
-    "bigint",
-    "symbol",
-    "Date",
-    "RegExp",
-    "int",
-    "int8",
-    "int16",
-    "int32",
-    "int64",
-    "uint",
-    "uint8",
-    "uint16",
-    "uint32",
-    "uint64",
-    "uintptr",
-    "float",
-    "float32",
-    "float64",
-    "complex64",
-    "complex128",
-    "byte",
-    "rune",
-    "bytes",
-    "None",
-    "Decimal",
-];
-
-/// Scalar primitives: a non-mutating method call on one cannot reach into more
-/// than its own value.
-const SCALARS: [&str; 41] = [
-    "bool",
-    "char",
-    "i8",
-    "i16",
-    "i32",
-    "i64",
-    "i128",
-    "u8",
-    "u16",
-    "u32",
-    "u64",
-    "u128",
-    "isize",
-    "usize",
-    "f32",
-    "f64",
-    "number",
-    "string",
-    "boolean",
-    "bigint",
-    "symbol",
-    "int",
-    "int8",
-    "int16",
-    "int32",
-    "int64",
-    "uint",
-    "uint8",
-    "uint16",
-    "uint32",
-    "uint64",
-    "uintptr",
-    "float",
-    "float32",
-    "float64",
-    "complex64",
-    "complex128",
-    "byte",
-    "rune",
-    "str",
-    "bytes",
-];
-
 /// Whether `ty` holds only plain data (numbers, text, bytes, optionally inside
 /// `Option`/`Box`/`Vec`, arrays, slices, or tuples of plain data).
-pub(in crate::analysis) fn is_plain_data(ty: &Shape) -> bool {
+pub(in crate::analysis) fn is_plain_data(ty: &Shape, types: &Types) -> bool {
     if ty.path.is_empty() {
-        return ty.args.iter().all(is_plain_data);
+        return ty.args.iter().all(|arg| is_plain_data(arg, types));
     }
     let Some(name) = ty.path.last().map(String::as_str) else {
         return false;
     };
     if matches!(name, "Option" | "Optional" | "Box" | "Vec") && ty.args.len() == 1 {
-        return is_plain_data(&ty.args[0]);
+        return is_plain_data(&ty.args[0], types);
     }
-    ty.args.is_empty() && PLAIN_DATA.contains(&name)
+    ty.args.is_empty() && (types.scalars.contains(&name) || types.plain.contains(&name))
 }
 
 /// Whether `ty` is a bare scalar primitive (not wrapped in `Option`, `Box`,
 /// `Vec`, etc.), so a non-mutating method call cannot reach past its value.
-pub(in crate::analysis) fn is_scalar(ty: &Shape) -> bool {
+pub(in crate::analysis) fn is_scalar(ty: &Shape, types: &Types) -> bool {
     !ty.shared_ref
         && !ty.mut_ref
         && ty.args.is_empty()
         && ty
             .path
             .last()
-            .is_some_and(|name| SCALARS.contains(&name.as_str()))
+            .is_some_and(|name| types.scalars.contains(&name.as_str()))
 }

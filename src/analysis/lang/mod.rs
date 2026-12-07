@@ -3,6 +3,7 @@
 
 mod body;
 mod go;
+mod jvm;
 mod python;
 mod receiver;
 mod rust;
@@ -35,6 +36,7 @@ pub(super) fn methods(language: Option<Language>) -> &'static super::access::Met
         Some(Language::Go) => &go::METHODS,
         Some(Language::Python) => &python::METHODS,
         Some(Language::TypeScript) => &typescript::METHODS,
+        Some(Language::Java | Language::Kotlin) => &jvm::METHODS,
         None => &super::access::Methods::EMPTY,
     }
 }
@@ -43,7 +45,11 @@ pub(super) fn methods(language: Option<Language>) -> &'static super::access::Met
 pub(super) fn types(language: Option<Language>) -> &'static Types {
     match language {
         Some(Language::Rust) => &rust::TYPES,
-        Some(Language::Go | Language::Python | Language::TypeScript) | None => &Types::EMPTY,
+        Some(Language::Go) => &go::TYPES,
+        Some(Language::Python) => &python::TYPES,
+        Some(Language::TypeScript) => &typescript::TYPES,
+        Some(Language::Java | Language::Kotlin) => &jvm::TYPES,
+        None => &Types::EMPTY,
     }
 }
 

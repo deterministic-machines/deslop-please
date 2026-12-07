@@ -99,6 +99,13 @@ and `import * as path from "path"` then `path.join(a)` is `path.join`. A name
 no import gives is written as it is: `Date.now`. A chain of `field`s read
 from a `name` is written so too.
 
+In Java and Kotlin, a name outside the workspace is written as the dotted
+path its first segment is imported from, then the rest: `import
+java.time.Instant;` then `Instant.now()` is `java.time.Instant.now`. A path
+of more than one segment that no import gives is written as it is:
+`Thread.sleep`, `System.currentTimeMillis`. It writes none for a path into a
+package of the workspace.
+
 ## Def
 
 One for each package, module, type, `impl` block, function, field, variant and
@@ -327,6 +334,64 @@ only holds its parts.
 - Array, tuple, union, intersection, optional and indexed access types
   give their forms. Arrays and tuples are objects. A class's instances
   are objects. A `typeof` type carries the expression it queries.
+
+### Java and Kotlin
+
+- A directory with a `pom.xml`, a `build.gradle` or a `build.gradle.kts`
+  is a `package`, named by its Maven `artifactId`, its Gradle
+  `rootProject.name`, or its directory. The segments of the packages its
+  files declare are its modules, wherever the files are: `package
+  com.example.queue` is in `com`, `example`, `queue`. Java and Kotlin files
+  of one build share its modules. A build file in another build's `src`,
+  a test's sample project, is no build. A source set named `test…` or
+  `…Test`, and a `test` or `tests` directory, hold test code.
+- Classes, interfaces, enums, records, objects and Kotlin type aliases are
+  types. A type declared in another sits under it, and code names it
+  `Outer.Inner`. A type holds its fields, constants, methods and enum
+  constants, and its body is what its initializers, initializer blocks and
+  enum constants' arguments run. A `static final` field, an interface's
+  field, a `const`, and a `val` of a companion or an object are constants.
+  A Kotlin top-level function belongs to its module, and a top-level
+  property is a constant of it, as a module's variable is. Java's `public`
+  and `protected`, an interface's members, and in Kotlin what is neither
+  `private` nor `internal` are exported, when what they are in is.
+  An `expect` declaration is left out for its `actual` ones.
+- A record has an accessor for each component it does not write itself,
+  and Lombok's `@Getter`, `@Setter`, `@Data` and `@Value` give a class
+  `getX` (`isX` for a `boolean`) and `setX` for its fields that are not
+  static, a setter only for one that is not final. Each is a function
+  that takes `this` and returns or writes the field.
+- An import names the longest start of its path that is a module of the
+  workspace. What follows is a class there and its members:
+  `import static a.Queue.LIMIT`, `import a.Queue.Inner`, and in Kotlin
+  `import a.Channel.Factory.CONFLATED` through a named companion.
+- An instance method and a constructor take `this` as an object receiver;
+  a constructor is named `<init>`. A Kotlin property with a getter, or one
+  an interface declares with no value, is a function that takes `this`;
+  its initializer and its setter run in the type's body. A `val` or `var`
+  of a Kotlin primary constructor is a field. An extension function's
+  first parameter is `this`, of the type it extends, and is no receiver.
+  A context parameter, which no call writes, is a local of the body. A
+  method marked `@Override` or `override` implements what its class
+  extends and implements.
+- A member written without `this.` is a `field` of `local this`, or of the
+  `name` of its class when it is static or the class is one around the
+  code's own. A name the class does not declare stays a `name`: binding
+  looks for it first on the type of `this`, with what that type extends
+  and implements, which finds an inherited member and a member of the
+  type an extension extends. `new X(a)` is a call of an
+  `other` named `new` holding `X`; in Kotlin `X(a)` calls `X`. A class
+  written in code, an anonymous one or an object literal, is an `other`
+  named `class` holding a closure for each method. A lambda with no
+  parameters binds `it`.
+- A cast and Kotlin's `as` and `!!` are views. `instanceof` and `is` are
+  operations; a pattern binds a `let`. `switch` and `when` are branches of
+  `other`s named `case` and `default`. `try`, `throw`, `yield`, `assert`
+  and `synchronized` are operations. `x++` and `x += 1` work out the value
+  an assignment writes.
+- An array is an object of form `array`; a nullable Kotlin type has form
+  `optional`. A class's instances and every type that is not a primitive
+  (`int`, Kotlin's `Int`) are objects.
 
 ## Encoding
 

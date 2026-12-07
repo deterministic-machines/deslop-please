@@ -95,7 +95,34 @@ pub(super) const TYPES: Types = Types {
     handed_out: &HANDED_OUT,
     lenders: &[("Ref", false), ("RefMut", true), ("impl", true)],
     lender_endings: &[("ReadGuard", false), ("Guard", true), ("Mut", true)],
+    plain: &PLAIN,
+    scalars: &SCALARS,
 };
+
+/// Scalar values: a method call on one cannot reach past its value.
+const SCALARS: [&str; 16] = [
+    "bool", "char", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "isize",
+    "usize", "f32", "f64",
+];
+
+/// Other types whose values are plain data.
+const PLAIN: [&str; 15] = [
+    "str",
+    "String",
+    "Path",
+    "PathBuf",
+    "OsStr",
+    "OsString",
+    "CStr",
+    "CString",
+    "Ipv4Addr",
+    "Ipv6Addr",
+    "IpAddr",
+    "SocketAddr",
+    "Duration",
+    "SystemTime",
+    "Instant",
+];
 
 /// What a getter hands out for a type: what it dereferences to, or the value
 /// an atomic holds.

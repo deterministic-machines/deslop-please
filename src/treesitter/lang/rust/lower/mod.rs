@@ -266,6 +266,7 @@ impl Lowerer<'_> {
             trait_impl: false,
             def,
             bindings: Vec::new(),
+            supertypes: Vec::new(),
         });
         let saved = self.at;
         self.at.test = test;
@@ -422,6 +423,7 @@ impl Lowerer<'_> {
                 trait_impl: false,
                 def,
                 bindings: Vec::new(),
+                supertypes: Vec::new(),
             });
             index += 1;
             exported = false;

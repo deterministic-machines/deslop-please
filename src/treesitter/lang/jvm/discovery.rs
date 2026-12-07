@@ -1,0 +1,538 @@
+//! Java and Kotlin discovery: the builds of the workspace, and for each
+//! source file the build it belongs to, the package it declares, and whether
+//! it is test code.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use ignore::WalkBuilder;
+
+use super::{BUILD_FILES, is_build};
+use crate::Error;
+use crate::tree::{NodeId, NodeKind};
+use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout};
+
+/// Directories a build writes its output to. Discovery skips them when they sit
+/// in a build.
+const OUTPUT_DIRECTORIES: [&str; 6] =
+    ["build", "target", "out", ".gradle", "node_modules", ".idea"];
+
+/// The source set JMH benchmarks are written in. Its files are benchmarks,
+/// which may read the clock.
+const BENCHMARKS: &str = "jmh";
+
+/// Register every file of `language` under `root`, whose names end in
+/// `extension`, with the builds and packages they are in.
+pub(in crate::treesitter::lang) fn discover(
+    root: &Path,
+    layout: &mut WorkspaceLayout,
+    language: Language,
+    extension: &str,
+) -> Result<(), Error> {
+    let names = build_names(root, layout);
+    let mut builds: HashMap<PathBuf, NodeId> = HashMap::new();
+    for entry in walker(root).build() {
+        let entry =
+            entry.map_err(|e| Error::new(format!("cannot walk `{}`: {e}", root.display())))?;
+        if !entry.file_type().is_some_and(|kind| kind.is_file())
+            || !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.len() > extension.len() && name.ends_with(extension))
+        {
+            continue;
+        }
+        let path = entry.path();
+        let build_dir = path
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(root))
+            .find(|dir| is_build(dir))
+            .unwrap_or(root)
+            .to_path_buf();
+        let package = match builds.get(&build_dir) {
+            Some(&package) => package,
+            None => {
+                let name = names
+                    .get(&build_dir)
+                    .cloned()
+                    .unwrap_or_else(|| build_name(root, &build_dir));
+                let package = layout.tree.child_with_lang(
+                    layout.tree.root(),
+                    NodeKind::Package,
+                    &name,
+                    Some(language),
+                );
+                layout.package_names.entry(name).or_insert(package);
+                builds.insert(build_dir.clone(), package);
+                package
+            }
+        };
+        let source = fs::read_to_string(path).unwrap_or_default();
+        let mut module = package;
+        for segment in declared_package(&source) {
+            module = layout.tree.child(module, NodeKind::Module, &segment);
+        }
+        let relative = relative_path(root, path);
+        let inside_build = relative_path(&build_dir, path);
+        let directories: Vec<&str> = inside_build.split('/').collect();
+        let directories = &directories[..directories.len().saturating_sub(1)];
+        let source_set = source_set(directories);
+        let benchmark = source_set == Some(BENCHMARKS);
+        if benchmark {
+            layout.benchmarks.insert(relative.clone());
+        }
+        layout.file_to_module.insert(relative.clone(), module);
+        layout.files.push(DiscoveredFile {
+            abs_path: path.to_path_buf(),
+            rel_path: relative,
+            module_id: module,
+            package_id: package,
+            language,
+            is_test: benchmark || is_test(directories, source_set),
+        });
+    }
+    Ok(())
+}
+
+/// A walk of the workspace's files, in order, that skips each build's output.
+fn walker(root: &Path) -> WalkBuilder {
+    let mut walk = WalkBuilder::new(root);
+    walk.standard_filters(true);
+    walk.follow_links(false);
+    walk.sort_by_file_path(|a, b| a.cmp(b));
+    walk.filter_entry(|entry| {
+        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+        let output = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| OUTPUT_DIRECTORIES.contains(&name));
+        // Only a build's own output: `com/example/build` is a package.
+        !(is_dir && output && entry.path().parent().is_some_and(is_build))
+    });
+    walk
+}
+
+/// The package name of `root` and of each build under it: the build's name, or
+/// its path from `root` when another build or a package of another language has
+/// that name.
+fn build_names(root: &Path, layout: &WorkspaceLayout) -> HashMap<PathBuf, String> {
+    let mut directories = vec![root.to_path_buf()];
+    for entry in walker(root).build().flatten() {
+        if entry.file_type().is_some_and(|kind| kind.is_dir())
+            && entry.path() != root
+            && is_build(entry.path())
+        {
+            directories.push(entry.into_path());
+        }
+    }
+    let named: Vec<(PathBuf, String)> = directories
+        .into_iter()
+        .map(|directory| {
+            let name = build_name(root, &directory);
+            (directory, name)
+        })
+        .collect();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for (_, name) in &named {
+        *counts.entry(name.as_str()).or_default() += 1;
+    }
+    let other_language = |name: &str| {
+        layout.package_names.get(name).is_some_and(|&package| {
+            !matches!(
+                layout.tree.node(package).language,
+                Some(Language::Java | Language::Kotlin)
+            )
+        })
+    };
+    named
+        .iter()
+        .map(|(directory, name)| {
+            let taken = counts[name.as_str()] > 1 || other_language(name);
+            let name = if taken && directory != root {
+                relative_path(root, directory)
+            } else {
+                name.clone()
+            };
+            (directory.clone(), name)
+        })
+        .collect()
+}
+
+/// What a build is called: Maven's `artifactId`, Gradle's
+/// `rootProject.name` for the root, or its directory's name.
+fn build_name(root: &Path, build_dir: &Path) -> String {
+    let artifact = fs::read_to_string(build_dir.join("pom.xml"))
+        .ok()
+        .and_then(|pom| artifact_id(&pom));
+    let project = || {
+        (build_dir == root)
+            .then(|| {
+                ["settings.gradle.kts", "settings.gradle"]
+                    .iter()
+                    .find_map(|file| fs::read_to_string(root.join(file)).ok())
+                    .and_then(|settings| root_project_name(&settings))
+            })
+            .flatten()
+    };
+    let directory = || {
+        build_dir
+            .canonicalize()
+            .unwrap_or_else(|_| build_dir.to_path_buf())
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    };
+    artifact
+        .or_else(project)
+        .or_else(directory)
+        .unwrap_or_else(|| BUILD_FILES[0].to_owned())
+}
+
+/// The project's own `<artifactId>`, not its parent's.
+fn artifact_id(pom: &str) -> Option<String> {
+    let own = match (pom.find("<parent>"), pom.find("</parent>")) {
+        (Some(start), Some(end)) if start < end => {
+            format!("{}{}", &pom[..start], &pom[end + "</parent>".len()..])
+        }
+        _ => pom.to_owned(),
+    };
+    let start = own.find("<artifactId>")? + "<artifactId>".len();
+    let length = own[start..].find("</artifactId>")?;
+    let name = own[start..start + length].trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// `rootProject.name = "shop"` in a settings file.
+fn root_project_name(settings: &str) -> Option<String> {
+    settings.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("rootProject.name")?;
+        let value = rest.trim_start().strip_prefix('=')?.trim();
+        let value = value.trim_end_matches(';').trim();
+        let name = value.trim_matches(|c| c == '"' || c == '\'');
+        (!name.is_empty() && name.len() < value.len()).then(|| name.to_owned())
+    })
+}
+
+/// The segments of the `package` a Java or Kotlin file declares, before
+/// any import or declaration; none when it declares none.
+pub(super) fn declared_package(source: &str) -> Vec<String> {
+    let mut in_comment = false;
+    for raw in source.lines() {
+        let mut line = String::new();
+        let mut rest = raw;
+        loop {
+            if in_comment {
+                match rest.find("*/") {
+                    Some(end) => {
+                        rest = &rest[end + 2..];
+                        in_comment = false;
+                    }
+                    None => break,
+                }
+            } else {
+                let block = rest.find("/*");
+                let comment = rest.find("//");
+                match (block, comment) {
+                    (Some(block), comment) if comment.is_none_or(|comment| block < comment) => {
+                        line.push_str(&rest[..block]);
+                        rest = &rest[block + 2..];
+                        in_comment = true;
+                    }
+                    (_, Some(comment)) => {
+                        line.push_str(&rest[..comment]);
+                        break;
+                    }
+                    _ => {
+                        line.push_str(rest);
+                        break;
+                    }
+                }
+            }
+        }
+        let line = line.trim();
+        // A file annotation (`@file:JvmName("Queues")`) comes first.
+        if line.is_empty() || line.starts_with('@') {
+            continue;
+        }
+        let Some(name) = line
+            .strip_prefix("package")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+        else {
+            return Vec::new();
+        };
+        // `package a; import b.C;` may share a line.
+        let name = name.split(';').next().unwrap_or_default();
+        return name
+            .trim()
+            .split('.')
+            .map(|segment| segment.trim().trim_matches('`').to_owned())
+            .filter(|segment| !segment.is_empty())
+            .collect();
+    }
+    Vec::new()
+}
+
+/// The source set a build's `src/<set>/...` file is in.
+fn source_set<'a>(directories: &[&'a str]) -> Option<&'a str> {
+    let at = directories
+        .iter()
+        .position(|directory| *directory == "src")?;
+    directories.get(at + 1).copied()
+}
+
+/// Whether a file is test code: in a source set of tests (`test`,
+/// `androidTest`, `integrationTest`, `testFixtures`) or, outside the
+/// `src/<set>` layout, in a `test` or `tests` directory.
+fn is_test(directories: &[&str], source_set: Option<&str>) -> bool {
+    match source_set {
+        Some(set) => set.starts_with("test") || set.ends_with("Test") || set.ends_with("Tests"),
+        None => directories
+            .iter()
+            .any(|directory| matches!(*directory, "test" | "tests")),
+    }
+}
+
+/// A path relative to `base`, `/`-separated.
+fn relative_path(base: &Path, path: &Path) -> String {
+    path.strip_prefix(base)
+        .map(|relative| {
+            relative
+                .components()
+                .filter_map(|component| match component {
+                    std::path::Component::Normal(part) => Some(part.to_string_lossy()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use super::*;
+    use crate::treesitter::lang::TempWorkspace;
+
+    fn write(root: &Path, relative: &str, contents: &str) {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn discover_all(root: &Path) -> WorkspaceLayout {
+        let mut layout = WorkspaceLayout::new(root.to_path_buf());
+        discover(root, &mut layout, Language::Java, ".java").unwrap();
+        discover(root, &mut layout, Language::Kotlin, ".kt").unwrap();
+        layout
+    }
+
+    fn display(layout: &WorkspaceLayout, path: &str) -> String {
+        layout.tree.display(layout.file_to_module[path])
+    }
+
+    fn file<'a>(layout: &'a WorkspaceLayout, path: &str) -> &'a DiscoveredFile {
+        layout
+            .files
+            .iter()
+            .find(|file| file.rel_path == path)
+            .unwrap_or_else(|| panic!("no file `{path}`"))
+    }
+
+    #[test]
+    fn a_package_is_what_files_declare_under_their_build() {
+        let temp = TempWorkspace::new("jvm-disc");
+        let root = temp.path();
+        write(
+            root,
+            "settings.gradle.kts",
+            "rootProject.name = \"shop\"\ninclude(\"core\")\n",
+        );
+        write(root, "build.gradle.kts", "");
+        write(
+            root,
+            "src/main/java/com/example/queue/Queue.java",
+            "/* licence\n package nope; */\n// package nope;\npackage com.example.queue;\n\nclass Queue {}\n",
+        );
+        write(
+            root,
+            "src/main/kotlin/com/example/queue/Ring.kt",
+            "@file:JvmName(\"Rings\")\n\npackage com.example.queue\n\nclass Ring\n",
+        );
+        write(
+            root,
+            "src/test/java/com/example/queue/QueueTest.java",
+            "package com.example.queue;\n",
+        );
+        write(root, "src/main/java/Loose.java", "class Loose {}\n");
+        write(
+            root,
+            "src/jmh/java/com/example/bench/Bench.java",
+            "package com.example.bench;\n",
+        );
+        write(
+            root,
+            "core/pom.xml",
+            "<project><parent><artifactId>parent</artifactId></parent><artifactId>core-lib</artifactId></project>",
+        );
+        write(
+            root,
+            "core/src/main/java/com/example/build/Tool.java",
+            "package com.example.build;\n",
+        );
+        write(root, "core/target/Generated.java", "package gen;\n");
+        write(root, "build/Generated.java", "package gen;\n");
+
+        let layout = discover_all(root);
+        let mut paths: Vec<&str> = layout.files.iter().map(|f| f.rel_path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            [
+                "core/src/main/java/com/example/build/Tool.java",
+                "src/jmh/java/com/example/bench/Bench.java",
+                "src/main/java/Loose.java",
+                "src/main/java/com/example/queue/Queue.java",
+                "src/main/kotlin/com/example/queue/Ring.kt",
+                "src/test/java/com/example/queue/QueueTest.java",
+            ],
+            "a build's output is no source, but a package named `build` is"
+        );
+        assert_eq!(
+            display(&layout, "src/main/java/com/example/queue/Queue.java"),
+            "shop.com.example.queue"
+        );
+        assert_eq!(
+            layout.file_to_module["src/main/java/com/example/queue/Queue.java"],
+            layout.file_to_module["src/main/kotlin/com/example/queue/Ring.kt"],
+            "Java and Kotlin of one package share its module"
+        );
+        assert_eq!(
+            layout.file_to_module["src/main/java/com/example/queue/Queue.java"],
+            layout.file_to_module["src/test/java/com/example/queue/QueueTest.java"],
+            "a test is in the package it declares"
+        );
+        assert_eq!(display(&layout, "src/main/java/Loose.java"), "shop");
+        assert_eq!(
+            display(&layout, "core/src/main/java/com/example/build/Tool.java"),
+            "core-lib.com.example.build"
+        );
+        assert!(file(&layout, "src/test/java/com/example/queue/QueueTest.java").is_test);
+        assert!(!file(&layout, "src/main/java/com/example/queue/Queue.java").is_test);
+        assert!(file(&layout, "src/jmh/java/com/example/bench/Bench.java").is_test);
+        assert!(
+            layout
+                .benchmarks
+                .contains("src/jmh/java/com/example/bench/Bench.java")
+        );
+        let shop = layout.package_names["shop"];
+        assert_eq!(layout.tree.node(shop).kind, NodeKind::Package);
+        assert_eq!(layout.tree.node(shop).language, Some(Language::Java));
+        assert_eq!(
+            file(&layout, "src/main/kotlin/com/example/queue/Ring.kt").language,
+            Language::Kotlin
+        );
+    }
+
+    #[test]
+    fn builds_of_one_name_are_told_apart_by_their_paths() {
+        let temp = TempWorkspace::new("jvm-names");
+        let root = temp.path();
+        write(
+            root,
+            "pom.xml",
+            "<project><artifactId>all</artifactId><modules/></project>",
+        );
+        for build in ["a1", "a2"] {
+            write(
+                root,
+                &format!("{build}/pom.xml"),
+                "<project><artifactId>api</artifactId></project>",
+            );
+            write(
+                root,
+                &format!("{build}/src/main/java/q/One.java"),
+                "package q;\n",
+            );
+        }
+        let layout = discover_all(root);
+        assert_eq!(display(&layout, "a1/src/main/java/q/One.java"), "a1.q");
+        assert_eq!(display(&layout, "a2/src/main/java/q/One.java"), "a2.q");
+    }
+
+    #[test]
+    fn a_build_file_among_the_sources_is_no_build() {
+        let temp = TempWorkspace::new("jvm-resources");
+        let root = temp.path();
+        write(
+            root,
+            "pom.xml",
+            "<project><artifactId>app</artifactId></project>",
+        );
+        write(
+            root,
+            "src/test/resources/sample/pom.xml",
+            "<project><artifactId>sample</artifactId></project>",
+        );
+        write(
+            root,
+            "src/test/resources/sample/src/main/java/s/Sample.java",
+            "package s;\n",
+        );
+        let layout = discover_all(root);
+        assert_eq!(
+            display(
+                &layout,
+                "src/test/resources/sample/src/main/java/s/Sample.java"
+            ),
+            "app.s"
+        );
+    }
+
+    #[test]
+    fn test_source_sets_and_directories_are_test_code() {
+        for (directories, test) in [
+            (&["src", "test", "java"][..], true),
+            (&["src", "androidTest", "kotlin"][..], true),
+            (&["src", "integrationTests", "java"][..], true),
+            (&["src", "testFixtures", "java"][..], true),
+            (&["src", "main", "java", "test"][..], false),
+            (&["tests", "unit"][..], true),
+            (&["lib"][..], false),
+        ] {
+            assert_eq!(
+                is_test(directories, source_set(directories)),
+                test,
+                "{directories:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_package_is_read_past_comments_and_annotations() {
+        assert_eq!(declared_package("package a.b.c;\n"), ["a", "b", "c"]);
+        assert_eq!(declared_package("package a.`when`\n"), ["a", "when"]);
+        assert_eq!(declared_package("/** doc */ package a; // x\n"), ["a"]);
+        assert_eq!(declared_package("package q; class One {}\n"), ["q"]);
+        assert!(declared_package("import a.b;\npackage c;\n").is_empty());
+        assert!(declared_package("class packaged {}\n").is_empty());
+    }
+
+    #[test]
+    fn a_build_is_named_by_its_manifest() {
+        assert_eq!(
+            artifact_id(
+                "<project>\n<parent>\n<artifactId>p</artifactId>\n</parent>\n<artifactId> app </artifactId>"
+            ),
+            Some("app".to_owned())
+        );
+        assert_eq!(
+            root_project_name("rootProject.name = 'shop'\n"),
+            Some("shop".to_owned())
+        );
+        assert_eq!(root_project_name("rootProject.name = name\n"), None);
+    }
+}

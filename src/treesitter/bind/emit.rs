@@ -217,6 +217,7 @@ impl Binder {
                         .and_then(|value| {
                             self.member_ref(site.module, site.env, &value, node.name(), callee)
                         })
+                        .or_else(|| self.extension(site, node.name()))
                         .map(|entry| self.entries[entry].symbol.clone());
                     match found {
                         Some(symbol) => Some(symbol),
@@ -233,7 +234,12 @@ impl Binder {
                     self.member_ref(site.module, site.env, &value, node.name(), false)
                         .map(|entry| self.entries[entry].symbol.clone())
                 }
-                _ => self.path_symbol(site, &site.reader.segments(node.name())),
+                _ => {
+                    let path = site.reader.segments(node.name());
+                    self.implicit_member(site, &path, callee)
+                        .map(|entry| self.entries[entry].symbol.clone())
+                        .or_else(|| self.path_symbol(site, &path))
+                }
             };
         }
         if let Some(ty) = &mut node.ty {
@@ -247,6 +253,30 @@ impl Binder {
         }
     }
 
+    /// The member of `this` that a bare name in Java or Kotlin is, before
+    /// anything of its module: one a class has from its supertypes, or one
+    /// of the type a Kotlin extension extends. A member the class declares
+    /// itself its lowering already writes on `this`.
+    fn implicit_member(&self, site: &Site<'_>, path: &[String], callee: bool) -> Option<usize> {
+        if !matches!(site.reader.language, Language::Java | Language::Kotlin) {
+            return None;
+        }
+        let [name] = path else {
+            return None;
+        };
+        self.member_of_type(*site.env.get("this")?, name, callee)
+    }
+
+    /// The Kotlin extension in scope at `site` that a member named `name` may
+    /// call.
+    fn extension(&self, site: &Site<'_>, name: &str) -> Option<usize> {
+        if site.reader.language != Language::Kotlin {
+            return None;
+        }
+        self.path_ref(site.module, site.env, &[name.to_owned()])
+            .filter(|entry| self.extensions.contains(entry))
+    }
+
     /// The symbol of the def a path names, or the path it stands for outside
     /// the workspace.
     fn path_symbol(&self, site: &Site<'_>, path: &[String]) -> Option<ir::Symbol> {
@@ -258,9 +288,10 @@ impl Binder {
 
     /// The path outside the workspace that `path` names: its first segment
     /// read through the imports of the module it is written in and those
-    /// around it, or, in Rust and Python, the path as written when it has
-    /// more than one segment. Go writes the package's import path, and
-    /// TypeScript the specifier imported from, or the path as written.
+    /// around it, or, in Rust, Python, Java and Kotlin, the path as written
+    /// when it has more than one segment. Go writes the package's import
+    /// path, and TypeScript the specifier imported from, or the path as
+    /// written.
     fn external(&self, site: &Site<'_>, path: &[String]) -> Option<ir::Symbol> {
         let (first, rest) = path.split_first()?;
         if site.reader.language == Language::TypeScript {
@@ -279,6 +310,26 @@ impl Binder {
             full.extend(rest.iter().cloned());
             let symbol = full.join(".");
             return (!full.is_empty() && !self.symbols.contains(&symbol)).then_some(symbol);
+        }
+        if matches!(site.reader.language, Language::Java | Language::Kotlin) {
+            let mut full = match imported(site, first) {
+                Some(full) => full,
+                None if rest.is_empty() => return None,
+                // A class of the workspace with no member of the name.
+                None if self
+                    .path_ref(site.module, site.env, std::slice::from_ref(first))
+                    .is_some() =>
+                {
+                    return None;
+                }
+                None => vec![first.clone()],
+            };
+            full.extend(rest.iter().cloned());
+            if self.in_jvm_package(&full) {
+                return None;
+            }
+            let symbol = full.join(".");
+            return (!self.symbols.contains(&symbol)).then_some(symbol);
         }
         if site.reader.language == Language::Go {
             let package = imported(site, first)?.join("/");
@@ -318,6 +369,34 @@ impl Binder {
         full.extend(rest.iter().cloned());
         let symbol = full.join("::");
         (!self.symbols.contains(&symbol) && symbol != ASK).then_some(symbol)
+    }
+
+    /// Whether a Java or Kotlin path starts in a package of the workspace:
+    /// its first segments are the package's directories, and the next is
+    /// what one of them declares, or there is no next.
+    fn in_jvm_package(&self, path: &[String]) -> bool {
+        self.package_names.values().any(|&package| {
+            if !matches!(
+                self.tree.node(package).language,
+                Some(Language::Java | Language::Kotlin)
+            ) {
+                return false;
+            }
+            let mut module = package;
+            for (at, segment) in path.iter().enumerate() {
+                match self.tree.find_child_by_name(module, segment) {
+                    Some(child) => module = child,
+                    None => {
+                        return at > 0
+                            && self
+                                .module_decls
+                                .get(&module)
+                                .is_some_and(|decls| decls.contains_key(segment));
+                    }
+                }
+            }
+            true
+        })
     }
 
     /// The workspace's IR, out of the bound files.

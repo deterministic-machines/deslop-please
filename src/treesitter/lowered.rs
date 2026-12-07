@@ -129,6 +129,9 @@ pub struct Decl {
     pub def: ir::Def,
     /// What the function binds its locals to, in order.
     pub bindings: Vec<Binding>,
+    /// The types a Java or Kotlin type extends and implements, whose
+    /// members it has as its own when it does not declare them.
+    pub supertypes: Vec<ir::Type>,
 }
 
 /// A local of a function, and what gives it its value.

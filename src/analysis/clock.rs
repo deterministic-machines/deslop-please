@@ -91,12 +91,43 @@ const TYPESCRIPT: &[(&str, Clock)] = &[
     ("@sinonjs/fake-timers.install", Fake),
 ];
 
+/// The JVM's clocks and sleeps, as Java and Kotlin name them: `java.lang`
+/// needs no import, so `Thread.sleep` is written as it is. Kotlin's
+/// coroutines wait with `delay`, which `runTest` runs on virtual time.
+const JVM: &[(&str, Clock)] = &[
+    ("Thread.sleep", Real),
+    ("java.lang.Thread.sleep", Real),
+    ("System.currentTimeMillis", Real),
+    ("java.lang.System.currentTimeMillis", Real),
+    ("System.nanoTime", Real),
+    ("java.lang.System.nanoTime", Real),
+    ("java.time.Instant.now", Real),
+    ("java.time.LocalDate.now", Real),
+    ("java.time.LocalDateTime.now", Real),
+    ("java.time.LocalTime.now", Real),
+    ("java.time.OffsetDateTime.now", Real),
+    ("java.time.ZonedDateTime.now", Real),
+    ("java.time.Clock.systemUTC", Real),
+    ("java.time.Clock.systemDefaultZone", Real),
+    ("java.util.concurrent.TimeUnit.NANOSECONDS.sleep", Real),
+    ("java.util.concurrent.TimeUnit.MICROSECONDS.sleep", Real),
+    ("java.util.concurrent.TimeUnit.MILLISECONDS.sleep", Real),
+    ("java.util.concurrent.TimeUnit.SECONDS.sleep", Real),
+    ("java.util.concurrent.TimeUnit.MINUTES.sleep", Real),
+    ("kotlinx.coroutines.delay", Real),
+    ("kotlin.system.measureTimeMillis", Real),
+    ("kotlinx.coroutines.test.runTest", Fake),
+    ("kotlinx.coroutines.test.advanceTimeBy", Fake),
+    ("kotlinx.coroutines.test.advanceUntilIdle", Fake),
+];
+
 fn keeping_time(language: Language) -> &'static [(&'static str, Clock)] {
     match language {
         Language::Rust => RUST,
         Language::Go => GO,
         Language::Python => PYTHON,
         Language::TypeScript => TYPESCRIPT,
+        Language::Java | Language::Kotlin => JVM,
     }
 }
 

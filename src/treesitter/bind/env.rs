@@ -7,14 +7,15 @@
 //! what makes `q.push(x)` name `Queue::push` rather than nothing, and what
 //! lets a chain of fields reach a field of a field's type.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ir::{self, DefKind, Kind};
 use crate::language::Language;
 use crate::tree::NodeId;
-use crate::treesitter::lowered::{Decl, Import, ImportKind, Init};
+use crate::treesitter::lowered::{Decl, Import, ImportKind, Init, Lowered};
 
 use super::Binder;
+use super::types::written;
 
 /// A local's name, and the workspace type it holds.
 pub(super) type Env = HashMap<String, usize>;
@@ -105,6 +106,8 @@ impl Reader<'_> {
                 true
             }
             (Language::Go, Kind::Op) => node.children.len() == 1,
+            // Kotlin's `x!!` is `x`, or a throw.
+            (Language::Kotlin, Kind::View) => node.name() == "!!",
             (Language::Rust, Kind::Op) => node.children.len() == 1 && !node.name().ends_with('!'),
             _ => false,
         };
@@ -137,6 +140,11 @@ impl Reader<'_> {
                 Recv::Path(self.segments(node.name()))
             }
             (Language::TypeScript, Kind::Name | Kind::Local) => Recv::Local(node.name().to_owned()),
+            // A Java or Kotlin name no local binds is a class's, an object's
+            // or a package's; `this` is a local the method's type gives.
+            (Language::Java | Language::Kotlin, Kind::Name) => {
+                Recv::Path(self.segments(node.name()))
+            }
             (_, Kind::Local) if node.name() == "self" => Recv::SelfValue,
             (_, Kind::Local) => Recv::Local(node.name().to_owned()),
             (_, Kind::Name) if node.name().contains("::") || !node.children.is_empty() => {
@@ -182,11 +190,16 @@ impl Reader<'_> {
                 method: node.name().to_owned(),
             },
             (_, Kind::Name) => Callee::Path(self.segments(node.name())),
-            (Language::Go | Language::Python | Language::TypeScript, Kind::Local) => {
-                Callee::Path(vec![node.name().to_owned()])
-            }
+            (
+                Language::Go
+                | Language::Python
+                | Language::TypeScript
+                | Language::Java
+                | Language::Kotlin,
+                Kind::Local,
+            ) => Callee::Path(vec![node.name().to_owned()]),
             // `new X()` calls what `X` names.
-            (Language::TypeScript, Kind::Other) if node.name() == "new" => node
+            (Language::TypeScript | Language::Java, Kind::Other) if node.name() == "new" => node
                 .children
                 .first()
                 .map_or(Callee::Path(Vec::new()), |made| self.callee(made)),
@@ -204,7 +217,10 @@ impl Reader<'_> {
     }
 
     fn value(self, node: &ir::Node) -> Option<Value> {
-        if self.language == Language::TypeScript {
+        if matches!(
+            self.language,
+            Language::TypeScript | Language::Java | Language::Kotlin
+        ) {
             return self.typescript_value(node);
         }
         match node.kind {
@@ -242,9 +258,10 @@ impl Reader<'_> {
 }
 
 impl Reader<'_> {
-    /// A TypeScript value, as far as its type goes: what `new` makes, what a
-    /// call returns, a chain of members, or another variable. An awaited
-    /// value's type needs more than the expression that yields it.
+    /// A TypeScript, Java or Kotlin value, as far as its type goes: what
+    /// `new` makes, what a call returns, a chain of members, or another
+    /// variable. An awaited value's type needs more than the expression that
+    /// yields it.
     fn typescript_value(self, node: &ir::Node) -> Option<Value> {
         match node.kind {
             Kind::Call => {
@@ -323,6 +340,62 @@ impl Binder {
             }
         }
         env
+    }
+
+    /// A Java or Kotlin field written with no type has the type of its value,
+    /// as a local does: `private val queue = Queue()`. A Kotlin function whose
+    /// first parameter is `this` but not a receiver is an extension of that
+    /// parameter's type.
+    pub(super) fn bind_jvm(&mut self, files: &[Lowered]) {
+        for (index, file) in files.iter().enumerate() {
+            if !matches!(file.language, Language::Java | Language::Kotlin) {
+                continue;
+            }
+            let reader = Reader {
+                language: file.language,
+                receiver: None,
+                imports: &file.imports,
+            };
+            for (at, decl) in file.decls.iter().enumerate() {
+                let entry = self.files[index].decls[at];
+                if decl
+                    .def
+                    .params
+                    .first()
+                    .is_some_and(|param| param.name == "this" && !param.receiver)
+                {
+                    self.extensions.insert(entry);
+                }
+                let module = self.scope_of(index, decl.scope);
+                if decl.def.kind == DefKind::Type {
+                    let supertypes: Vec<usize> = decl
+                        .supertypes
+                        .iter()
+                        .filter_map(|bound| written(file.language, bound))
+                        .filter_map(|bound| self.resolve_written(module, &bound, None))
+                        .filter(|&supertype| {
+                            supertype != entry && self.entries[supertype].kind == DefKind::Type
+                        })
+                        .collect();
+                    if !supertypes.is_empty() {
+                        self.supertypes.insert(entry, supertypes);
+                    }
+                }
+                let (DefKind::Field, None, Some(body)) =
+                    (decl.def.kind, &decl.def.ty, &decl.def.body)
+                else {
+                    continue;
+                };
+                let env: Env = self
+                    .self_type(entry)
+                    .map(|ty| ("this".to_owned(), ty))
+                    .into_iter()
+                    .collect();
+                if let Some(ty) = self.init_type(reader, module, &env, &Init::Value(body.clone())) {
+                    self.field_types.insert(entry, ty);
+                }
+            }
+        }
     }
 
     fn init_type(
@@ -424,22 +497,51 @@ impl Binder {
         }
     }
 
-    fn member_of_type(&self, ty: usize, member: &str, prefer_method: bool) -> Option<usize> {
-        let find = |members: &HashMap<usize, HashMap<String, usize>>| {
-            members
-                .get(&ty)
-                .and_then(|members| members.get(member))
-                .copied()
-        };
-        if prefer_method {
-            find(&self.type_methods)
-                .or_else(|| find(&self.type_fields))
-                .or_else(|| find(&self.type_variants))
-        } else {
-            find(&self.type_fields)
-                .or_else(|| find(&self.type_variants))
-                .or_else(|| find(&self.type_methods))
+    pub(super) fn member_of_type(
+        &self,
+        ty: usize,
+        member: &str,
+        prefer_method: bool,
+    ) -> Option<usize> {
+        self.inherited(ty, |ty| {
+            let find = |members: &HashMap<usize, HashMap<String, usize>>| {
+                members
+                    .get(&ty)
+                    .and_then(|members| members.get(member))
+                    .copied()
+            };
+            if prefer_method {
+                find(&self.type_methods)
+                    .or_else(|| find(&self.type_fields))
+                    .or_else(|| find(&self.type_variants))
+            } else {
+                find(&self.type_fields)
+                    .or_else(|| find(&self.type_variants))
+                    .or_else(|| find(&self.type_methods))
+            }
+        })
+    }
+
+    /// What `find` finds in `ty`, or else in the nearest of the types it
+    /// extends and implements.
+    pub(super) fn inherited(
+        &self,
+        ty: usize,
+        find: impl Fn(usize) -> Option<usize>,
+    ) -> Option<usize> {
+        let mut seen = HashSet::from([ty]);
+        let mut next = VecDeque::from([ty]);
+        while let Some(ty) = next.pop_front() {
+            if let Some(found) = find(ty) {
+                return Some(found);
+            }
+            for &supertype in self.supertypes.get(&ty).into_iter().flatten() {
+                if seen.insert(supertype) {
+                    next.push_back(supertype);
+                }
+            }
         }
+        None
     }
 
     fn resolve_callee(&self, module: NodeId, env: &Env, callee: &Callee) -> Option<usize> {
@@ -447,7 +549,9 @@ impl Binder {
             Callee::Path(segments) => self.resolve_path_in_env(module, env, segments),
             Callee::Method { receiver, method } => {
                 match self.eval_receiver(module, env, receiver)? {
-                    Found::Type(ty) => self.type_methods.get(&ty)?.get(method).copied(),
+                    Found::Type(ty) => {
+                        self.inherited(ty, |ty| self.type_methods.get(&ty)?.get(method).copied())
+                    }
                     Found::Module(target) => self.module_member(target, method),
                 }
             }

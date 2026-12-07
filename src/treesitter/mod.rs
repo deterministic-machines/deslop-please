@@ -1,7 +1,7 @@
-//! In-process workspace loader: a Cargo, TypeScript/JavaScript, Go, or Python
-//! workspace is read with `toml`, `serde_json`, and `tree-sitter` alone — no
-//! external compiler, language server, or toolchain subprocess — and lowered
-//! to the IR.
+//! In-process workspace loader: a Cargo, TypeScript/JavaScript, Go, Python,
+//! or Maven/Gradle (Java, Kotlin) workspace is read with `toml`,
+//! `serde_json`, and `tree-sitter` alone — no external compiler, language
+//! server, or toolchain subprocess — and lowered to the IR.
 //!
 //! The pipeline has three stages: discovery walks the manifests and package or
 //! module declarations into a module tree, lowering parses every file into its
@@ -20,10 +20,12 @@ use crate::Error;
 use crate::configuration::Configuration;
 use crate::treesitter::lang::Language;
 use crate::treesitter::lang::go::GoFrontend;
+use crate::treesitter::lang::jvm::java::JavaFrontend;
+use crate::treesitter::lang::jvm::kotlin::KotlinFrontend;
 use crate::treesitter::lang::python::PythonFrontend;
 use crate::treesitter::lang::rust::RustFrontend;
 use crate::treesitter::lang::typescript::TypeScriptFrontend;
-use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout};
+use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout, jvm};
 
 /// The IR of the workspace whose root is above `start`, out of the languages
 /// in `languages`: every language it has, if that is empty.
@@ -33,17 +35,30 @@ pub fn ir(
     languages: &[Language],
 ) -> Result<crate::ir::Workspace, Error> {
     load(start, configuration, languages, |layout, frontends| {
-        let lowered = layout
-            .files
-            .par_iter()
-            .map(|file| {
-                let source = std::fs::read_to_string(&file.abs_path).unwrap_or_default();
-                frontend_of(frontends, file.language).lower_file(file, &source, configuration)
-            })
-            .collect();
-        bind::bind(layout, lowered, frontends)
-    })
+        // Lowering goes a level down for each level a file's syntax nests,
+        // and generated code nests thousands deep: `a + b + ...`.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .stack_size(STACK)
+            .build()
+            .map_err(|e| Error::new(format!("cannot start the threads that read files: {e}")))?;
+        let lowered = pool.install(|| {
+            layout
+                .files
+                .par_iter()
+                .map(|file| {
+                    let source = std::fs::read_to_string(&file.abs_path).unwrap_or_default();
+                    frontend_of(frontends, file.language).lower_file(file, &source, configuration)
+                })
+                .collect()
+        });
+        Ok(bind::bind(layout, lowered, frontends))
+    })?
 }
+
+/// The stack each thread that reads files gets, and the one that binds
+/// and lints them: room for code nested tens of thousands deep. Only the
+/// pages a thread touches take memory.
+pub(crate) const STACK: usize = 256 << 20;
 
 /// The number of lines of `source`, blank and comment lines too.
 pub(crate) fn line_count(source: &str) -> usize {
@@ -64,7 +79,9 @@ fn load<T>(
     let typescript = TypeScriptFrontend::new();
     let go = GoFrontend;
     let python = PythonFrontend;
-    let all: [&dyn LanguageFrontend; 4] = [&rust, &typescript, &go, &python];
+    let java = JavaFrontend::default();
+    let kotlin = KotlinFrontend::default();
+    let all: [&dyn LanguageFrontend; 6] = [&rust, &typescript, &go, &python, &java, &kotlin];
     let frontends: Vec<&dyn LanguageFrontend> = all
         .into_iter()
         .filter(|frontend| {
@@ -74,7 +91,7 @@ fn load<T>(
         .collect();
     if frontends.is_empty() {
         let asked = if languages.is_empty() {
-            "Rust, TypeScript, Go or Python".to_owned()
+            "Rust, TypeScript, Go, Python, Java or Kotlin".to_owned()
         } else {
             languages
                 .iter()
@@ -108,7 +125,8 @@ fn frontend_of<'a>(
 /// The workspace root above `start`: the nearest directory holding a manifest,
 /// promoted to its enclosing workspace root of the same ecosystem (`[workspace]`
 /// in `Cargo.toml`, `pnpm-workspace.yaml` / `"workspaces"` in `package.json`,
-/// `go.work`, or `[tool.uv.workspace]` in `pyproject.toml`).
+/// `go.work`, `[tool.uv.workspace]` in `pyproject.toml`, or a Gradle settings
+/// file or a `pom.xml` with `<modules>`, the outermost one).
 fn workspace_root(start: &Path) -> PathBuf {
     for directory in start.ancestors() {
         if directory.join("Cargo.toml").is_file() {
@@ -147,6 +165,13 @@ fn workspace_root(start: &Path) -> PathBuf {
             return directory
                 .ancestors()
                 .find(|above| declares_uv_workspace(&above.join("pyproject.toml")))
+                .map_or_else(|| directory.to_path_buf(), Path::to_path_buf);
+        }
+        if jvm::is_build(directory) || jvm::is_build_root(directory) {
+            return directory
+                .ancestors()
+                .filter(|above| jvm::is_build_root(above))
+                .last()
                 .map_or_else(|| directory.to_path_buf(), Path::to_path_buf);
         }
     }

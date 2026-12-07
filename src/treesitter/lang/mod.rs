@@ -1,6 +1,7 @@
 //! Language frontend abstraction and workspace layout discovery types.
 
 pub mod go;
+pub(crate) mod jvm;
 pub mod python;
 pub mod rust;
 pub mod typescript;
@@ -70,10 +71,19 @@ pub enum ResolvedImport {
         /// True when wildcard glob import (`use a::*`, `export * from './a'`).
         is_glob: bool,
     },
+    /// Names a member of a class of `module`: a Java static import, or a
+    /// Kotlin import of what a class holds. `path` leads from the class to
+    /// the member, or, `is_glob`, to the class whose members it all names.
+    Member {
+        module: NodeId,
+        class: String,
+        path: Vec<String>,
+        is_glob: bool,
+    },
 }
 
-/// Language frontend trait implemented by the Rust, TypeScript, Go and Python
-/// frontends.
+/// Language frontend trait implemented by the Rust, TypeScript, Go, Python,
+/// Java and Kotlin frontends.
 pub trait LanguageFrontend: Sync {
     fn language(&self) -> Language;
 

@@ -276,6 +276,7 @@ impl<'s, 't> Lowerer<'s, 't> {
             trait_impl: false,
             def,
             bindings: Vec::new(),
+            supertypes: Vec::new(),
         });
         self.nodes.push(node);
         let index = self.out.decls.len() - 1;

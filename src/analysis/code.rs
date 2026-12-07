@@ -207,22 +207,27 @@ impl<'w> Code<'w> {
     /// Whether code that does `access` with `field` only reads its value: its
     /// type says whether a borrow or a method call can reach past it.
     pub fn field_copies(&self, program: &Program, field: ItemId, access: Access) -> bool {
-        program.items[field.index()].kind == ItemKind::Field && self.fields_copy(&[field], access)
+        program.items[field.index()].kind == ItemKind::Field
+            && self.fields_copy(program, &[field], access)
     }
 
     /// Whether code that does `access` with what hands out `fields` only
     /// reads every one of them.
-    pub fn fields_copy(&self, fields: &[ItemId], access: Access) -> bool {
+    pub fn fields_copy(&self, program: &Program, fields: &[ItemId], access: Access) -> bool {
         let shape = |field: &ItemId| self.index.def(*field).ty.as_ref().and_then(lang::shape);
+        let types = |field: &ItemId| {
+            let owner = program.items[field.index()].owner;
+            lang::types(program.tree.node(owner).language)
+        };
         match access {
             Access::CopyOrRead => true,
             Access::Work => false,
             Access::SharedBorrow => fields
                 .iter()
-                .all(|field| shape(field).is_some_and(|ty| lang::is_plain_data(&ty))),
+                .all(|field| shape(field).is_some_and(|ty| lang::is_plain_data(&ty, types(field)))),
             Access::MethodCall => fields
                 .iter()
-                .all(|field| shape(field).is_some_and(|ty| lang::is_scalar(&ty))),
+                .all(|field| shape(field).is_some_and(|ty| lang::is_scalar(&ty, types(field)))),
         }
     }
 

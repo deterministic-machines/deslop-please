@@ -20,6 +20,18 @@ struct Edge {
     default: bool,
 }
 
+/// An import of a member of the class `class` of `target`, reached through
+/// `path`, or, `glob`, of every member of what `path` reaches. It is bound
+/// once types know their members.
+pub(super) struct MemberImport {
+    from: NodeId,
+    target: NodeId,
+    class: String,
+    path: Vec<String>,
+    alias: Option<String>,
+    glob: bool,
+}
+
 enum Binding {
     Named { name: String, alias: Option<String> },
     Default { alias: String },
@@ -49,12 +61,34 @@ impl Binder {
             };
             for import in &file.imports {
                 let from = self.scope_of(index, import.scope);
+                let resolved = frontend.bind_import(&self.layout, found, from, import);
+                if let Some(ResolvedImport::Member {
+                    module,
+                    class,
+                    path,
+                    is_glob,
+                }) = resolved
+                {
+                    let alias = match &import.kind {
+                        ImportKind::Named { alias, .. } => alias.clone(),
+                        _ => None,
+                    };
+                    self.member_imports.push(MemberImport {
+                        from,
+                        target: module,
+                        class,
+                        path,
+                        alias,
+                        glob: is_glob,
+                    });
+                    continue;
+                }
                 let Some(ResolvedImport::Module {
                     module,
                     item_name,
                     is_default,
                     is_glob,
-                }) = frontend.bind_import(&self.layout, found, from, import)
+                }) = resolved
                 else {
                     continue;
                 };
@@ -213,6 +247,45 @@ impl Binder {
             }
             if !changed {
                 break;
+            }
+        }
+    }
+
+    /// Bind each import of a member of a class: the member `path` reaches,
+    /// or, for a glob, every member of it. Kotlin reaches a companion's
+    /// members through the companion's name, `Channel.Factory.CONFLATED`,
+    /// and they are the class's own, so a name the class does not have is
+    /// passed over on the way.
+    pub(super) fn bind_member_imports(&mut self) {
+        for import in std::mem::take(&mut self.member_imports) {
+            let Some(mut entry) = self.visible(import.from, import.target, &import.class, false)
+            else {
+                continue;
+            };
+            let mut found = true;
+            for (at, segment) in import.path.iter().enumerate() {
+                match self.member_any(entry, segment) {
+                    Some(member) => entry = member,
+                    None if at + 1 < import.path.len() => {}
+                    None => found = false,
+                }
+            }
+            if !found {
+                continue;
+            }
+            let imports = self.module_imports.entry(import.from).or_default();
+            if !import.glob {
+                let key = import
+                    .alias
+                    .or_else(|| import.path.last().cloned())
+                    .unwrap_or(import.class);
+                imports.insert(key, entry);
+                continue;
+            }
+            for members in [&self.type_fields, &self.type_methods, &self.type_variants] {
+                for (name, &member) in members.get(&entry).into_iter().flatten() {
+                    imports.entry(name.clone()).or_insert(member);
+                }
             }
         }
     }

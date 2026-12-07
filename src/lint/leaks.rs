@@ -26,17 +26,24 @@ use crate::analysis::{ItemId, ItemKind, NodeId, Program};
 use crate::graph::{Graph, ThingId, Use};
 
 pub fn check(program: &Program, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnostic> {
-    let mut fields: BTreeMap<ThingId, Vec<ItemId>> = BTreeMap::new();
+    // The fields of each type, with the thing the type is part of: a type
+    // nested in another keeps its own fields, and the code of the type
+    // around it is inside.
+    let mut fields: BTreeMap<ItemId, (ThingId, Vec<ItemId>)> = BTreeMap::new();
     for (index, item) in program.items.iter().enumerate() {
-        let of_struct = item
+        let owner = item
             .parent
-            .is_some_and(|parent| program.items[parent.index()].kind == ItemKind::Type);
+            .filter(|parent| program.items[parent.index()].kind == ItemKind::Type);
         if item.kind == ItemKind::Field
-            && of_struct
             && !item.holds_nothing
+            && let Some(owner) = owner
             && let Some(thing) = graph.thing_of[index]
         {
-            fields.entry(thing).or_default().push(ItemId::new(index));
+            fields
+                .entry(owner)
+                .or_insert_with(|| (thing, Vec::new()))
+                .1
+                .push(ItemId::new(index));
         }
     }
     let mut outside: HashMap<ItemId, Vec<&Use>> = HashMap::new();
@@ -61,7 +68,7 @@ pub fn check(program: &Program, graph: &Graph, scope: Option<NodeId>) -> Vec<Dia
         }
     }
     let mut diagnostics = Vec::new();
-    for (thing, fields) in fields {
+    for (thing, fields) in fields.into_values() {
         let kept = fields
             .iter()
             .any(|field| !program.items[field.index()].may_escape && !outside.contains_key(field));

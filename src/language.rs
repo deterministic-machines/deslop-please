@@ -8,6 +8,8 @@ pub enum Language {
     TypeScript,
     Go,
     Python,
+    Java,
+    Kotlin,
 }
 
 impl Language {
@@ -19,6 +21,8 @@ impl Language {
             "typescript" | "ts" | "javascript" | "js" => Some(Language::TypeScript),
             "go" | "golang" => Some(Language::Go),
             "python" | "py" => Some(Language::Python),
+            "java" => Some(Language::Java),
+            "kotlin" | "kt" => Some(Language::Kotlin),
             _ => None,
         }
     }
@@ -29,16 +33,18 @@ impl Language {
             Language::TypeScript => "typescript",
             Language::Go => "go",
             Language::Python => "python",
+            Language::Java => "java",
+            Language::Kotlin => "kotlin",
         }
     }
 
     /// What a module's path puts between its levels: `my_crate::kinds`,
-    /// `app/src/queue`, `app.queue`.
+    /// `app/src/queue`, `app.queue`, `shop.com.example.queue`.
     pub fn separator(self) -> &'static str {
         match self {
             Language::Rust => "::",
             Language::TypeScript | Language::Go => "/",
-            Language::Python => ".",
+            Language::Python | Language::Java | Language::Kotlin => ".",
         }
     }
 }
