@@ -22,6 +22,14 @@ mod tests {
         fs::write(&path, contents).expect("write fixture file");
     }
 
+    fn build(root: &Path) -> Program {
+        program_of(
+            root,
+            &JvmFrontend::new(Language::Kotlin),
+            &Configuration::default(),
+        )
+    }
+
     fn item(program: &Program, name: &str, kind: ItemKind) -> ItemId {
         program
             .items
@@ -140,11 +148,7 @@ class QueueTest {
 }
 "#,
         );
-        let program = program_of(
-            root,
-            &JvmFrontend::new(Language::Kotlin),
-            &Configuration::default(),
-        );
+        let program = build(root);
 
         let module_of = |path: &str| {
             program
@@ -264,11 +268,7 @@ class Queue : Base(1) {
 internal class Hidden(val tag: String)
 "#,
         );
-        let program = program_of(
-            root,
-            &JvmFrontend::new(Language::Kotlin),
-            &Configuration::default(),
-        );
+        let program = build(root);
         let queue = item(&program, "Queue", ItemKind::Type);
         let base = item(&program, "Base", ItemKind::Type);
         let go = item(&program, "Queue::go", ItemKind::Function);
@@ -319,11 +319,7 @@ fun first(): Int = store.kind("")
 fun Store.second(): Int = kind("") + items.size
 "#,
         );
-        let program = program_of(
-            root,
-            &JvmFrontend::new(Language::Kotlin),
-            &Configuration::default(),
-        );
+        let program = build(root);
         item(&program, "Store::items", ItemKind::Field);
         item(&program, "Store::put", ItemKind::Function);
         let kind = item(&program, "Store::kind", ItemKind::Function);
@@ -354,11 +350,7 @@ fun Store.second(): Int = kind("") + items.size
             "src/jvmMain/kotlin/k/Clock.jvm.kt",
             "package k\n\nactual fun now(): Long = 0\n\nactual class Ticker { actual fun tick() {} }\n",
         );
-        let program = program_of(
-            root,
-            &JvmFrontend::new(Language::Kotlin),
-            &Configuration::default(),
-        );
+        let program = build(root);
         let count = |name: &str| {
             program
                 .items
@@ -388,11 +380,7 @@ fun Store.second(): Int = kind("") + items.size
             "src/main/kotlin/app/Main.kt",
             "package app\n\nimport c.Channel.Factory.CONFLATED\n\nfun capacity(): Int = CONFLATED\n",
         );
-        let program = program_of(
-            root,
-            &JvmFrontend::new(Language::Kotlin),
-            &Configuration::default(),
-        );
+        let program = build(root);
         let capacity = item(&program, "capacity", ItemKind::Function);
         let conflated = item(&program, "Channel::CONFLATED", ItemKind::Constant);
         assert_eq!(references(&program, capacity, conflated), 1);

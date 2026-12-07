@@ -25,7 +25,7 @@ use crate::tree::NodeId;
 use crate::treesitter::lang::{DiscoveredFile, LanguageFrontend, ResolvedImport, WorkspaceLayout};
 use crate::treesitter::lowered::{Import, Lowered};
 
-pub(super) use discovery::discover;
+use discovery::discover;
 use imports::Imports;
 
 /// The frontend of Java or of Kotlin. The two read builds, packages and
@@ -50,8 +50,12 @@ impl LanguageFrontend for JvmFrontend {
         self.language
     }
 
+    /// Whether `root` holds a Maven or Gradle build.
     fn detect(&self, root: &Path) -> bool {
-        detect(root)
+        BUILD_FILES
+            .iter()
+            .chain(&SETTINGS_FILES)
+            .any(|file| root.join(file).is_file())
     }
 
     fn discover(
@@ -95,14 +99,6 @@ const BUILD_FILES: [&str; 3] = ["pom.xml", "build.gradle", "build.gradle.kts"];
 
 /// The files that make a directory the root of a Gradle build.
 const SETTINGS_FILES: [&str; 2] = ["settings.gradle", "settings.gradle.kts"];
-
-/// Whether `root` holds a Maven or Gradle build.
-pub(super) fn detect(root: &Path) -> bool {
-    BUILD_FILES
-        .iter()
-        .chain(&SETTINGS_FILES)
-        .any(|file| root.join(file).is_file())
-}
 
 /// Whether `directory` is a Maven or Gradle build. One in a build's `src`
 /// is a resource or a test's input, not a build: `src/test/resources/pom.xml`.
