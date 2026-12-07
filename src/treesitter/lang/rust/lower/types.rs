@@ -47,23 +47,48 @@ fn first<'t>(node: Node<'t>) -> Option<Node<'t>> {
         .find(|child| !child.kind().contains("comment"))
 }
 
+/// The token for the last segment of a path.
+pub(super) fn path_token(node: Node<'_>) -> Option<Node<'_>> {
+    match node.kind() {
+        "identifier" | "type_identifier" | "primitive_type" | "self" | "super" | "crate" => {
+            Some(node)
+        }
+        "scoped_identifier"
+        | "scoped_type_identifier"
+        | "scoped_type_identifier_in_expression_position" => node.child_by_field_name("name"),
+        "generic_function" => node.child_by_field_name("function").and_then(path_token),
+        "generic_type" | "generic_type_with_turbofish" => {
+            node.child_by_field_name("type").and_then(path_token)
+        }
+        "qualified_type" => node.child_by_field_name("alias").and_then(path_token),
+        "bracketed_type" | "parenthesized_expression" => first(node).and_then(path_token),
+        _ => None,
+    }
+}
+
 impl Lowerer<'_> {
     /// A type as written in a signature, on a field or on a `let`.
     pub(super) fn ty(&self, node: Node<'_>) -> ir::Type {
         let line = self.line(node);
         let named = |name: &str| ir::Type::new(name, line);
+        let path = |name: &str, token: Option<Node<'_>>| {
+            let mut ty = ir::Type::new(name, token.map_or(line, |token| self.line(token)));
+            ty.column = token.and_then(|token| self.column(token));
+            ty
+        };
         match node.kind() {
             "type_identifier" => {
-                let mut ty = named(self.text(node));
+                let mut ty = path(self.text(node), Some(node));
                 if !self.type_name_is_definition(node) {
                     ty.symbol = ask();
                 }
                 ty
             }
-            "primitive_type" | "identifier" | "metavariable" => named(self.text(node)),
+            "primitive_type" | "identifier" => path(self.text(node), Some(node)),
+            "metavariable" => named(self.text(node)),
             "lifetime" => named(self.text(node)).formed(Form::Lifetime),
             "scoped_type_identifier" | "scoped_identifier" => {
-                let mut ty = named(&self.expr_path(node).join("::"));
+                let mut ty = path(&self.expr_path(node).join("::"), path_token(node));
                 let asks = if node.kind() == "scoped_type_identifier" {
                     !self.in_use_declaration(node)
                 } else {

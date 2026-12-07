@@ -83,6 +83,15 @@ deslop-please --write-ir workspace.ir.jsonl
 deslop-please --from-ir workspace.ir.jsonl
 ```
 
+For Rust, `--symbols <index.scip>` fills symbols from a rust-analyzer index
+before linting or writing the IR. It matches names at the same file, line,
+and UTF-8 byte column. Make the index at the workspace root.
+
+```bash
+rust-analyzer scip . --output index.scip
+deslop-please --symbols index.scip
+```
+
 ### Add to your `AGENTS.md`
 
 ```markdown

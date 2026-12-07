@@ -112,6 +112,8 @@ pub struct Def {
     /// Where it is written: a path of [`Workspace::files`], and a line.
     pub file: Option<String>,
     pub line: u32,
+    /// One-based byte column of the name on that line.
+    pub column: Option<u32>,
     /// For a package: the language it and everything in it is written in.
     pub language: Option<String>,
     /// It is test code, and so is everything in it.
@@ -147,6 +149,7 @@ impl Def {
             of: None,
             file: None,
             line: 0,
+            column: None,
             language: None,
             test: false,
             exported: false,
@@ -180,6 +183,8 @@ pub struct Type {
     pub symbol: Option<Symbol>,
     pub args: Vec<Type>,
     pub line: u32,
+    /// One-based byte column of the last segment of the name.
+    pub column: Option<u32>,
     pub form: Option<Form>,
     pub sharing: Option<Sharing>,
     /// The expression whose type this type queries.
@@ -193,6 +198,7 @@ impl Type {
             symbol: None,
             args: Vec::new(),
             line,
+            column: None,
             form: None,
             sharing: None,
             query: None,
@@ -232,6 +238,8 @@ pub enum Qualifier {
 pub struct Node {
     pub kind: Kind,
     pub line: u32,
+    /// One-based byte column of the last segment of the name.
+    pub column: Option<u32>,
     /// The text the source writes for it: an identifier, a path, an
     /// operator, a literal.
     pub name: Option<String>,
@@ -251,6 +259,7 @@ impl Node {
         Node {
             kind,
             line,
+            column: None,
             name: None,
             symbol: None,
             ty: None,

@@ -35,6 +35,9 @@ Rules 2 to 4 are what "partial is fine" means. A syntax-only producer writes
 few symbols and many bare names; one with a type checker writes more symbols.
 Both are valid, and the second only makes the lints see more.
 
+A name's column is optional. Producers leave it out when there is no
+corresponding name token in the source. Earlier IR files remain valid.
+
 ## What a file holds
 
 | Part | Holds |
@@ -99,6 +102,26 @@ and `import * as path from "path"` then `path.join(a)` is `path.join`. A name
 no import gives is written as it is: `Date.now`. A chain of `field`s read
 from a `name` is written so too.
 
+### Symbols from SCIP
+
+`--symbols <index.scip>` fills symbols in a Rust IR from a rust-analyzer
+index. It works on a workspace or on a file read with `--from-ir`. It joins
+an IR name with a column to an occurrence that starts at the same relative
+file path, line, and byte column. The last segment of the symbol must match
+the last segment of the IR name. The pass skips positions with multiple
+distinct nonlocal symbols, local occurrences, and `local` nodes. It uses
+only SCIP documents that declare UTF-8 byte offsets and reports the number
+skipped for other encodings. Use an index from the same source and Rust
+configuration.
+
+A workspace symbol must match an IR def one to one by the same rule, using
+definition occurrences. The pass writes the matching def's IR symbol. It
+can replace a binder's workspace symbol with the index's match and preserves
+symbols the binder wrote for definitions outside the workspace.
+It writes outside symbols as the crate name, namespaces, and item names
+joined by `::`. For an impl it uses the self type without generic arguments
+and the member name. References, slices, and tuples keep their Rust spelling.
+
 ## Def
 
 One for each package, module, type, `impl` block, function, field, variant and
@@ -111,7 +134,9 @@ constant.
 | `name` | how its module writes it: `Ready`, `Ready::new`, `<u64 as Display>::fmt` |
 | `in` | the module or package it is written in; for a package, the package whose directory holds it |
 | `of` | what it is written for: a type, for its fields, variants and methods, wherever they are written; a variant, for its fields |
-| `file`, `line` | where it is written |
+| `file` | where it is written |
+| `line` | one-based line of the name when a column is given, otherwise where the def is written |
+| `column` | optional one-based UTF-8 byte column of the name token |
 | `language` | for a package: the language it and everything in it is written in |
 | `test` | it is test code, and so is everything in it |
 | `exported` | the language lets code outside its module or type name it |
@@ -139,10 +164,15 @@ and holds nothing.
 
 ## Type
 
-A type has a `name`, a `symbol` when the producer is sure, the `args` it
-is applied to, and its `line`. The name is still written as in the source.
+A type has a `name`, a `symbol` when the producer is sure, and the `args` it
+is applied to. The name is still written as in the source.
 For example, `Option<Arc<Queue>>` names `Option` applied to `Arc` applied
 to `Queue`.
+
+| Field | Meaning |
+|---|---|
+| `line` | one-based line of the last segment of the name when a column is given, otherwise where the type is written |
+| `column` | optional one-based UTF-8 byte column of the last segment, such as `C` in `a::b::C<T>` |
 
 When the producer knows how the type is built, `form` gives the
 constructor. The constructor has one spelling even when the type's
@@ -181,7 +211,8 @@ runs first is deepest.
 | Field | Meaning |
 |---|---|
 | `kind` | one of the kinds below |
-| `line` | where it is written |
+| `line` | one-based line of the name token when a column is given, otherwise where the node is written |
+| `column` | optional one-based UTF-8 byte column of the member of a `field` or the last segment of a `name`, `new`, or `init` |
 | `name` | the text the source writes for it: an identifier, a path, an operator, a literal |
 | `symbol` | what `name` stands for, when the producer is sure |
 | `qualifier` | on a name used to qualify a member, `import` for an imported name or `namespace` for a namespace import |
@@ -245,6 +276,8 @@ only holds its parts.
 
 - Paths use `::`. `self` and names a parameter or a pattern binds are
   `local` nodes. A method's receiver tells how it takes `self`.
+- A shorthand struct initializer holds a `local` value when the name
+  refers to a local or parameter. Only the field label carries a column.
 - `&x` and `&mut x` borrow, `*x` dereferences, `x?` propagates and
   `x.await` awaits. `for` holds the collection, its binding and its body.
 - `&` and `&mut` are reference forms. `*const` and `*mut` use the

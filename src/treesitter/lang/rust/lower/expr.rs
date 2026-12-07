@@ -20,7 +20,7 @@ use tree_sitter::Node;
 use crate::ir::{self, Kind};
 use crate::treesitter::lowered::ask;
 
-use super::types::has_child;
+use super::types::{has_child, path_token};
 use super::{Lowerer, def_kind, parse};
 
 impl Lowerer<'_> {
@@ -31,7 +31,8 @@ impl Lowerer<'_> {
         match node.kind() {
             "identifier" => self.identifier(node),
             "self" => named(Kind::Local, "self"),
-            "super" | "crate" | "metavariable" => named(Kind::Name, self.text(node)),
+            "super" | "crate" => self.named_node(Kind::Name, node, Some(node), self.text(node)),
+            "metavariable" => named(Kind::Name, self.text(node)),
             "scoped_identifier" | "generic_function" => {
                 self.path_name(node, !self.path_handled_elsewhere(node))
             }
@@ -213,7 +214,11 @@ impl Lowerer<'_> {
         if self.locals.contains(name) {
             return ir::Node::named(Kind::Local, line, name);
         }
-        let mut node_ = ir::Node::named(Kind::Name, line, name);
+        // The token of a shorthand initializer belongs to its field label.
+        let shorthand = node
+            .parent()
+            .is_some_and(|p| p.kind() == "shorthand_field_initializer");
+        let mut node_ = self.named_node(Kind::Name, node, (!shorthand).then_some(node), name);
         if self.identifier_is_use(node) {
             node_.symbol = ask();
         }
@@ -262,11 +267,9 @@ impl Lowerer<'_> {
 
     /// `value.field`, asking for the member it names.
     fn field(&mut self, node: Node<'_>) -> ir::Node {
-        let member = node
-            .child_by_field_name("field")
-            .map(|field| self.text(field).to_owned())
-            .unwrap_or_default();
-        let mut field = ir::Node::named(Kind::Field, self.line(node), member);
+        let token = node.child_by_field_name("field");
+        let member = token.map(|field| self.text(field)).unwrap_or_default();
+        let mut field = self.named_node(Kind::Field, node, token, member);
         field.symbol = ask();
         field.children = self.fields_of(node, &["value"]);
         field
@@ -315,7 +318,7 @@ impl Lowerer<'_> {
             return ir::Node::named(Kind::Other, line, "struct_expression").with(self.parts(node));
         };
         let path = self.expr_path(name);
-        let mut new = ir::Node::named(Kind::New, self.line(name), path.join("::"));
+        let mut new = self.named_node(Kind::New, name, path_token(name), &path.join("::"));
         if !path.is_empty() {
             new.symbol = ask();
         }
@@ -334,7 +337,10 @@ impl Lowerer<'_> {
                         initializer.child_by_field_name("value"),
                     ),
                     "shorthand_field_initializer" => {
-                        let field = initializer.named_child(0);
+                        let mut cursor = initializer.walk();
+                        let field = initializer
+                            .named_children(&mut cursor)
+                            .find(|child| child.kind() == "identifier");
                         (field, field)
                     }
                     _ => {
@@ -346,7 +352,8 @@ impl Lowerer<'_> {
                     }
                 };
                 let Some(field) = field else { continue };
-                let mut init = ir::Node::named(Kind::Init, self.line(field), self.text(field));
+                let mut init =
+                    self.named_node(Kind::Init, initializer, Some(field), self.text(field));
                 init.symbol = ask();
                 init.children.extend(value.map(|value| self.expr(value)));
                 new.children.push(init);
@@ -552,13 +559,30 @@ impl Lowerer<'_> {
         let Some(tree) = parse(text) else {
             return Vec::new();
         };
-        let saved = (self.offset, self.line_offset, self.in_macro);
+        let saved = (
+            self.offset,
+            self.line_offset,
+            self.column_offset,
+            self.in_macro,
+        );
+        let position = arguments.start_position();
         self.offset = start;
-        self.line_offset += arguments.start_position().row as u32;
+        self.line_offset += position.row as u32;
+        self.column_offset = position.column
+            + if position.row == 0 {
+                self.column_offset
+            } else {
+                0
+            };
         self.in_macro = true;
         let root = tree.root_node();
         let parts = self.parts(root);
-        (self.offset, self.line_offset, self.in_macro) = saved;
+        (
+            self.offset,
+            self.line_offset,
+            self.column_offset,
+            self.in_macro,
+        ) = saved;
         parts
     }
 }
@@ -573,13 +597,14 @@ impl Lowerer<'_> {
         };
         match node.kind() {
             "type_identifier" => {
-                let mut name = ir::Node::named(Kind::Name, line, self.text(node));
+                let mut name = self.named_node(Kind::Name, node, Some(node), self.text(node));
                 if !self.type_name_is_definition(node) {
                     name.symbol = ask();
                 }
                 name
             }
-            "primitive_type" | "metavariable" => ir::Node::named(Kind::Name, line, self.text(node)),
+            "primitive_type" => self.named_node(Kind::Name, node, Some(node), self.text(node)),
+            "metavariable" => ir::Node::named(Kind::Name, line, self.text(node)),
             "never_type" => ir::Node::named(Kind::Name, line, "!"),
             "scoped_type_identifier" => self.path_name(node, !self.in_use_declaration(node)),
             "scoped_identifier" | "generic_function" => {
@@ -667,7 +692,7 @@ impl Lowerer<'_> {
     /// with the types written inside the path as its children.
     pub(super) fn path_name(&mut self, node: Node<'_>, asks: bool) -> ir::Node {
         let path = self.expr_path(node);
-        let mut name = ir::Node::named(Kind::Name, self.line(node), path.join("::"));
+        let mut name = self.named_node(Kind::Name, node, path_token(node), &path.join("::"));
         if asks && !path.is_empty() {
             name.symbol = ask();
         }

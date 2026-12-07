@@ -47,6 +47,7 @@ pub fn validate(workspace: &Workspace) -> Vec<String> {
     }
     for def in &workspace.defs {
         let symbol = &def.symbol;
+        check_column(def.line, def.column, symbol, &mut problems);
         match (&def.inside, def.kind) {
             (Some(inside), _) if !is(inside, &MODULES) => {
                 problems.push(format!("`{symbol}` is in `{inside}`, which is no module"));
@@ -87,6 +88,7 @@ pub fn validate(workspace: &Workspace) -> Vec<String> {
 
 /// The problems of `node`, in what `holder` names, and of every node in it.
 fn check_node(node: &Node, holder: &str, problems: &mut Vec<String>) {
+    check_column(node.line, node.column, holder, problems);
     let count = node.children.len();
     let fits = match node.kind {
         Kind::Local => count == 0,
@@ -149,8 +151,19 @@ fn check_node(node: &Node, holder: &str, problems: &mut Vec<String>) {
 
 fn check_type(ty: &Type, holder: &str, problems: &mut Vec<String>) {
     for ty in ty.walk() {
+        check_column(ty.line, ty.column, holder, problems);
         if let Some(query) = &ty.query {
             check_node(query, holder, problems);
         }
+    }
+}
+
+fn check_column(line: u32, column: Option<u32>, holder: &str, problems: &mut Vec<String>) {
+    if let Some(column) = column
+        && (line == 0 || column == 0)
+    {
+        problems.push(format!(
+            "in `{holder}`, invalid name position {line}:{column}"
+        ));
     }
 }
