@@ -351,8 +351,10 @@ impl Binder {
                         .or_default()
                         .insert(decl.name.clone(), entry);
                 }
-                if decl.package_visible {
-                    let package = self.package_root(owner);
+                let package = self.package_root(owner);
+                let test_in_prod =
+                    (decl.def.test || self.tree.is_test(owner)) && !self.tree.is_test(package);
+                if decl.package_visible && !test_in_prod {
                     self.package_decls
                         .entry(package)
                         .or_default()

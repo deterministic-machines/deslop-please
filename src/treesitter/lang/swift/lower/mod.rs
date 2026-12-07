@@ -27,7 +27,7 @@ use crate::treesitter::lang::DiscoveredFile;
 use crate::treesitter::line_count;
 use crate::treesitter::lowered::{Binding, Decl, Import, ImportKind, Init, Lowered, Scope};
 
-use self::scope::{Scopes, is_local_property};
+use self::scope::{Scopes, condition_init_expr, is_local_property};
 
 thread_local! {
     static PARSER: RefCell<tree_sitter::Parser> = RefCell::new({
@@ -84,7 +84,16 @@ enum Visibility {
 enum OwnerKind {
     Value,
     Object,
-    Protocol,
+    Unknown,
+}
+
+/// One declarator inside a `property_declaration` (`var a: Int = 1, b: String = "x"`).
+pub(super) struct PropertyEntry<'t> {
+    pub pattern: Node<'t>,
+    pub type_annotation: Option<Node<'t>>,
+    pub value: Option<Node<'t>>,
+    pub computed: Option<Node<'t>>,
+    pub observers: Option<Node<'t>>,
 }
 
 /// `file`, whose text is `source`, lowered.
@@ -184,7 +193,13 @@ impl Lowerer<'_> {
         def.file = Some(self.out.path.clone());
         def.line = self.line(node);
         def.test = self.out.test || in_test || self.has_test_attribute(node);
-        def.exported = kind != DefKind::Impl && visibility == Visibility::Public;
+        def.exported = match kind {
+            DefKind::Impl => false,
+            // Swift's default `internal` fields are target-wide (like Rust `pub(crate)`),
+            // so only `private`/`fileprivate` fields are kept inside their type.
+            DefKind::Field => visibility != Visibility::Private,
+            _ => visibility == Visibility::Public,
+        };
         def.annotations = self.attributes(node);
         let package_visible =
             parent.is_none() && kind != DefKind::Impl && visibility != Visibility::Private;
@@ -269,6 +284,7 @@ impl Lowerer<'_> {
         let vis = self.visibility(node);
         let bounds = self.inheritance_and_constraints(node);
         let is_test_case = in_test
+            || self.has_attribute(node, "Suite")
             || bounds
                 .iter()
                 .any(|b| b.name.rsplit('.').next() == Some("XCTestCase"));
@@ -313,8 +329,9 @@ impl Lowerer<'_> {
         decl.def.bounds = bounds;
 
         if let Some(body) = node.child_by_field_name("body") {
-            // Extension members receive `self` (mutable or object inferred per method).
-            self.type_members(body, index, OwnerKind::Value, in_test, is_trait_impl);
+            // An extension may extend a value type or a reference type; leave
+            // non-mutating `self` passing unset when unknown.
+            self.type_members(body, index, OwnerKind::Unknown, in_test, is_trait_impl);
         }
     }
 
@@ -329,8 +346,32 @@ impl Lowerer<'_> {
         self.out.decls[index].def.bounds = bounds;
 
         if let Some(body) = node.child_by_field_name("body") {
-            self.type_members(body, index, OwnerKind::Protocol, false, false);
+            self.type_members(body, index, OwnerKind::Unknown, false, false);
         }
+    }
+
+    fn associatedtype(&mut self, node: Node<'_>, owner: usize) {
+        let Some(name_node) = node.child_by_field_name("name") else {
+            return;
+        };
+        let name = self.text(name_node).to_owned();
+        let vis = self.visibility(node);
+        let default_node = node.child_by_field_name("default_value");
+        let ty = default_node.map(|v| self.ty(v));
+        let mut bounds = self.type_parameter_bounds(node);
+        for child in children(node) {
+            if child.id() == name_node.id()
+                || default_node.is_some_and(|d| d.id() == child.id())
+                || matches!(child.kind(), "modifiers" | "attribute" | "type_constraints")
+            {
+                continue;
+            }
+            bounds.push(self.ty(child));
+        }
+        let index = self.push(&name, DefKind::Type, node, Some(owner), vis, false);
+        let def = &mut self.out.decls[index].def;
+        def.ty = ty;
+        def.bounds = bounds;
     }
 
     fn typealias(&mut self, node: Node<'_>, parent: Option<usize>) {
@@ -364,7 +405,7 @@ impl Lowerer<'_> {
                     self.function(member, Some(owner), Some(owner_kind), in_test);
                 }
                 "init_declaration" => {
-                    self.init_decl(member, owner, owner_kind, in_test);
+                    self.init_decl(member, owner, in_test);
                 }
                 "deinit_declaration" => {
                     self.deinit_decl(member, owner, owner_kind, in_test);
@@ -382,71 +423,91 @@ impl Lowerer<'_> {
                     self.protocol_property(member, owner);
                 }
                 "class_declaration" => {
-                    // Nested types live in the module scope so sibling types can reference them
-                    // via qualified or local paths; their members stay under the nested type.
-                    self.class_or_extension(member, None, in_test);
+                    self.class_or_extension(member, Some(owner), in_test);
                 }
-                "protocol_declaration" => self.protocol(member, None),
+                "protocol_declaration" => self.protocol(member, Some(owner)),
                 "typealias_declaration" => self.typealias(member, Some(owner)),
+                "associatedtype_declaration" => self.associatedtype(member, owner),
                 _ => {}
             }
         }
     }
 
     fn enum_entry(&mut self, node: Node<'_>, owner: usize, in_test: bool) {
-        let mut cursor = node.walk();
-        let names: Vec<Node<'_>> = node.children_by_field_name("name", &mut cursor).collect();
-        let mut bounds = Vec::new();
+        let mut nc = node.walk();
+        let names: Vec<Node<'_>> = node.children_by_field_name("name", &mut nc).collect();
         let mut dc = node.walk();
-        for payload in node.children_by_field_name("data_contents", &mut dc) {
-            for param in children(payload) {
-                if let Some(ty) = param.child_by_field_name("type") {
-                    bounds.push(self.ty(ty));
-                } else if matches!(
-                    param.kind(),
-                    "user_type"
-                        | "type_identifier"
-                        | "optional_type"
-                        | "array_type"
-                        | "dictionary_type"
-                ) {
-                    bounds.push(self.ty(param));
+        let payloads: Vec<Node<'_>> = node
+            .children_by_field_name("data_contents", &mut dc)
+            .collect();
+        let mut rc = node.walk();
+        let raw_values: Vec<Node<'_>> = node.children_by_field_name("raw_value", &mut rc).collect();
+
+        for (at, &name_node) in names.iter().enumerate() {
+            let start = name_node.end_byte();
+            let end = names
+                .get(at + 1)
+                .map_or(node.end_byte(), |next| next.start_byte());
+            let mut bounds = Vec::new();
+            for &payload in &payloads {
+                if payload.start_byte() < start || payload.start_byte() >= end {
+                    continue;
+                }
+                for param in children(payload) {
+                    if let Some(ty) = param.child_by_field_name("type") {
+                        bounds.push(self.ty(ty));
+                    } else if matches!(
+                        param.kind(),
+                        "user_type"
+                            | "type_identifier"
+                            | "optional_type"
+                            | "array_type"
+                            | "dictionary_type"
+                            | "tuple_type"
+                            | "function_type"
+                            | "opaque_type"
+                            | "existential_type"
+                    ) {
+                        bounds.push(self.ty(param));
+                    }
                 }
             }
-        }
-        let raw_value = node.child_by_field_name("raw_value").map(|v| self.expr(v));
-        let mut raw_value = raw_value;
-        for (at, name_node) in names.into_iter().enumerate() {
+            let raw_value = raw_values
+                .iter()
+                .find(|v| v.start_byte() >= start && v.start_byte() < end)
+                .map(|v| self.expr(*v));
             let name = self.text(name_node).to_owned();
             let index = self.push(
                 &name,
                 DefKind::Variant,
-                node,
+                name_node,
                 Some(owner),
                 Visibility::Public,
                 in_test,
             );
             let def = &mut self.out.decls[index].def;
-            if at == 0 {
-                def.bounds = bounds.clone();
-                def.body = raw_value.take();
-            }
+            def.bounds = bounds;
+            def.body = raw_value;
         }
     }
 
     fn top_property(&mut self, node: Node<'_>) {
         let vis = self.visibility(node);
-        let ty = self.property_type(node);
-        let body = node.child_by_field_name("value").map(|v| self.expr(v));
-        let mut body = body;
-        let names = self.property_names(node);
-        for (at, name) in names.into_iter().enumerate() {
-            let index = self.push(&name, DefKind::Constant, node, None, vis, false);
-            let def = &mut self.out.decls[index].def;
-            def.ty = ty
-                .clone()
-                .map(|t| if at == 0 { t } else { types::unasked(t) });
-            def.body = body.take();
+        for entry in self.property_entries(node) {
+            let ty = entry
+                .type_annotation
+                .map(|t| self.ty(t))
+                .or_else(|| entry.value.and_then(|v| self.infer_property_type(v)));
+            let mut body = entry.value.map(|v| self.expr(v));
+            let names = self.pattern_names(entry.pattern);
+            for (at, name) in names.into_iter().enumerate() {
+                let index = self.push(&name, DefKind::Constant, node, None, vis, false);
+                let def = &mut self.out.decls[index].def;
+                def.ty = ty
+                    .clone()
+                    .map(|t| if at == 0 { t } else { types::unasked(t) });
+                def.body = body.take();
+            }
         }
     }
 
@@ -460,58 +521,66 @@ impl Lowerer<'_> {
     ) {
         let vis = self.visibility(node);
         let is_static = self.is_static(node);
-        let computed = node.child_by_field_name("computed_value");
-        let ty = self.property_type(node);
-        let names = self.property_names(node);
 
-        if let Some(computed_node) = computed {
-            // Computed property -> lowered as a method so accessors are detected.
-            let body = self.computed_property_body(computed_node);
-            let bindings = self.bindings(computed_node);
-            let mut body = Some(body);
-            let mut bindings = Some(bindings);
-            for (at, name) in names.into_iter().enumerate() {
-                let index = self.push(&name, DefKind::Function, node, Some(owner), vis, in_test);
-                let mut params = Vec::new();
-                if !is_static {
-                    params.push(self.self_param(owner_kind, false));
+        for entry in self.property_entries(node) {
+            let ty = entry
+                .type_annotation
+                .map(|t| self.ty(t))
+                .or_else(|| entry.value.and_then(|v| self.infer_property_type(v)));
+            let names = self.pattern_names(entry.pattern);
+
+            if let Some(computed_node) = entry.computed {
+                // Computed property -> lowered as a method so accessors are detected.
+                let body = self.computed_property_body(computed_node);
+                let bindings = self.bindings(computed_node);
+                let setter_param = self.setter_param(computed_node, ty.clone());
+                let mut body = Some(body);
+                let mut bindings = Some(bindings);
+                for (at, name) in names.into_iter().enumerate() {
+                    let index =
+                        self.push(&name, DefKind::Function, node, Some(owner), vis, in_test);
+                    let mut params = Vec::new();
+                    if !is_static {
+                        params.push(self.self_param(owner_kind, false));
+                    }
+                    if let Some(param) = &setter_param {
+                        params.push(param.clone());
+                    }
+                    let def = &mut self.out.decls[index].def;
+                    def.params = params;
+                    def.ty = ty
+                        .clone()
+                        .map(|t| if at == 0 { t } else { types::unasked(t) });
+                    def.body = body.take();
+                    self.out.decls[index].bindings = bindings.take().unwrap_or_default();
+                    if trait_impl {
+                        self.propagate_implements(index, owner);
+                    }
                 }
-                let def = &mut self.out.decls[index].def;
-                def.params = params;
-                def.ty = ty
-                    .clone()
-                    .map(|t| if at == 0 { t } else { types::unasked(t) });
-                def.body = body.take();
-                self.out.decls[index].bindings = bindings.take().unwrap_or_default();
-                if trait_impl {
-                    self.propagate_implements(index, owner);
+                continue;
+            }
+
+            if is_static {
+                let mut body = entry.value.map(|v| self.expr(v));
+                for (at, name) in names.into_iter().enumerate() {
+                    let index =
+                        self.push(&name, DefKind::Constant, node, Some(owner), vis, in_test);
+                    let def = &mut self.out.decls[index].def;
+                    def.ty = ty
+                        .clone()
+                        .map(|t| if at == 0 { t } else { types::unasked(t) });
+                    def.body = body.take();
                 }
+                continue;
             }
-            return;
-        }
 
-        if is_static {
-            let body = node.child_by_field_name("value").map(|v| self.expr(v));
-            let mut body = body;
-            for (at, name) in names.into_iter().enumerate() {
-                let index = self.push(&name, DefKind::Constant, node, Some(owner), vis, in_test);
-                let def = &mut self.out.decls[index].def;
-                def.ty = ty
-                    .clone()
-                    .map(|t| if at == 0 { t } else { types::unasked(t) });
-                def.body = body.take();
+            // Stored instance property -> `DefKind::Field`.
+            let mut init_parts = Vec::new();
+            if let Some(value) = entry.value {
+                init_parts.push(self.expr(value));
             }
-            return;
-        }
-
-        // Stored instance property -> `DefKind::Field`.
-        let mut init_parts = Vec::new();
-        if let Some(value) = node.child_by_field_name("value") {
-            init_parts.push(self.expr(value));
-        }
-        for child in children(node) {
-            if child.kind() == "willset_didset_block" {
-                for clause in children(child) {
+            if let Some(observers) = entry.observers {
+                for clause in children(observers) {
                     for inner in children(clause) {
                         if inner.kind() == "statements" {
                             init_parts.push(self.block(inner));
@@ -519,21 +588,39 @@ impl Lowerer<'_> {
                     }
                 }
             }
-        }
-        let mut body = match init_parts.len() {
-            0 => None,
-            1 => init_parts.pop(),
-            _ => Some(ir::Node::new(Kind::Block, self.line(node)).with(init_parts)),
-        };
+            let mut body = match init_parts.len() {
+                0 => None,
+                1 => init_parts.pop(),
+                _ => Some(ir::Node::new(Kind::Block, self.line(node)).with(init_parts)),
+            };
 
-        for (at, name) in names.into_iter().enumerate() {
-            let index = self.push(&name, DefKind::Field, node, Some(owner), vis, in_test);
-            let def = &mut self.out.decls[index].def;
-            def.ty = ty
-                .clone()
-                .map(|t| if at == 0 { t } else { types::unasked(t) });
-            def.body = body.take();
+            for (at, name) in names.into_iter().enumerate() {
+                let index = self.push(&name, DefKind::Field, node, Some(owner), vis, in_test);
+                let def = &mut self.out.decls[index].def;
+                def.ty = ty
+                    .clone()
+                    .map(|t| if at == 0 { t } else { types::unasked(t) });
+                def.body = body.take();
+            }
         }
+    }
+
+    fn setter_param(&self, computed: Node<'_>, ty: Option<ir::Type>) -> Option<ir::Param> {
+        let setter = children(computed)
+            .into_iter()
+            .find(|c| c.kind() == "computed_setter")?;
+        let name = children(setter)
+            .into_iter()
+            .find(|c| c.kind() == "simple_identifier")
+            .map(|id| self.text(id).to_owned())
+            .unwrap_or_else(|| "newValue".to_owned());
+        Some(ir::Param {
+            name,
+            ty: ty.map(types::unasked),
+            receiver: false,
+            passing: None,
+            default: None,
+        })
     }
 
     fn computed_property_body(&mut self, node: Node<'_>) -> ir::Node {
@@ -584,8 +671,7 @@ impl Lowerer<'_> {
         };
         let name = self.text(name_node).to_owned();
         let vis = self.visibility(node);
-        let is_test = in_test || (parent.is_some() && name.starts_with("test"));
-        let index = self.push(&name, DefKind::Function, node, parent, vis, is_test);
+        let index = self.push(&name, DefKind::Function, node, parent, vis, in_test);
         let mut params = Vec::new();
         if let Some(kind) = owner_kind
             && !self.is_static(node)
@@ -610,11 +696,13 @@ impl Lowerer<'_> {
         }
     }
 
-    fn init_decl(&mut self, node: Node<'_>, owner: usize, owner_kind: OwnerKind, in_test: bool) {
+    fn init_decl(&mut self, node: Node<'_>, owner: usize, in_test: bool) {
         let vis = self.visibility(node);
         let index = self.push("init", DefKind::Function, node, Some(owner), vis, in_test);
-        let mut params = vec![self.self_param(owner_kind, true)];
-        params.extend(self.parameters(node));
+        // Initializers construct a new value (like Rust `fn new() -> Self`): they do
+        // not take an existing instance as a `receiver`, so they are never mistaken
+        // for field-setter accessors.
+        let params = self.parameters(node);
         let bounds = self.type_parameter_bounds(node);
         let body_node = node.child_by_field_name("body");
         let bindings = body_node.map(|b| self.bindings(b)).unwrap_or_default();
@@ -674,6 +762,11 @@ impl Lowerer<'_> {
         let computed = children(node)
             .into_iter()
             .find(|c| c.kind() == "computed_property");
+        if let Some(computed_node) = computed
+            && let Some(param) = self.setter_param(computed_node, return_ty.clone())
+        {
+            params.push(param);
+        }
         let bindings = computed.map(|b| self.bindings(b)).unwrap_or_default();
         let body = computed.map(|b| self.computed_property_body(b));
 
@@ -700,7 +793,7 @@ impl Lowerer<'_> {
         );
         let mut params = Vec::new();
         if !self.is_static(node) {
-            params.push(self.self_param(OwnerKind::Protocol, self.is_mutating(node)));
+            params.push(self.self_param(OwnerKind::Unknown, self.is_mutating(node)));
         }
         params.extend(self.parameters(node));
         let return_ty = node.child_by_field_name("return_type").map(|t| self.ty(t));
@@ -726,7 +819,7 @@ impl Lowerer<'_> {
             false,
         );
         let self_param =
-            (!self.is_static(node)).then(|| self.self_param(OwnerKind::Protocol, false));
+            (!self.is_static(node)).then(|| self.self_param(OwnerKind::Unknown, false));
         let def = &mut self.out.decls[index].def;
         if let Some(param) = self_param {
             def.params.push(param);
@@ -747,15 +840,16 @@ impl Lowerer<'_> {
 
     fn self_param(&self, owner_kind: OwnerKind, mutating: bool) -> ir::Param {
         let passing = match owner_kind {
-            OwnerKind::Object => ir::Passing::Object,
-            OwnerKind::Value | OwnerKind::Protocol if mutating => ir::Passing::MutableBorrow,
-            OwnerKind::Value | OwnerKind::Protocol => ir::Passing::Copy,
+            OwnerKind::Object => Some(ir::Passing::Object),
+            OwnerKind::Value | OwnerKind::Unknown if mutating => Some(ir::Passing::MutableBorrow),
+            OwnerKind::Value => Some(ir::Passing::Copy),
+            OwnerKind::Unknown => None,
         };
         ir::Param {
             name: "self".to_owned(),
             ty: None,
             receiver: true,
-            passing: Some(passing),
+            passing,
             default: None,
         }
     }
@@ -802,17 +896,75 @@ impl Lowerer<'_> {
 
     // ------------------------------------------------------------- helpers
 
-    fn property_names(&self, node: Node<'_>) -> Vec<String> {
+    pub(super) fn property_entries<'t>(&self, node: Node<'t>) -> Vec<PropertyEntry<'t>> {
+        let mut nc = node.walk();
+        let patterns: Vec<Node<'t>> = node.children_by_field_name("name", &mut nc).collect();
+        let mut vc = node.walk();
+        let values: Vec<Node<'t>> = node.children_by_field_name("value", &mut vc).collect();
+        let mut cc = node.walk();
+        let computeds: Vec<Node<'t>> = node
+            .children_by_field_name("computed_value", &mut cc)
+            .collect();
+        let all_children = children(node);
+        let type_anns: Vec<Node<'t>> = all_children
+            .iter()
+            .copied()
+            .filter(|c| c.kind() == "type_annotation")
+            .collect();
+        let observers: Vec<Node<'t>> = all_children
+            .into_iter()
+            .filter(|c| c.kind() == "willset_didset_block")
+            .collect();
+
+        patterns
+            .iter()
+            .enumerate()
+            .map(|(at, &pattern)| {
+                let start = pattern.end_byte();
+                let end = patterns
+                    .get(at + 1)
+                    .map_or(node.end_byte(), |next| next.start_byte());
+                let in_span = |n: &&Node<'t>| n.start_byte() >= start && n.start_byte() < end;
+                PropertyEntry {
+                    pattern,
+                    type_annotation: type_anns.iter().find(in_span).copied(),
+                    value: values.iter().find(in_span).copied(),
+                    computed: computeds.iter().find(in_span).copied(),
+                    observers: observers.iter().find(in_span).copied(),
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn pattern_names(&self, pat: Node<'_>) -> Vec<String> {
         let mut names = Vec::new();
-        let mut cursor = node.walk();
-        for pat in node.children_by_field_name("name", &mut cursor) {
-            if let Some(bound) = pat.child_by_field_name("bound_identifier") {
-                names.push(self.text(bound).to_owned());
-            } else if pat.kind() == "simple_identifier" {
-                names.push(self.text(pat).to_owned());
+        self.collect_pattern_names(pat, &mut names);
+        names
+    }
+
+    fn collect_pattern_names(&self, node: Node<'_>, out: &mut Vec<String>) {
+        if let Some(bound) = node.child_by_field_name("bound_identifier") {
+            let name = self.text(bound);
+            if !name.is_empty() && name != "_" {
+                out.push(name.to_owned());
+            }
+            return;
+        }
+        if node.kind() == "simple_identifier" {
+            let name = self.text(node);
+            if !name.is_empty() && name != "_" {
+                out.push(name.to_owned());
+            }
+            return;
+        }
+        for child in children(node) {
+            if matches!(
+                child.kind(),
+                "pattern" | "simple_identifier" | "tuple_expression"
+            ) {
+                self.collect_pattern_names(child, out);
             }
         }
-        names
     }
 
     fn property_type(&mut self, node: Node<'_>) -> Option<ir::Type> {
@@ -963,9 +1115,8 @@ impl Lowerer<'_> {
         attrs
     }
 
-    fn attribute_node(&mut self, attr: Node<'_>) -> ir::Node {
-        let line = self.line(attr);
-        let name = children(attr)
+    fn attribute_name(&self, attr: Node<'_>) -> String {
+        children(attr)
             .into_iter()
             .find(|c| {
                 matches!(
@@ -974,25 +1125,31 @@ impl Lowerer<'_> {
                 )
             })
             .map(|c| self.text(c).to_owned())
-            .unwrap_or_else(|| self.text(attr).trim_start_matches('@').to_owned());
-        ir::Node::named(Kind::Name, line, name)
+            .unwrap_or_else(|| {
+                let text = self.text(attr).trim_start_matches('@');
+                text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
+                    .next()
+                    .unwrap_or("")
+                    .to_owned()
+            })
+    }
+
+    fn attribute_node(&mut self, attr: Node<'_>) -> ir::Node {
+        ir::Node::named(Kind::Name, self.line(attr), self.attribute_name(attr))
     }
 
     fn has_attribute(&self, node: Node<'_>, name: &str) -> bool {
+        let matches_attr = |attr: Node<'_>| {
+            let attr_name = self.attribute_name(attr);
+            attr_name == name || attr_name.rsplit('.').next() == Some(name)
+        };
         for child in children(node) {
-            if child.kind() == "attribute"
-                && self.text(child).trim_start_matches('@').starts_with(name)
-            {
+            if child.kind() == "attribute" && matches_attr(child) {
                 return true;
             }
             if child.kind() == "modifiers" {
                 for modifier in children(child) {
-                    if modifier.kind() == "attribute"
-                        && self
-                            .text(modifier)
-                            .trim_start_matches('@')
-                            .starts_with(name)
-                    {
+                    if modifier.kind() == "attribute" && matches_attr(modifier) {
                         return true;
                     }
                 }
@@ -1023,19 +1180,16 @@ impl Lowerer<'_> {
         for node in nodes {
             match node.kind() {
                 "property_declaration" => {
-                    let declared = children(node)
-                        .into_iter()
-                        .find(|c| c.kind() == "type_annotation")
-                        .map(|t| self.ty(t));
-                    let init = node
-                        .child_by_field_name("value")
-                        .map(|v| Init::Value(self.expr(v)));
-                    for name in self.property_names(node) {
-                        bindings.push(Binding {
-                            name,
-                            declared: declared.clone(),
-                            init: init.clone(),
-                        });
+                    for entry in self.property_entries(node) {
+                        let declared = entry.type_annotation.map(|t| self.ty(t));
+                        let init = entry.value.map(|v| Init::Value(self.expr(v)));
+                        for name in self.pattern_names(entry.pattern) {
+                            bindings.push(Binding {
+                                name,
+                                declared: declared.clone(),
+                                init: init.clone(),
+                            });
+                        }
                     }
                 }
                 "for_statement" => {
@@ -1046,18 +1200,18 @@ impl Lowerer<'_> {
                     let init = node
                         .child_by_field_name("collection")
                         .map(|c| Init::Value(self.expr(c)));
-                    if let Some(item) = node.child_by_field_name("item")
-                        && let Some(bound) = item.child_by_field_name("bound_identifier")
-                    {
-                        bindings.push(Binding {
-                            name: self.text(bound).to_owned(),
-                            declared,
-                            init,
-                        });
+                    if let Some(item) = node.child_by_field_name("item") {
+                        for name in self.pattern_names(item) {
+                            bindings.push(Binding {
+                                name,
+                                declared: declared.clone(),
+                                init: init.clone(),
+                            });
+                        }
                     }
                 }
                 "if_statement" | "guard_statement" | "while_statement" => {
-                    // `if let x = expr` or `guard let x = expr`
+                    // `if let x = expr`, `guard let x = expr`, or shorthand `if let x`
                     let mut bc = node.walk();
                     let bounds: Vec<Node<'_>> = node
                         .children_by_field_name("bound_identifier", &mut bc)
@@ -1067,16 +1221,14 @@ impl Lowerer<'_> {
                         node.children_by_field_name("condition", &mut cc).collect();
                     for bound in bounds {
                         let name = self.text(bound).to_owned();
-                        // The condition expression immediately following `bound` on the same binding.
-                        let init_expr = conds
-                            .iter()
-                            .find(|c| {
-                                c.start_byte() >= bound.end_byte()
-                                    && c.kind() != "pattern"
-                                    && c.kind() != "value_binding_pattern"
-                            })
-                            .copied();
-                        let init = init_expr.map(|e| Init::Value(self.expr(e)));
+                        let init = match condition_init_expr(self.source, bound, &conds) {
+                            Some(expr) => Some(Init::Value(self.expr(expr))),
+                            None => Some(Init::Value(ir::Node::named(
+                                Kind::Name,
+                                self.line(bound),
+                                &name,
+                            ))),
+                        };
                         bindings.push(Binding {
                             name,
                             declared: None,

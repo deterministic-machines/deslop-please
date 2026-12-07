@@ -91,8 +91,7 @@ const TYPESCRIPT: &[(&str, Clock)] = &[
     ("@sinonjs/fake-timers.install", Fake),
 ];
 
-/// Swift standard library, Foundation, Dispatch and POSIX clocks/timers, plus
-/// common fake clocks (`swift-clocks`).
+/// Swift standard library, Foundation, Dispatch and POSIX clocks/timers.
 const SWIFT: &[(&str, Clock)] = &[
     ("Task.sleep", Real),
     ("Thread.sleep", Real),
@@ -106,8 +105,6 @@ const SWIFT: &[(&str, Clock)] = &[
     ("Glibc.usleep", Real),
     ("Date.now", Real),
     ("Foundation.Date.now", Real),
-    ("Date", Real),
-    ("Foundation.Date", Real),
     ("CFAbsoluteTimeGetCurrent", Real),
     ("CACurrentMediaTime", Real),
     ("ContinuousClock.now", Real),
@@ -115,11 +112,8 @@ const SWIFT: &[(&str, Clock)] = &[
     ("DispatchTime.now", Real),
     ("DispatchWallTime.now", Real),
     ("DispatchQueue.main.asyncAfter", Real),
-    ("DispatchQueue.global.asyncAfter", Real),
     ("Timer.scheduledTimer", Real),
     ("Foundation.Timer.scheduledTimer", Real),
-    ("TestClock", Fake),
-    ("ImmediateClock", Fake),
 ];
 
 fn keeping_time(language: Language) -> &'static [(&'static str, Clock)] {
@@ -213,7 +207,11 @@ fn calls(code: &Code<'_>, place: &Place<'_>) -> Vec<Found> {
                 && above
                     .last()
                     .and_then(|call| call.children.get(1..))
-                    .and_then(<[Node]>::last)
+                    .and_then(|args| match language {
+                        // Swift sleep calls take the duration first (`Task.sleep(for: .seconds(5), tolerance: .zero)`).
+                        Language::Swift => args.first(),
+                        _ => args.last(),
+                    })
                     .is_some_and(written_zero);
             found.push(Found {
                 call,
@@ -301,9 +299,12 @@ mod tests {
             lit(".0"),
             Node::named(Kind::Name, 1, "Duration::ZERO"),
             Node::named(Kind::Name, 1, "std::time::Duration::ZERO"),
+            Node::named(Kind::Name, 1, ".zero"),
             Node::named(Kind::Field, 1, "ZERO").with(vec![Node::named(Kind::Name, 1, "Duration")]),
+            Node::named(Kind::Field, 1, "zero").with(vec![Node::named(Kind::Name, 1, "Duration")]),
             call("Duration::from_millis", lit("0")),
             call("Duration::from_secs_f64", lit("0.0")),
+            call(".seconds", lit("0")),
         ];
         for zero in &zeros {
             assert!(written_zero(zero), "{zero:?}");

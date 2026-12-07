@@ -218,12 +218,14 @@ public func run() {
 }
 "#,
         );
-        // Test target uses `@testable import Core` and calls real + zero clocks.
+        // Test target uses `@testable import Core` and exercises real/zero clocks.
         write(
             root,
             "Tests/ShopTests/QueueTests.swift",
             r#"
 import XCTest
+import Foundation
+import func Darwin.sleep
 @testable import Core
 
 final class QueueTests: XCTestCase {
@@ -238,10 +240,19 @@ final class QueueTests: XCTestCase {
         try await Task.sleep(for: .seconds(0))
     }
 
-    func testFakeClock() async throws {
-        let clock = TestClock()
-        _ = clock
-        try await Task.sleep(for: .seconds(5))
+    func testNonZeroWithZeroTolerance() async throws {
+        try await Task.sleep(for: .seconds(5), tolerance: .zero)
+    }
+
+    func testDateFixturesDoNotTriggerClock() {
+        let epoch = Date(timeIntervalSince1970: 0)
+        let past = Date.distantPast
+        _ = (epoch, past)
+    }
+
+    func testDateNowAndImportedSleep() {
+        _ = Date.now
+        sleep(1)
     }
 }
 "#,
@@ -341,7 +352,252 @@ final class QueueTests: XCTestCase {
             "same-directory Queue + Queue+Ops must not trigger module-cycle: {:?}",
             keys(Lint::ModuleCycle)
         );
-        assert_eq!(keys(Lint::TimeInTest), ["ShopTests/QueueTests::testWaits"]);
+        assert_eq!(
+            keys(Lint::TimeInTest),
+            [
+                "ShopTests/QueueTests::testDateNowAndImportedSleep",
+                "ShopTests/QueueTests::testNonZeroWithZeroTolerance",
+                "ShopTests/QueueTests::testWaits",
+            ]
+        );
+    }
+
+    #[test]
+    fn swift_handles_nested_types_container_extensions_optional_leaks_and_file_private_fields() {
+        let temp = TempWorkspace::new("swift-regressions");
+        let root = temp.path();
+        write(
+            root,
+            "Package.swift",
+            r#"
+import PackageDescription
+let package = Package(
+    name: "Shop",
+    targets: [
+        .target(name: "Core"),
+        .testTarget(name: "ShopTests", dependencies: ["Core"]),
+    ]
+)
+"#,
+        );
+        // Two sibling modules each define nested `CodingKeys`: must not collide or cycle.
+        write(
+            root,
+            "Sources/Core/ModA/ModelA.swift",
+            r#"
+public struct ModelA {
+    enum CodingKeys: String {
+        case id
+    }
+    var key: CodingKeys = .id
+}
+"#,
+        );
+        write(
+            root,
+            "Sources/Core/ModB/ModelB.swift",
+            r#"
+public struct ModelB {
+    enum CodingKeys: String {
+        case name
+    }
+    var key: CodingKeys = .name
+    let refA: ModelA.CodingKeys = .id
+}
+"#,
+        );
+        // Plain data struct with only `internal` fields must NOT trigger `field-leak`.
+        write(
+            root,
+            "Sources/Core/Data/Point.swift",
+            r#"
+public struct Point {
+    var x: Int
+    var y: Int
+
+    public mutating func flip() {
+        x = -x
+    }
+}
+
+public func shift(_ p: inout Point) {
+    p.x += 1
+}
+"#,
+        );
+        // Encapsulating class with:
+        // - `private var count` (must NOT escape due to `.count` in another file!)
+        // - `private var _items` exposed via computed getter+setter (`exposed`)
+        // - `private var optBuffer: Buffer?` exposed via optional getter (`optionalBuffer`)
+        // - `init(count:)` (must NOT be an Accessor!)
+        // - `add(_ delta:)` with `+=` (must compute, NOT be an Accessor!)
+        write(
+            root,
+            "Sources/Core/Store/Vault.swift",
+            r#"
+public final class Buffer {
+    var entries: [Int] = []
+}
+
+public final class Vault {
+    private var count: Int
+    private var _items: [Int] = []
+    private var optBuffer: Buffer?
+
+    public init(count: Int, buffer: Buffer?) {
+        self.count = count
+        self.optBuffer = buffer
+    }
+
+    public func add(_ delta: Int) {
+        count += delta
+    }
+
+    public var exposed: [Int] {
+        get { _items }
+        set { _items = newValue }
+    }
+
+    public var optionalBuffer: Buffer? {
+        optBuffer
+    }
+
+    public var mainBuffer: Buffer {
+        optBuffer!
+    }
+}
+
+// Container/optional extensions must NOT attach to `Buffer` or `Vault`.
+extension [Buffer] {
+    public func totalEntries() -> Int { 0 }
+}
+extension Vault? {
+    public func isPresent() -> Bool { false }
+}
+"#,
+        );
+        // Separate file in the same target:
+        // - Calls `arr.count` (must NOT mark `Vault::count` as `may_escape`)
+        // - Calls `Vault(count: 1, buffer: nil)` (must NOT leak `count` via `init`)
+        // - Calls `v.add(1)` (must NOT leak `count`)
+        // - Writes `v.exposed = [1]` (MUST leak `_items` through computed setter!)
+        // - Reads `v.optionalBuffer` (MUST leak `optBuffer` because `Buffer` is a class!)
+        // - Chains through computed property `v.mainBuffer.entries` (resolves `Buffer::entries`)
+        write(
+            root,
+            "Sources/Core/Client/Client.swift",
+            r#"
+public func useVault(_ v: Vault, _ arr: [Int]) {
+    _ = arr.count
+    let fresh = Vault(count: 1, buffer: nil)
+    fresh.add(2)
+    v.exposed = [1]
+    _ = v.optionalBuffer
+    v.mainBuffer.entries.append(1)
+}
+"#,
+        );
+
+        let ir_workspace = crate::treesitter::ir(
+            root,
+            &Configuration::default(),
+            &[crate::language::Language::Swift],
+        )
+        .expect("load swift ir");
+        let problems = crate::ir::validate(&ir_workspace);
+        assert!(problems.is_empty(), "IR validation failed: {problems:#?}");
+
+        // No fabricated external symbols on implicit-self stdlib calls or array `.count`.
+        let ir_json = crate::ir::write(&ir_workspace);
+        assert!(!ir_json.contains("\"symbol\":\"arr.count\""));
+
+        let program = build(root);
+
+        // Nested types are scoped under their parent type.
+        let model_a = item(&program, "ModelA", ItemKind::Type);
+        let a_keys = member(&program, model_a, "CodingKeys");
+        assert_eq!(program.items[a_keys.index()].name, "ModelA::CodingKeys");
+
+        // Container/optional extensions did not attach to `Buffer` or `Vault`.
+        let buffer = item(&program, "Buffer", ItemKind::Type);
+        let vault = item(&program, "Vault", ItemKind::Type);
+        assert!(
+            !program
+                .items
+                .iter()
+                .any(|i| i.parent == Some(buffer) && i.name.ends_with("::totalEntries"))
+        );
+        assert!(
+            !program
+                .items
+                .iter()
+                .any(|i| i.parent == Some(vault) && i.name.ends_with("::isPresent"))
+        );
+
+        // `Vault::init` and `Vault::add` are NOT wrappers.
+        let vault_init = item(&program, "Vault::init", ItemKind::Function);
+        let vault_add = item(&program, "Vault::add", ItemKind::Function);
+        assert!(!program.wrappers.contains_key(&vault_init));
+        assert!(!program.wrappers.contains_key(&vault_add));
+
+        // `Vault::exposed` (get+set) and `Vault::optionalBuffer` (`Buffer?`) ARE Accessors lending their fields.
+        let vault_items = member(&program, vault, "_items");
+        let vault_opt_buf = member(&program, vault, "optBuffer");
+        match program
+            .wrappers
+            .get(&item(&program, "Vault::exposed", ItemKind::Function))
+        {
+            Some(Wrapper::Accessor { lent, .. }) => assert_eq!(lent, &[vault_items]),
+            other => panic!("`Vault::exposed` should lend `_items`: {other:?}"),
+        }
+        match program
+            .wrappers
+            .get(&item(&program, "Vault::optionalBuffer", ItemKind::Function))
+        {
+            Some(Wrapper::Accessor { lent, copied, .. }) => {
+                assert_eq!(lent, &[vault_opt_buf]);
+                assert!(copied.is_empty());
+            }
+            other => panic!("`Vault::optionalBuffer` should lend `optBuffer`: {other:?}"),
+        }
+
+        // `Vault::count` is private and in another file from `arr.count`, so `may_escape == false`.
+        let vault_count = member(&program, vault, "count");
+        assert!(!program.items[vault_count.index()].may_escape);
+
+        // Computed property chaining `v.mainBuffer.entries` resolves `Buffer::entries`.
+        let use_vault = item(&program, "useVault", ItemKind::Function);
+        let buf_entries = member(&program, buffer, "entries");
+        assert!(
+            program
+                .references
+                .iter()
+                .any(|r| r.holder == Some(use_vault) && r.item == buf_entries),
+            "`v.mainBuffer.entries` must resolve `Buffer::entries`"
+        );
+
+        // Lints: no cycle between ModA and ModB, no leak on plain `Point` or `Vault::count`,
+        // and leaks reported for `Vault::_items` and `Vault::optBuffer`.
+        let diagnostics = lint::check(&program, None);
+        let keys = |lint: Lint| -> Vec<String> {
+            let mut k: Vec<String> = diagnostics
+                .iter()
+                .filter(|d| d.lint == lint)
+                .map(|d| d.key.clone())
+                .collect();
+            k.sort();
+            k
+        };
+        assert!(
+            keys(Lint::ModuleCycle).is_empty(),
+            "{:?}",
+            keys(Lint::ModuleCycle)
+        );
+        assert!(keys(Lint::Tangle).is_empty(), "{:?}", keys(Lint::Tangle));
+        assert_eq!(
+            keys(Lint::FieldLeak),
+            ["Core/Store/Vault::_items", "Core/Store/Vault::optBuffer",]
+        );
     }
 
     #[test]

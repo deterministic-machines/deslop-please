@@ -5,6 +5,7 @@
 mod go;
 mod python;
 mod rust;
+mod swift;
 mod typescript;
 
 use super::{Access, Body, Receiver, access, body, is_callee, receiver, walk};

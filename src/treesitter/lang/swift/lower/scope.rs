@@ -80,9 +80,14 @@ fn collect(node: Node<'_>, source: &str, scopes: &mut Scopes) {
         }
         "lambda_parameter" | "capture_list_item" => {
             if let Some(name) = node.child_by_field_name("name")
+                && name.kind() == "simple_identifier"
                 && let Some(lambda) = enclosing_of_kind(node, &["lambda_literal"])
             {
-                scopes.add(text(name, source), name.start_byte(), lambda.byte_range());
+                scopes.add(
+                    text(name, source),
+                    name.start_byte(),
+                    node.end_byte()..lambda.end_byte(),
+                );
             }
         }
         "property_declaration" => {
@@ -92,29 +97,44 @@ fn collect(node: Node<'_>, source: &str, scopes: &mut Scopes) {
             {
                 let mut cursor = node.walk();
                 for pat in node.children_by_field_name("name", &mut cursor) {
-                    add_pattern_bindings(pat, source, node.end_byte()..scope.end_byte(), scopes);
+                    add_pattern_bindings(
+                        pat,
+                        source,
+                        node.end_byte()..scope.end_byte(),
+                        scopes,
+                        true,
+                    );
                 }
             }
         }
         "for_statement" => {
             if let Some(item) = node.child_by_field_name("item") {
-                add_pattern_bindings(item, source, node.byte_range(), scopes);
+                let start = node
+                    .child_by_field_name("collection")
+                    .map_or(item.end_byte(), |c| c.end_byte());
+                add_pattern_bindings(item, source, start..node.end_byte(), scopes, true);
             }
         }
         "if_statement" | "while_statement" => {
-            // `if let x = expr { ... }` binds `x` inside the statement.
+            // `if let x = expr { ... }` binds `x` after its initializer and before `else`.
+            let end = else_start(node).unwrap_or(node.end_byte());
+            let mut cc = node.walk();
+            let conds: Vec<Node<'_>> = node.children_by_field_name("condition", &mut cc).collect();
             let mut cursor = node.walk();
             for bound in node.children_by_field_name("bound_identifier", &mut cursor) {
-                scopes.add(
-                    text(bound, source),
-                    bound.start_byte(),
-                    bound.end_byte()..node.end_byte(),
-                );
+                let start = condition_init_expr(source, bound, &conds)
+                    .map_or(bound.end_byte(), |expr| expr.end_byte());
+                if start <= end {
+                    scopes.add(text(bound, source), bound.start_byte(), start..end);
+                }
             }
-            let mut c2 = node.walk();
-            for cond in node.children_by_field_name("condition", &mut c2) {
+            for cond in &conds {
                 if cond.kind() == "pattern" {
-                    add_pattern_bindings(cond, source, cond.end_byte()..node.end_byte(), scopes);
+                    let start = condition_init_expr(source, *cond, &conds)
+                        .map_or(cond.end_byte(), |expr| expr.end_byte());
+                    if start <= end {
+                        add_pattern_bindings(*cond, source, start..end, scopes, false);
+                    }
                 }
             }
         }
@@ -129,7 +149,7 @@ fn collect(node: Node<'_>, source: &str, scopes: &mut Scopes) {
                 let mut c2 = node.walk();
                 for cond in node.children_by_field_name("condition", &mut c2) {
                     if cond.kind() == "pattern" {
-                        add_pattern_bindings(cond, source, range.clone(), scopes);
+                        add_pattern_bindings(cond, source, range.clone(), scopes, false);
                     }
                 }
             }
@@ -138,13 +158,19 @@ fn collect(node: Node<'_>, source: &str, scopes: &mut Scopes) {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if child.kind() == "switch_pattern" {
-                    add_pattern_bindings(child, source, node.byte_range(), scopes);
+                    add_pattern_bindings(
+                        child,
+                        source,
+                        child.end_byte()..node.end_byte(),
+                        scopes,
+                        false,
+                    );
                 }
             }
         }
         "catch_block" => {
             if let Some(err) = node.child_by_field_name("error") {
-                add_pattern_bindings(err, source, node.byte_range(), scopes);
+                add_pattern_bindings(err, source, err.end_byte()..node.end_byte(), scopes, false);
             } else {
                 scopes.add("error", node.start_byte(), node.byte_range());
             }
@@ -201,21 +227,88 @@ pub(super) fn is_local_property(node: Node<'_>) -> bool {
     )
 }
 
-fn add_pattern_bindings(node: Node<'_>, source: &str, visible: Range<usize>, scopes: &mut Scopes) {
+/// The initializer expression for `bound` in an `if`/`guard`/`while` binding,
+/// if `=` directly separates `bound` from the next condition (not shorthand `if let a, let b = x`).
+pub(super) fn condition_init_expr<'t>(
+    source: &str,
+    bound: Node<'t>,
+    conds: &[Node<'t>],
+) -> Option<Node<'t>> {
+    let candidate = conds
+        .iter()
+        .find(|c| {
+            c.is_named()
+                && c.start_byte() >= bound.end_byte()
+                && !matches!(
+                    c.kind(),
+                    "pattern" | "value_binding_pattern" | "type_annotation"
+                )
+        })
+        .copied()?;
+    let between = source.get(bound.end_byte()..candidate.start_byte())?;
+    let eq = between.find('=')?;
+    // A comma or brace before `=` means `bound` was a shorthand optional binding (`if let a, let b = ...`).
+    if between[..eq].contains([',', '{']) {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn else_start(node: Node<'_>) -> Option<usize> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .find(|c| c.kind() == "else")
+        .map(|c| c.start_byte())
+}
+
+fn has_value_binding_keyword(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .any(|c| matches!(c.kind(), "let" | "var" | "value_binding_pattern"))
+}
+
+fn add_pattern_bindings(
+    node: Node<'_>,
+    source: &str,
+    visible: Range<usize>,
+    scopes: &mut Scopes,
+    binds_bare_ident: bool,
+) {
     if let Some(bound) = node.child_by_field_name("bound_identifier") {
         scopes.add(text(bound, source), bound.start_byte(), visible.clone());
     }
     if node.kind() == "simple_identifier" {
-        scopes.add(text(node, source), node.start_byte(), visible);
+        if binds_bare_ident {
+            scopes.add(text(node, source), node.start_byte(), visible);
+        }
         return;
     }
+    let binds_here = binds_bare_ident || has_value_binding_keyword(node);
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if matches!(
             child.kind(),
-            "pattern" | "switch_pattern" | "simple_identifier" | "tuple_expression"
+            "pattern"
+                | "switch_pattern"
+                | "simple_identifier"
+                | "tuple_expression"
+                | "value_binding_pattern"
+                | "call_expression"
+                | "call_suffix"
+                | "value_arguments"
+                | "value_argument"
         ) {
-            add_pattern_bindings(child, source, visible.clone(), scopes);
+            // Inside enum case payloads like `case .running(let x)`, only descend with `binds_here`
+            // on pattern/value_binding children (never treat the enum case name as a local).
+            let next_binds = if matches!(
+                child.kind(),
+                "call_expression" | "call_suffix" | "value_arguments" | "value_argument"
+            ) {
+                false
+            } else {
+                binds_here
+            };
+            add_pattern_bindings(child, source, visible.clone(), scopes, next_binds);
         }
     }
 }

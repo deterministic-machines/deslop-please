@@ -287,6 +287,23 @@ impl Binder {
     /// Place each `impl` block under its type and its items with it, and
     /// work out the types fields hold and functions return.
     pub(super) fn bind_types(&mut self, files: &[Lowered]) {
+        // Pre-register nested types under their enclosing type so aliases and
+        // `extension Outer.Inner` blocks can resolve qualified nested paths.
+        for (index, file) in files.iter().enumerate() {
+            for (at, decl) in file.decls.iter().enumerate() {
+                if decl.def.kind != DefKind::Type {
+                    continue;
+                }
+                let Some(parent_at) = decl.parent else {
+                    continue;
+                };
+                let parent = self.files[index].decls[parent_at];
+                if self.entries[parent].kind == DefKind::Type {
+                    let entry = self.files[index].decls[at];
+                    self.register_member(parent, &decl.name, entry, decl.def.kind);
+                }
+            }
+        }
         // Aliases first, so that what is looked up through one sees through it.
         for (index, file) in files.iter().enumerate() {
             for (at, decl) in file.decls.iter().enumerate() {
@@ -321,8 +338,23 @@ impl Binder {
                     .def
                     .ty
                     .as_ref()
+                    .filter(|ty| {
+                        file.language != Language::Swift
+                            || (ty.form.is_none()
+                                && !matches!(
+                                    ty.name.as_str(),
+                                    "?" | "[]"
+                                        | "[:]"
+                                        | "()"
+                                        | "some"
+                                        | "any"
+                                        | "&"
+                                        | "fn"
+                                        | "Type"
+                                ))
+                    })
                     .and_then(|ty| self.written(index, ty))
-                    .and_then(|ty| self.resolve_written(module, &ty, None));
+                    .and_then(|ty| self.resolve_written_direct(module, &ty, None));
                 if let Some(target) = resolved {
                     self.self_types.insert(entry, target);
                 }
@@ -375,11 +407,11 @@ impl Binder {
                     DefKind::Type => {
                         self.entries[entry].parent = Some(parent);
                         // A field or a variant is named under its type: `RunQueue::items`.
-                        // In Swift, methods on a type use the same `Type::method` name
-                        // whether declared in the type body or in an `extension`.
+                        // In Swift, members (including nested types, methods, and static
+                        // constants) are named under their enclosing type (`Outer::Inner`,
+                        // `Queue::push`) whether declared in the type body or an `extension`.
                         if matches!(decl.def.kind, DefKind::Field | DefKind::Variant)
-                            || (file.language == Language::Swift
-                                && decl.def.kind == DefKind::Function)
+                            || file.language == Language::Swift
                         {
                             let type_name = self.entries[parent].name.clone();
                             self.entries[entry].name = format!("{type_name}::{}", decl.name);
@@ -473,20 +505,48 @@ impl Binder {
         entry
     }
 
+    /// Resolve `ty` directly without peeling holder wrappers (`Option<T>`,
+    /// `Array<T>`), used for `impl` / `extension` targets so `extension [Item]`
+    /// does not attach to `Item`.
+    fn resolve_written_direct(
+        &self,
+        module: NodeId,
+        ty: &Written,
+        self_type: Option<usize>,
+    ) -> Option<usize> {
+        self.resolve_written_entry(module, ty, self_type)
+            .map(|entry| self.resolve_alias(entry))
+    }
+
     fn resolve_written_raw(
         &self,
         module: NodeId,
         ty: &Written,
         self_type: Option<usize>,
     ) -> Option<usize> {
-        let peeled = peel_holder(ty);
-        if peeled.path.is_empty() {
+        self.resolve_written_entry(module, peel_holder(ty), self_type)
+    }
+
+    fn resolve_written_entry(
+        &self,
+        module: NodeId,
+        ty: &Written,
+        self_type: Option<usize>,
+    ) -> Option<usize> {
+        if ty.path.is_empty() {
             return None;
         }
-        if peeled.path.last().map(String::as_str) == Some("Self") {
+        if ty.path.last().map(String::as_str) == Some("Self") {
             return self_type;
         }
-        let entry = self.resolve_path(module, &peeled.path)?;
+        let entry = if self.tree.node(module).language == Some(Language::Swift)
+            && let Some(st) = self_type
+            && let Some(nested) = self.resolve_nested_from(st, &ty.path)
+        {
+            nested
+        } else {
+            self.resolve_path(module, &ty.path)?
+        };
         (self.entries[entry].kind == DefKind::Type).then_some(entry)
     }
 }

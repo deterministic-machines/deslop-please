@@ -401,6 +401,12 @@ impl Binder {
             let ty = *env.get("self")?;
             return self.member_of_type(ty, member, true);
         }
+        if self.tree.node(module).language == Some(Language::Swift)
+            && let Some(&self_ty) = env.get("self")
+            && let Some(found) = self.resolve_nested_from(self_ty, segments)
+        {
+            return Some(found);
+        }
         self.resolve_path(module, segments)
     }
 
@@ -481,8 +487,8 @@ impl Binder {
                 .eval_receiver(module, env, receiver)?
             {
                 Found::Type(ty) => {
-                    if let Some(function) = self.type_methods.get(&ty).and_then(|m| m.get(method)) {
-                        return self.return_types.get(function).copied();
+                    if let Some(member) = self.type_methods.get(&ty).and_then(|m| m.get(method)) {
+                        return self.returned(*member);
                     }
                     TRANSPARENT_METHODS.contains(&method.as_str()).then_some(ty)
                 }
@@ -530,11 +536,27 @@ impl Binder {
             }
             Recv::Chain { base, fields } => {
                 let mut current = self.eval_receiver(module, env, base)?;
+                let is_swift = self.tree.node(module).language == Some(Language::Swift);
                 for field in fields {
                     current = match current {
                         Found::Type(ty) => {
-                            let field = self.type_fields.get(&ty)?.get(field)?;
-                            Found::Type(*self.field_types.get(field)?)
+                            let next = self
+                                .type_fields
+                                .get(&ty)
+                                .and_then(|fields| fields.get(field))
+                                .and_then(|field| self.field_types.get(field))
+                                .copied()
+                                .or_else(|| {
+                                    if !is_swift {
+                                        return None;
+                                    }
+                                    let &member = self.type_methods.get(&ty)?.get(field)?;
+                                    match self.entries[member].kind {
+                                        DefKind::Type => Some(self.resolve_alias(member)),
+                                        _ => self.return_types.get(&member).copied(),
+                                    }
+                                })?;
+                            Found::Type(next)
                         }
                         Found::Module(node) => {
                             let entry = self.module_member(node, field)?;
@@ -563,8 +585,11 @@ impl Binder {
         if let Some(&field) = self.type_fields.get(&self_ty).and_then(|f| f.get(name)) {
             return self.field_types.get(&field).copied();
         }
-        let &method = self.type_methods.get(&self_ty).and_then(|m| m.get(name))?;
-        self.return_types.get(&method).copied()
+        let &member = self.type_methods.get(&self_ty).and_then(|m| m.get(name))?;
+        match self.entries[member].kind {
+            DefKind::Type => Some(self.resolve_alias(member)),
+            _ => self.return_types.get(&member).copied(),
+        }
     }
 }
 

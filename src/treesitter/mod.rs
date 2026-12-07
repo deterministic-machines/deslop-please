@@ -1,7 +1,7 @@
-//! In-process workspace loader: a Cargo, TypeScript/JavaScript, Go, or Python
-//! workspace is read with `toml`, `serde_json`, and `tree-sitter` alone — no
-//! external compiler, language server, or toolchain subprocess — and lowered
-//! to the IR.
+//! In-process workspace loader: a Cargo, TypeScript/JavaScript, Go, Python,
+//! or Swift workspace is read with `toml`, `serde_json`, and `tree-sitter`
+//! alone — no external compiler, language server, or toolchain subprocess —
+//! and lowered to the IR.
 //!
 //! The pipeline has three stages: discovery walks the manifests and package or
 //! module declarations into a module tree, lowering parses every file into its

@@ -99,6 +99,14 @@ and `import * as path from "path"` then `path.join(a)` is `path.join`. A name
 no import gives is written as it is: `Date.now`. A chain of `field`s read
 from a `name` is written so too.
 
+In Swift, a name outside the workspace is written through its file's named or
+namespace imports (`import func Darwin.sleep` then `sleep(1)` is
+`Darwin.sleep`), as written when it is a capitalized multi-segment path
+(`Task.sleep`, `Date.now`), or as written when an unimported single-segment
+name is called (`sleep(1)`, `CFAbsoluteTimeGetCurrent()`). It writes none for
+`self`, `Self`, `super`, leading-dot names (`.zero`), packages or definitions
+of the workspace, or unresolved non-callee names.
+
 ## Def
 
 One for each package, module, type, `impl` block, function, field, variant and
@@ -327,6 +335,34 @@ only holds its parts.
 - Array, tuple, union, intersection, optional and indexed access types
   give their forms. Arrays and tuples are objects. A class's instances
   are objects. A `typeof` type carries the expression it queries.
+
+### Swift
+
+- Each target declared in `Package.swift` (or an Xcode project's source
+  tree) is a `package`. Subdirectories inside a target are `module`s, and
+  all `.swift` files directly in one directory share that module. Non-private
+  top-level declarations are visible across the target without `import`.
+- `struct`, `class`, `actor`, `enum`, `protocol`, `typealias` and
+  `associatedtype` become `type` defs; `class` and `actor` instances are
+  objects. Nested types belong to their enclosing type. `extension` blocks
+  become `impl` defs whose members attach to the extended type.
+- Stored instance properties are `field` defs, `exported` unless `private`
+  or `fileprivate`. Computed properties and subscripts are `function` defs
+  with a `self` receiver (and setter parameter when present). Initializers
+  (`init`) return `Self` without a receiver. `static` and `class` properties
+  are `constant` defs.
+- Implicit `self` member accesses inside instance methods, computed
+  properties and initializers materialize as `field` nodes on `local self`.
+  Receiver passing is `object` for classes and actors, `copy` for structs
+  and enums, `mutable_borrow` for `mutating` methods, and omitted for
+  non-mutating extension and protocol members.
+- Interpolated strings lower to a `lit` named `str` holding their
+  expressions. `try`, `!` and `?` propagate; `await` awaits; `&x` takes a
+  writable address; `as` lowers to `view`; `as?`, `as!`, `is`, `throw` and
+  `do`/`catch` lower to `op`; compound assignments wrap their value in `op`.
+- Optionals (`?`), arrays (`[]`), dictionaries (`[:]`), tuples (`()`) and
+  protocol compositions (`&`) give their forms; `some`, `any`, `fn` and
+  `Type` name opaque, existential, function and metatype constructors.
 
 ## Encoding
 

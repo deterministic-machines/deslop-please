@@ -184,9 +184,16 @@ fn accessor(program: &Program, code: &Code<'_>, item: ItemId, body: &Body<'_>) -
 
 /// Whether copying a value still shares what it holds.
 fn shares(code: &Code<'_>, ty: &Type, shape: Option<&Shape>) -> bool {
+    let mut inner = ty;
+    while (inner.form == Some(Form::Optional)
+        || (inner.symbol.is_none() && inner.name == "Optional" && inner.args.len() == 1))
+        && let Some(arg) = inner.args.first()
+    {
+        inner = arg;
+    }
     let instances = code
         .index
-        .item(ty.symbol.as_deref())
+        .item(inner.symbol.as_deref())
         .and_then(|item| code.index.def(item).instances);
     lang::is_reference_field(ty, shape, instances)
 }

@@ -5,6 +5,7 @@
 //! subdirectory inside its source root. All `.swift` files directly in a
 //! directory share that directory's node.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +47,8 @@ struct SwiftTarget {
     name: String,
     dir: PathBuf,
     is_test: bool,
+    /// Infer test files/subdirectories from naming conventions (Xcode fallback only).
+    infer_tests_from_names: bool,
     excludes: Vec<PathBuf>,
     sources: Vec<PathBuf>,
 }
@@ -61,13 +64,7 @@ pub(super) fn discover(root: &Path, layout: &mut WorkspaceLayout) -> Result<(), 
     let targets = if manifest.is_file() {
         spm_targets(root, &manifest)?
     } else if let Some(name) = find_xcode_bundle(root) {
-        vec![SwiftTarget {
-            name,
-            dir: root.to_path_buf(),
-            is_test: false,
-            excludes: Vec::new(),
-            sources: Vec::new(),
-        }]
+        xcode_targets(root, &name)
     } else {
         Vec::new()
     };
@@ -80,16 +77,15 @@ pub(super) fn discover(root: &Path, layout: &mut WorkspaceLayout) -> Result<(), 
 
 /// The stem of a `.xcworkspace` (preferred) or `.xcodeproj` bundle in `root`.
 fn find_xcode_bundle(root: &Path) -> Option<String> {
-    let entries = fs::read_dir(root).ok()?;
+    let mut names: Vec<String> = fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .collect();
+    names.sort();
     let mut project = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
+    for name in names {
         if let Some(stem) = name.strip_suffix(".xcworkspace")
             && !stem.is_empty()
         {
@@ -103,6 +99,96 @@ fn find_xcode_bundle(root: &Path) -> Option<String> {
         }
     }
     project
+}
+
+/// Targets for an Xcode project/workspace without `Package.swift`.
+///
+/// Top-level test directories (`*Tests`, `*UITests`, `Tests`) become their own
+/// test targets. If all remaining `.swift` files live under a single top-level
+/// directory matching the project name (or `Sources`), that directory is used
+/// as the main target root to avoid double-prefixing module paths.
+fn xcode_targets(root: &Path, project_name: &str) -> Vec<SwiftTarget> {
+    let mut has_direct_swift = false;
+    let mut prod_dirs = Vec::new();
+    let mut test_dirs = Vec::new();
+
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if path.is_file() && is_source_file(&name) {
+                has_direct_swift = true;
+            } else if path.is_dir() && !should_skip_dir(&name) {
+                if is_test_directory_name(&name) {
+                    test_dirs.push((name, path));
+                } else if dir_has_swift_files(&path) {
+                    prod_dirs.push((name, path));
+                }
+            }
+        }
+    }
+    prod_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    test_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut targets = Vec::new();
+    let single_matching_dir = !has_direct_swift
+        && prod_dirs.len() == 1
+        && (prod_dirs[0].0 == project_name || prod_dirs[0].0 == "Sources");
+    if single_matching_dir {
+        targets.push(SwiftTarget {
+            name: project_name.to_owned(),
+            dir: prod_dirs[0].1.clone(),
+            is_test: false,
+            infer_tests_from_names: true,
+            excludes: Vec::new(),
+            sources: Vec::new(),
+        });
+    } else if has_direct_swift || !prod_dirs.is_empty() {
+        let excludes = test_dirs.iter().map(|(_, p)| p.clone()).collect();
+        targets.push(SwiftTarget {
+            name: project_name.to_owned(),
+            dir: root.to_path_buf(),
+            is_test: false,
+            infer_tests_from_names: true,
+            excludes,
+            sources: Vec::new(),
+        });
+    }
+    for (name, dir) in test_dirs {
+        targets.push(SwiftTarget {
+            name,
+            dir,
+            is_test: true,
+            infer_tests_from_names: true,
+            excludes: Vec::new(),
+            sources: Vec::new(),
+        });
+    }
+    targets
+}
+
+fn dir_has_swift_files(dir: &Path) -> bool {
+    let mut builder = WalkBuilder::new(dir);
+    builder
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(false);
+    builder.filter_entry(|entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+            let name = entry.file_name().to_str().unwrap_or_default();
+            return !should_skip_dir(name);
+        }
+        true
+    });
+    builder.build().flatten().any(|entry| {
+        entry.path().is_file() && entry.file_name().to_str().is_some_and(is_source_file)
+    })
 }
 
 /// Targets declared in `Package.swift`, falling back to SPM's default
@@ -134,6 +220,7 @@ fn spm_targets(root: &Path, manifest: &Path) -> Result<Vec<SwiftTarget>, Error> 
                 name: raw.name,
                 dir,
                 is_test: raw.is_test,
+                infer_tests_from_names: false,
                 excludes,
                 sources,
             });
@@ -200,6 +287,7 @@ fn default_spm_targets(root: &Path, package_name: Option<&str>) -> Vec<SwiftTarg
                 name,
                 dir: base,
                 is_test,
+                infer_tests_from_names: false,
                 excludes: Vec::new(),
                 sources: Vec::new(),
             });
@@ -209,6 +297,7 @@ fn default_spm_targets(root: &Path, package_name: Option<&str>) -> Vec<SwiftTarg
                     name,
                     dir,
                     is_test,
+                    infer_tests_from_names: false,
                     excludes: Vec::new(),
                     sources: Vec::new(),
                 });
@@ -248,10 +337,37 @@ fn parse_package_manifest(source: &str) -> ParsedManifest {
         package_name: None,
         targets: Vec::new(),
     };
+    let mut seen_targets = HashSet::new();
     let mut stack = vec![tree.root_node()];
     while let Some(node) = stack.pop() {
-        if node.kind() == "call_expression" {
-            inspect_manifest_call(node, source, &mut parsed);
+        // Never treat target-dependency references (`dependencies: [.target(name: "Core")]`)
+        // or other non-target arguments as target declarations.
+        if node.kind() == "value_argument"
+            && let Some(label) = arg_label(node, source)
+            && matches!(
+                label,
+                "dependencies"
+                    | "products"
+                    | "platforms"
+                    | "resources"
+                    | "plugins"
+                    | "swiftSettings"
+                    | "cSettings"
+                    | "cxxSettings"
+                    | "linkerSettings"
+            )
+        {
+            continue;
+        }
+        // Skip `let deps: [Target.Dependency] = [.target(name: "Core")]`.
+        if node.kind() == "property_declaration" && has_dependency_type_annotation(node, source) {
+            continue;
+        }
+        if node.kind() == "call_expression"
+            && inspect_manifest_call(node, source, &mut parsed, &mut seen_targets)
+        {
+            // Do not descend into a target declaration's arguments (`dependencies:`, etc.).
+            continue;
         }
         let mut cursor = node.walk();
         let mut children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
@@ -261,22 +377,48 @@ fn parse_package_manifest(source: &str) -> ParsedManifest {
     parsed
 }
 
-fn inspect_manifest_call(node: Node<'_>, source: &str, parsed: &mut ParsedManifest) {
+fn has_dependency_type_annotation(prop: Node<'_>, source: &str) -> bool {
+    let mut cursor = prop.walk();
+    prop.named_children(&mut cursor).any(|child| {
+        child.kind() == "type_annotation"
+            && source
+                .get(child.byte_range())
+                .is_some_and(|text| text.contains("Dependency"))
+    })
+}
+
+/// Inspect a `call_expression` in `Package.swift`. Returns `true` when the call
+/// is a target declaration whose argument subtree should not be descended into.
+fn inspect_manifest_call(
+    node: Node<'_>,
+    source: &str,
+    parsed: &mut ParsedManifest,
+    seen_targets: &mut HashSet<String>,
+) -> bool {
     let Some(callee) = manifest_callee_name(node, source) else {
-        return;
+        return false;
     };
     if callee == "Package" && parsed.package_name.is_none() {
         parsed.package_name = find_string_arg(node, source, "name");
-        return;
+        return false;
+    }
+    if matches!(callee, "plugin" | "binaryTarget" | "systemLibrary") {
+        return true;
     }
     let is_test = match callee {
         "target" | "executableTarget" | "macro" => false,
         "testTarget" => true,
-        _ => return,
+        _ => return false,
     };
+    if is_dependency_target_call(node, source) {
+        return true;
+    }
     let Some(name) = find_string_arg(node, source, "name") else {
-        return;
+        return true;
     };
+    if !seen_targets.insert(name.clone()) {
+        return true;
+    }
     let path = find_string_arg(node, source, "path");
     let excludes = find_string_array_arg(node, source, "exclude");
     let sources = find_string_array_arg(node, source, "sources");
@@ -287,6 +429,18 @@ fn inspect_manifest_call(node: Node<'_>, source: &str, parsed: &mut ParsedManife
         excludes,
         sources,
     });
+    true
+}
+
+fn is_dependency_target_call(call: Node<'_>, source: &str) -> bool {
+    let mut cursor = call.walk();
+    let Some(callee) = call.named_children(&mut cursor).next() else {
+        return false;
+    };
+    callee.kind() == "navigation_expression"
+        && source
+            .get(callee.byte_range())
+            .is_some_and(|text| text.contains("Dependency"))
 }
 
 fn manifest_callee_name<'s>(call: Node<'_>, source: &'s str) -> Option<&'s str> {
@@ -403,7 +557,7 @@ fn add_target(
                 if let std::path::Component::Normal(segment) = component
                     && let Some(name) = segment.to_str()
                 {
-                    if is_test_directory_name(name) {
+                    if target.infer_tests_from_names && is_test_directory_name(name) {
                         dir_is_test = true;
                     }
                     module = layout.tree.child_with_lang(
@@ -423,7 +577,8 @@ fn add_target(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        let is_test = dir_is_test || is_test_file_name(file_name);
+        let is_test =
+            dir_is_test || (target.infer_tests_from_names && is_test_file_name(file_name));
 
         layout.file_to_module.insert(rel_path.clone(), module);
         layout.files.push(DiscoveredFile {
@@ -600,13 +755,132 @@ let package = Package(
             ["MyApp/Model/User.swift", "MyAppTests/UserTests.swift"]
         );
         assert!(layout.package_names.contains_key("MyApp"));
+        assert!(layout.package_names.contains_key("MyAppTests"));
         let user_mod = layout.file_to_module["MyApp/Model/User.swift"];
-        assert_eq!(layout.tree.display(user_mod), "MyApp/MyApp/Model");
+        assert_eq!(layout.tree.display(user_mod), "MyApp/Model");
         let test_file = layout
             .files
             .iter()
             .find(|f| f.rel_path == "MyAppTests/UserTests.swift")
             .unwrap();
         assert!(test_file.is_test);
+    }
+
+    #[test]
+    fn ignores_target_references_in_dependencies_and_deduplicates_targets() {
+        let temp = TempWorkspace::new("swift-spm-deps");
+        let root = temp.path();
+        write(
+            root,
+            "Package.swift",
+            r#"
+// swift-tools-version: 5.9
+import PackageDescription
+
+let sharedDeps: [Target.Dependency] = [.target(name: "Core")]
+
+let package = Package(
+    name: "Shop",
+    targets: [
+        .target(
+            name: "App",
+            dependencies: [
+                .target(name: "Core"),
+                .product(name: "Logging", package: "swift-log"),
+            ]
+        ),
+        .target(name: "Core", exclude: ["Generated"]),
+        .testTarget(name: "ShopTests", dependencies: [.target(name: "Core"), .target(name: "App")]),
+    ]
+)
+"#,
+        );
+        write(root, "Sources/Core/Queue.swift", "public struct Queue {}\n");
+        write(
+            root,
+            "Sources/Core/Generated/Skip.swift",
+            "struct Skip {}\n",
+        );
+        write(root, "Sources/App/Main.swift", "import Core\n");
+        write(
+            root,
+            "Tests/ShopTests/QueueTests.swift",
+            "@testable import Core\n",
+        );
+
+        let mut layout = WorkspaceLayout::new(root.to_path_buf());
+        discover(root, &mut layout).expect("discover succeeds");
+
+        let rels: Vec<&str> = layout.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(
+            rels,
+            [
+                "Sources/App/Main.swift",
+                "Sources/Core/Queue.swift",
+                "Tests/ShopTests/QueueTests.swift",
+            ]
+        );
+    }
+
+    #[test]
+    fn spm_production_targets_do_not_treat_test_named_files_as_tests() {
+        let temp = TempWorkspace::new("swift-spm-test-names");
+        let root = temp.path();
+        write(
+            root,
+            "Package.swift",
+            r#"
+import PackageDescription
+let package = Package(
+    name: "Prod",
+    targets: [
+        .target(name: "Core"),
+        .testTarget(name: "CoreTests", dependencies: ["Core"]),
+    ]
+)
+"#,
+        );
+        write(
+            root,
+            "Sources/Core/ABTest.swift",
+            "public struct ABTest {}\n",
+        );
+        write(
+            root,
+            "Sources/Core/OpenAPISpec.swift",
+            "public struct OpenAPISpec {}\n",
+        );
+        write(
+            root,
+            "Sources/Core/LoadTests/Runner.swift",
+            "public struct Runner {}\n",
+        );
+        write(root, "Tests/CoreTests/Helpers.swift", "struct Fixture {}\n");
+
+        let mut layout = WorkspaceLayout::new(root.to_path_buf());
+        discover(root, &mut layout).expect("discover succeeds");
+
+        for rel in [
+            "Sources/Core/ABTest.swift",
+            "Sources/Core/OpenAPISpec.swift",
+            "Sources/Core/LoadTests/Runner.swift",
+        ] {
+            let file = layout
+                .files
+                .iter()
+                .find(|f| f.rel_path == rel)
+                .unwrap_or_else(|| panic!("missing {rel}"));
+            assert!(!file.is_test, "{rel} in SPM `.target` must not be test");
+            assert!(
+                !layout.tree.is_test(file.module_id),
+                "{rel}'s module must not be marked test"
+            );
+        }
+        let test_helper = layout
+            .files
+            .iter()
+            .find(|f| f.rel_path == "Tests/CoreTests/Helpers.swift")
+            .unwrap();
+        assert!(test_helper.is_test);
     }
 }

@@ -1261,8 +1261,8 @@ fn xcode_project_fallback_lints_swift_directories_end_to_end() {
     assert_eq!(
         keys(&dir),
         [
-            "module-cycle Demo/Demo/Alpha,Demo/Demo/Beta",
-            "tangle Demo/Demo/Alpha/Alpha,Demo/Demo/Beta/Beta",
+            "module-cycle Demo/Alpha,Demo/Beta",
+            "tangle Demo/Alpha/Alpha,Demo/Beta/Beta",
         ]
     );
 }

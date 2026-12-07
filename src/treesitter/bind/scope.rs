@@ -376,7 +376,7 @@ impl Binder {
             .unwrap_or_else(|| self.tree.root())
     }
 
-    fn member_any(&self, entry: usize, name: &str) -> Option<usize> {
+    pub(super) fn member_any(&self, entry: usize, name: &str) -> Option<usize> {
         let current = &self.entries[entry];
         if current.is_module() {
             let module = current.module?;
@@ -400,6 +400,35 @@ impl Binder {
         find(&self.type_variants)
             .or_else(|| find(&self.type_methods))
             .or_else(|| find(&self.type_fields))
+    }
+
+    /// Resolve a Swift nested type or static constant starting from `start_ty`
+    /// (or any enclosing `DefKind::Type`), walking remaining path segments.
+    pub(super) fn resolve_nested_from(
+        &self,
+        start_ty: usize,
+        segments: &[String],
+    ) -> Option<usize> {
+        let (first, rest) = segments.split_first()?;
+        let mut enclosing = Some(start_ty);
+        let mut hit = None;
+        for _ in 0..16 {
+            let Some(ty) = enclosing else { break };
+            if let Some(&member) = self.type_methods.get(&ty).and_then(|m| m.get(first))
+                && matches!(self.entries[member].kind, DefKind::Type | DefKind::Constant)
+            {
+                hit = Some(member);
+                break;
+            }
+            enclosing = self.entries[ty]
+                .parent
+                .filter(|&parent| self.entries[parent].kind == DefKind::Type);
+        }
+        let mut current = hit?;
+        for segment in rest {
+            current = self.member_any(current, segment)?;
+        }
+        Some(current)
     }
 
     /// A member named through a module imported whole or a module's path.

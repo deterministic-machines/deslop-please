@@ -38,6 +38,7 @@ pub(super) struct Code<'w> {
 /// and through something other than the receiver.
 pub(super) struct Unresolved<'w> {
     pub from: NodeId,
+    pub file: Option<FileId>,
     /// The type the code that holds it is part of.
     pub holder_type: Option<ItemId>,
     pub member: &'w str,
@@ -238,6 +239,7 @@ impl<'w> Code<'w> {
             let queried = |ty: &'w Type| {
                 lang::queried_members(ty).map(move |member| Unresolved {
                     from: place.from,
+                    file: place.file,
                     holder_type,
                     member,
                     is_call: false,
@@ -261,6 +263,7 @@ impl<'w> Code<'w> {
                     if receiver != Receiver::SelfValue && (is_call || receiver != Receiver::Path) {
                         found.push(Unresolved {
                             from: place.from,
+                            file: place.file,
                             holder_type,
                             member: node.name(),
                             is_call,
