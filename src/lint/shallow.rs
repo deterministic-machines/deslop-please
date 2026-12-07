@@ -31,7 +31,7 @@ const BREAK_EVEN: usize = 1;
 
 pub fn check(program: &Program, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnostic> {
     let tree = &program.tree;
-    let judged = judged(tree);
+    let judged = judged(program);
     let home =
         |item: ItemId| graph.thing_of[item.index()].map(|thing| graph.things[thing.index()].home);
     let working = |item: ItemId| {
@@ -179,24 +179,40 @@ fn too_long(lists: &[(String, Vec<String>)]) -> (Vec<String>, Vec<(String, usize
     (notes, long)
 }
 
-/// Every crate, and every non-test module with child modules.
-fn judged(tree: &Tree) -> BTreeSet<NodeId> {
-    let mut parents = BTreeSet::new();
+/// Every crate, and every non-test module with child modules. One that
+/// holds nothing but a single child that is judged shows what the child
+/// shows, as `com` and `example` do around `com.example.queue`, and is
+/// judged as it.
+fn judged(program: &Program) -> BTreeSet<NodeId> {
+    let tree = &program.tree;
+    let mut children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
     for id in tree.ids() {
         if let Some(parent) = tree.parent(id).filter(|_| !tree.is_test(id)) {
-            parents.insert(parent);
+            children.entry(parent).or_default().push(id);
         }
     }
-    tree.ids()
+    let judged: BTreeSet<NodeId> = tree
+        .ids()
         .filter(|&id| {
             !tree.is_test(id)
                 && match tree.node(id).kind {
                     NodeKind::Package => true,
-                    NodeKind::Module => parents.contains(&id),
+                    NodeKind::Module => children.contains_key(&id),
                     NodeKind::Workspace => false,
                 }
         })
-        .collect()
+        .collect();
+    let holders: BTreeSet<NodeId> = program
+        .items
+        .iter()
+        .filter(|item| item.kind != ItemKind::Module)
+        .map(|item| item.owner)
+        .collect();
+    let passes_on = |id: &NodeId| {
+        !holders.contains(id)
+            && matches!(children.get(id).map(Vec::as_slice), Some([only]) if judged.contains(only))
+    };
+    judged.iter().copied().filter(|id| !passes_on(id)).collect()
 }
 
 /// `node`, then the modules around it, up to its crate.
@@ -309,6 +325,27 @@ mod tests {
         );
         assert_eq!(keys(&store(8, 9)), Vec::<String>::new());
         assert_eq!(keys(&store(7, 0)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_module_that_holds_only_one_judged_module_is_judged_as_it() {
+        let mut sample = Sample::new();
+        let (store, app) = (sample.module("com::example::store"), sample.module("app"));
+        sample.module("com::example::store::table");
+        let ty = sample.item(store, "Store", ItemKind::Type);
+        let run = sample.item(app, "run", ItemKind::Function);
+        for i in 0..8 {
+            let method = sample.member(ty, store, &format!("Store::m{i}"), ItemKind::Function);
+            sample.refer(run, method);
+        }
+        assert_eq!(keys(&sample), ["p::com::example::store"]);
+        let com = sample.module("com");
+        sample.item(com, "Shared", ItemKind::Type);
+        assert_eq!(
+            keys(&sample),
+            ["p::com", "p::com::example::store"],
+            "`com` holds a type of its own"
+        );
     }
 
     #[test]

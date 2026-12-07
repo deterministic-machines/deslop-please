@@ -142,7 +142,7 @@ fn accessor(program: &Program, code: &Code<'_>, item: ItemId, body: &Body<'_>) -
                     part.form,
                     Some(Form::Reference | Form::MutableReference | Form::Pointer | Form::Lifetime)
                 ) || types.lends(lang::last(&part.name)).is_some()
-                    || shares(code, part, lang::shape(part).as_ref())
+                    || shares(code, types, part, lang::shape(part).as_ref())
             })
         });
 
@@ -165,7 +165,7 @@ fn accessor(program: &Program, code: &Code<'_>, item: ItemId, body: &Body<'_>) -
             && !copies_out
             && (op.lent
                 || (op.shared_borrow && !code.field_copies(program, field, Access::SharedBorrow))
-                || ty.is_some_and(|ty| shares(code, ty, shape.as_ref())));
+                || ty.is_some_and(|ty| shares(code, types, ty, shape.as_ref())));
         if lends {
             if !lent.contains(&field) {
                 lent.push(field);
@@ -183,7 +183,7 @@ fn accessor(program: &Program, code: &Code<'_>, item: ItemId, body: &Body<'_>) -
 }
 
 /// Whether copying a value still shares what it holds.
-fn shares(code: &Code<'_>, ty: &Type, shape: Option<&Shape>) -> bool {
+fn shares(code: &Code<'_>, types: &Types, ty: &Type, shape: Option<&Shape>) -> bool {
     let mut inner = ty;
     while (inner.form == Some(Form::Optional)
         || (inner.symbol.is_none() && inner.name == "Optional" && inner.args.len() == 1))
@@ -195,7 +195,7 @@ fn shares(code: &Code<'_>, ty: &Type, shape: Option<&Shape>) -> bool {
         .index
         .item(inner.symbol.as_deref())
         .and_then(|item| code.index.def(item).instances);
-    lang::is_reference_field(ty, shape, instances)
+    lang::is_reference_field(ty, shape, instances, types)
 }
 
 /// Whether the signature writes the field type or what it hands out.
@@ -281,7 +281,7 @@ pub(super) fn relax(program: &mut Program, code: &Code<'_>, accesses: &[Access])
                 lent,
                 to_read: true,
                 ..
-            }) if !lent.is_empty() => Some(code.fields_copy(lent, *access)),
+            }) if !lent.is_empty() => Some(code.fields_copy(program, lent, *access)),
             _ => None,
         };
         if let Some(copies) = copies {

@@ -91,6 +91,37 @@ const TYPESCRIPT: &[(&str, Clock)] = &[
     ("@sinonjs/fake-timers.install", Fake),
 ];
 
+/// The JVM's clocks and sleeps, as Java and Kotlin name them: `java.lang`
+/// needs no import, so `Thread.sleep` is written as it is. Kotlin's
+/// coroutines wait with `delay`, which `runTest` runs on virtual time.
+const JVM: &[(&str, Clock)] = &[
+    ("Thread.sleep", Real),
+    ("java.lang.Thread.sleep", Real),
+    ("System.currentTimeMillis", Real),
+    ("java.lang.System.currentTimeMillis", Real),
+    ("System.nanoTime", Real),
+    ("java.lang.System.nanoTime", Real),
+    ("java.time.Instant.now", Real),
+    ("java.time.LocalDate.now", Real),
+    ("java.time.LocalDateTime.now", Real),
+    ("java.time.LocalTime.now", Real),
+    ("java.time.OffsetDateTime.now", Real),
+    ("java.time.ZonedDateTime.now", Real),
+    ("java.time.Clock.system", Real),
+    ("java.time.Clock.systemUTC", Real),
+    ("java.time.Clock.systemDefaultZone", Real),
+    ("java.util.concurrent.TimeUnit.NANOSECONDS.sleep", Real),
+    ("java.util.concurrent.TimeUnit.MICROSECONDS.sleep", Real),
+    ("java.util.concurrent.TimeUnit.MILLISECONDS.sleep", Real),
+    ("java.util.concurrent.TimeUnit.SECONDS.sleep", Real),
+    ("java.util.concurrent.TimeUnit.MINUTES.sleep", Real),
+    ("kotlinx.coroutines.delay", Real),
+    ("kotlin.system.measureTimeMillis", Real),
+    ("kotlinx.coroutines.test.runTest", Fake),
+    ("kotlinx.coroutines.test.advanceTimeBy", Fake),
+    ("kotlinx.coroutines.test.advanceUntilIdle", Fake),
+];
+
 /// Swift standard library, Foundation, Dispatch and POSIX clocks/timers.
 const SWIFT: &[(&str, Clock)] = &[
     ("Task.sleep", Real),
@@ -123,6 +154,7 @@ fn keeping_time(language: Language) -> &'static [(&'static str, Clock)] {
         Language::Python => PYTHON,
         Language::TypeScript => TYPESCRIPT,
         Language::Swift => SWIFT,
+        Language::Java | Language::Kotlin => JVM,
     }
 }
 
@@ -213,16 +245,28 @@ fn calls<'w>(code: &Code<'w>, place: &Place<'w>) -> Vec<Found<'w>> {
             else {
                 return;
             };
-            let zero = is_callee(node, above)
-                && above
-                    .last()
-                    .and_then(|call| call.children.get(1..))
-                    .and_then(|args| match language {
-                        // Swift sleep calls take the duration first (`Task.sleep(for: .seconds(5), tolerance: .zero)`).
-                        Language::Swift => args.first(),
-                        _ => args.last(),
-                    })
-                    .is_some_and(written_zero);
+            let call_args = is_callee(node, above)
+                .then(|| above.last().and_then(|call| call.children.get(1..)))
+                .flatten();
+            // `Instant.now(clock)` / `LocalDate.now(clock)` inject a `Clock`
+            // rather than reading the system clock. Only 0-arg `now()` or
+            // `now(ZoneId/ZoneOffset)` reads the real clock.
+            if matches!(language, Language::Java | Language::Kotlin)
+                && call.starts_with("java.time.")
+                && call.ends_with(".now")
+                && let Some(args) = call_args
+                && !args.is_empty()
+                && (call == "java.time.Instant.now" || !args.iter().any(zone_argument))
+            {
+                return;
+            }
+            let zero = call_args
+                .and_then(|args| match language {
+                    // Swift sleep calls take the duration first (`Task.sleep(for: .seconds(5), tolerance: .zero)`).
+                    Language::Swift => args.first(),
+                    _ => args.last(),
+                })
+                .is_some_and(written_zero);
             found.push(Found {
                 call,
                 clock,
@@ -283,6 +327,31 @@ fn starts_paused(annotation: &Node) -> bool {
     test && annotation.kind == Kind::Call
         && arguments.iter().any(|argument| {
             argument.name().split_whitespace().collect::<String>() == "start_paused=true"
+        })
+}
+
+/// Whether a JVM `java.time.*.now(arg)` argument is obviously a `ZoneId` or
+/// `ZoneOffset` (which still reads the real clock) rather than an injected
+/// `Clock`.
+fn zone_argument(node: &Node) -> bool {
+    let target = match node.kind {
+        Kind::Call => node.children.first(),
+        _ => Some(node),
+    };
+    let Some(target) = target else { return false };
+    if let Some(symbol) = target.symbol.as_deref() {
+        let mut iter = parts(symbol);
+        if iter.any(|segment| matches!(segment, "ZoneId" | "ZoneOffset")) {
+            return true;
+        }
+    }
+    matches!(target.name(), "ZoneId" | "ZoneOffset")
+        || target.children.first().is_some_and(|base| {
+            matches!(base.name(), "ZoneId" | "ZoneOffset")
+                || base
+                    .symbol
+                    .as_deref()
+                    .is_some_and(|s| parts(s).any(|seg| matches!(seg, "ZoneId" | "ZoneOffset")))
         })
 }
 

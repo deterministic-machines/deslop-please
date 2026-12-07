@@ -177,7 +177,9 @@ mod tests {
 
         fn display(&self, resolved: &ResolvedImport) -> String {
             match resolved {
-                ResolvedImport::Module { module, .. } => self.layout.tree.display(*module),
+                ResolvedImport::Module { module, .. } | ResolvedImport::Member { module, .. } => {
+                    self.layout.tree.display(*module)
+                }
             }
         }
     }

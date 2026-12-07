@@ -1,5 +1,6 @@
 //! Names that affect how Python code is read.
 
+use super::Types;
 use crate::analysis::access::Methods;
 
 /// Methods of Python's collections that change what they are called on.
@@ -32,3 +33,13 @@ pub(super) const METHODS: Methods = Methods {
     mutates: &MUTATING,
     ..Methods::EMPTY
 };
+
+pub(super) const TYPES: Types = Types {
+    plain: &PLAIN,
+    scalars: &SCALARS,
+    ..Types::EMPTY
+};
+
+const SCALARS: [&str; 6] = ["bool", "int", "float", "complex", "str", "bytes"];
+
+const PLAIN: [&str; 3] = ["None", "Decimal", "Path"];

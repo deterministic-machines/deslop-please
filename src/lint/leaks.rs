@@ -26,21 +26,28 @@ use crate::analysis::{ItemId, ItemKind, NodeId, Program};
 use crate::graph::{Graph, ThingId, Use};
 
 pub fn check(program: &Program, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnostic> {
-    let mut fields: BTreeMap<ThingId, Vec<ItemId>> = BTreeMap::new();
+    // The fields of each type, with the thing the type is part of: a type
+    // nested in another keeps its own fields, and the code of the type
+    // around it is inside.
+    let mut fields: BTreeMap<ItemId, (ThingId, Vec<ItemId>)> = BTreeMap::new();
     for (index, item) in program.items.iter().enumerate() {
-        let of_struct = item
+        let owner = item
             .parent
-            .is_some_and(|parent| program.items[parent.index()].kind == ItemKind::Type);
+            .filter(|parent| program.items[parent.index()].kind == ItemKind::Type);
         if item.kind == ItemKind::Field
-            && of_struct
             && !item.holds_nothing
+            && let Some(owner) = owner
             && let Some(thing) = graph.thing_of[index]
         {
-            fields.entry(thing).or_default().push(ItemId::new(index));
+            fields
+                .entry(owner)
+                .or_insert_with(|| (thing, Vec::new()))
+                .1
+                .push(ItemId::new(index));
         }
     }
     let mut outside: HashMap<ItemId, Vec<&Use>> = HashMap::new();
-    let mut working: HashSet<ThingId> = HashSet::new();
+    let mut working: HashSet<ItemId> = HashSet::new();
     for usage in &graph.uses {
         let field = &program.items[usage.item.index()];
         let Some(owner) =
@@ -56,16 +63,21 @@ pub fn check(program: &Program, graph: &Graph, scope: Option<NodeId>) -> Vec<Dia
         });
         if !insider {
             outside.entry(usage.item).or_default().push(usage);
-        } else if usage.user == Some(owner) && works(program, usage) {
-            working.insert(owner);
+        } else if usage.user == Some(owner)
+            && works(program, usage)
+            && let Some(declaring_type) = field
+                .parent
+                .filter(|parent| program.items[parent.index()].kind == ItemKind::Type)
+        {
+            working.insert(declaring_type);
         }
     }
     let mut diagnostics = Vec::new();
-    for (thing, fields) in fields {
+    for (owner_type, (thing, fields)) in fields {
         let kept = fields
             .iter()
             .any(|field| !program.items[field.index()].may_escape && !outside.contains_key(field));
-        if !kept || !working.contains(&thing) {
+        if !kept || !working.contains(&owner_type) {
             continue;
         }
         for &field in &fields {
@@ -90,7 +102,9 @@ pub fn check(program: &Program, graph: &Graph, scope: Option<NodeId>) -> Vec<Dia
                 });
             if concerned {
                 let others = others(program, field, &fields, &outside);
-                diagnostics.push(diagnostic(program, graph, thing, field, &uses, others));
+                diagnostics.push(diagnostic(
+                    program, graph, owner_type, thing, field, &uses, others,
+                ));
             }
         }
     }
@@ -146,6 +160,7 @@ fn bare_name(program: &Program, field: ItemId) -> String {
 fn diagnostic(
     program: &Program,
     graph: &Graph,
+    owner_type: ItemId,
     thing: ThingId,
     field: ItemId,
     uses: &[&Use],
@@ -180,7 +195,7 @@ fn diagnostic(
         sites.entry(at).or_insert(format!("`{user}`{through}"));
     }
     let owner = &graph.things[thing.index()];
-    let type_name = without_generics(&program.items[owner.item.index()].name);
+    let type_name = without_generics(&program.items[owner_type.index()].name);
     let field_name = &program.items[field.index()].name;
     let mut notes: Vec<String> = sites
         .iter()

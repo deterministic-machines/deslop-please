@@ -42,6 +42,7 @@ pub fn bind(
     binder.add_declarations(&files);
     binder.resolve_imports(&files, frontends);
     binder.bind_types(&files);
+    binder.bind_jvm(&files);
     binder.name_symbols(&files);
     for (index, file) in files.iter_mut().enumerate() {
         binder.bind_file(index, file);
@@ -128,6 +129,17 @@ struct Binder {
     return_types: HashMap<usize, usize>,
     /// What each element of the tuple a function returns is.
     return_tuple_types: HashMap<usize, Vec<Option<usize>>>,
+    /// Kotlin's extensions: each extension function/property mapped to the
+    /// workspace type it extends.
+    extensions: HashMap<usize, usize>,
+    /// Kotlin extensions declared in each module, indexed by their short name
+    /// so overloaded extensions for different receiver types stay distinct.
+    module_extensions: HashMap<NodeId, HashMap<String, Vec<env::Extension>>>,
+    /// The workspace types a Java or Kotlin type extends and implements,
+    /// whose members it has too.
+    supertypes: HashMap<usize, Vec<usize>>,
+    /// Imports of members of classes, until types know their members.
+    member_imports: Vec<scope::MemberImport>,
     package_names: HashMap<String, NodeId>,
     /// Every symbol of the workspace.
     symbols: HashSet<String>,
@@ -158,6 +170,10 @@ impl Binder {
             self_types: HashMap::new(),
             return_types: HashMap::new(),
             return_tuple_types: HashMap::new(),
+            extensions: HashMap::new(),
+            module_extensions: HashMap::new(),
+            supertypes: HashMap::new(),
+            member_imports: Vec::new(),
             symbols: HashSet::new(),
         }
     }

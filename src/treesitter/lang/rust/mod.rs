@@ -195,7 +195,10 @@ mod tests {
             item_name,
             is_glob,
             ..
-        } = resolved;
+        } = resolved
+        else {
+            panic!("an import of a module: {resolved:?}");
+        };
         assert_eq!(layout.tree.display(module), "lib::queue");
         assert_eq!(item_name.as_deref(), Some("RunQueue"));
         assert!(!is_glob);
@@ -293,8 +296,17 @@ mod fixture_tests {
 
     #[test]
     fn the_gated_fixture_honours_the_target_and_features() {
+        // `console` is built for aarch64 and Windows: a Linux x86-64 target
+        // leaves it out on any host.
+        let linux = || {
+            let mut configuration = Configuration::default();
+            configuration
+                .target("x86_64-unknown-linux-gnu")
+                .expect("a target triple");
+            configuration
+        };
         let fixtures = fixtures();
-        let default = discover(&fixtures.join("gated"), &Configuration::default());
+        let default = discover(&fixtures.join("gated"), &linux());
         assert_eq!(
             modules(&default),
             [
@@ -303,7 +315,7 @@ mod fixture_tests {
                 "gated::metrics::sink",
             ]
         );
-        let mut all = Configuration::default();
+        let mut all = linux();
         all.all_features();
         let with_all = discover(&fixtures.join("gated"), &all);
         assert_eq!(
@@ -317,7 +329,7 @@ mod fixture_tests {
                 "gated::metrics::sink",
             ]
         );
-        let mut export = Configuration::default();
+        let mut export = linux();
         export.features("export");
         export.no_default_features();
         let with_export = discover(&fixtures.join("gated"), &export);

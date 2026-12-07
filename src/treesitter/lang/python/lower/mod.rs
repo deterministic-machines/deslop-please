@@ -253,6 +253,7 @@ impl<'s> Lowerer<'s> {
             trait_impl: false,
             def,
             bindings: Vec::new(),
+            supertypes: Vec::new(),
         });
         self.out.decls.len() - 1
     }
@@ -524,6 +525,7 @@ impl<'s> Lowerer<'s> {
             trait_impl: false,
             def: ir::Def::new(String::new(), DefKind::Field, name),
             bindings: Vec::new(),
+            supertypes: Vec::new(),
         });
         let def = &mut self.out.decls[index].def;
         def.file = Some(self.out.path.clone());

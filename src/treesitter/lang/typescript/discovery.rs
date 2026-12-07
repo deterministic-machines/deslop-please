@@ -10,7 +10,7 @@ use super::is_source_file;
 use crate::Error;
 use crate::tree::{NodeId, NodeKind};
 use crate::treesitter::lang::{
-    DiscoveredFile, Language, WorkspaceLayout, matches_any_exclude, matches_any_glob,
+    DiscoveredFile, Language, WorkspaceLayout, matches_any_exclude, matches_any_glob, relative_path,
 };
 
 /// Directories never descended into, whatever `.gitignore` says.
@@ -356,21 +356,6 @@ fn is_skipped_directory(path: &Path) -> bool {
         .is_some_and(|name| SKIP_DIRECTORIES.contains(&name))
 }
 
-/// A path relative to `base`, `/`-separated, with `.` components removed.
-fn relative_path(base: &Path, path: &Path) -> String {
-    let Ok(relative) = path.strip_prefix(base) else {
-        return String::new();
-    };
-    let mut parts = Vec::new();
-    for component in relative.components() {
-        match component {
-            std::path::Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
-            std::path::Component::CurDir => {}
-            _ => return String::new(),
-        }
-    }
-    parts.join("/")
-}
 #[cfg(test)]
 mod tests {
     use std::fs;

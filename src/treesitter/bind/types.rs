@@ -39,6 +39,64 @@ pub(super) fn written(language: Language, ty: &ir::Type) -> Option<Written> {
         Language::TypeScript => typescript_written(ty),
         Language::Rust => rust_written(ty),
         Language::Swift => swift_written(ty),
+        Language::Java | Language::Kotlin => jvm_written(ty),
+    }
+}
+
+/// The JVM's collections that hold values of one type, as Java and Kotlin
+/// name them: a local of one reaches what it holds, as one of a `List` does.
+const JVM_SEQUENCES: [&str; 18] = [
+    "ArrayList",
+    "LinkedList",
+    "Collection",
+    "MutableList",
+    "MutableCollection",
+    "MutableIterable",
+    "Iterator",
+    "ListIterator",
+    "Deque",
+    "ArrayDeque",
+    "HashSet",
+    "LinkedHashSet",
+    "TreeSet",
+    "SortedSet",
+    "MutableSet",
+    "Stream",
+    "AtomicReference",
+    "CopyOnWriteArrayList",
+];
+
+/// The holders of `HOLDERS` that Java and Kotlin have.
+const JVM_HOLDERS: [&str; 9] = [
+    "Optional", "List", "Set", "Map", "HashMap", "Iterable", "Sequence", "Array", "Result",
+];
+
+/// A Java or Kotlin type: an array as `Array`, a nullable type or a
+/// wildcard as what it may hold, and a collection of one type as a `List`.
+/// A function type gives lookup no declaration to start from.
+fn jvm_written(ty: &ir::Type) -> Option<Written> {
+    let first = || ty.args.first().and_then(jvm_written);
+    match ty.name.as_str() {
+        "?" | "|" | "&" => first(),
+        "[]" => Some(Written::named(vec!["Array".to_owned()], vec![first()?])),
+        "fn" | "*" | "" => None,
+        name if name.contains(['(', ')', '<', '>', '[', ' ']) => None,
+        name => {
+            let args: Vec<Written> = ty.args.iter().filter_map(jvm_written).collect();
+            let last = name.rsplit('.').next().unwrap_or(name);
+            let path = if args.len() == 1 && JVM_SEQUENCES.contains(&last) {
+                vec!["List".to_owned()]
+            } else {
+                name.split('.').map(str::to_owned).collect()
+            };
+            // The holders of other languages, `Box` or `Cell`, are classes
+            // of the workspace here: without arguments nothing sees through.
+            let foreign = HOLDERS.contains(&last) && !JVM_HOLDERS.contains(&last);
+            Some(Written::named(
+                path,
+                if foreign { Vec::new() } else { args },
+            ))
+        }
     }
 }
 
@@ -407,11 +465,14 @@ impl Binder {
                     DefKind::Type => {
                         self.entries[entry].parent = Some(parent);
                         // A field or a variant is named under its type: `RunQueue::items`.
-                        // In Swift, members (including nested types, methods, and static
-                        // constants) are named under their enclosing type (`Outer::Inner`,
-                        // `Queue::push`) whether declared in the type body or an `extension`.
+                        // In Java, Kotlin and Swift, every member of a type (methods,
+                        // nested types, constants) is named under it too.
+                        let member_scoped = matches!(
+                            file.language,
+                            Language::Swift | Language::Java | Language::Kotlin
+                        );
                         if matches!(decl.def.kind, DefKind::Field | DefKind::Variant)
-                            || file.language == Language::Swift
+                            || member_scoped
                         {
                             let type_name = self.entries[parent].name.clone();
                             self.entries[entry].name = format!("{type_name}::{}", decl.name);
@@ -426,6 +487,7 @@ impl Binder {
                 }
             }
         }
+        self.bind_member_imports();
         for (index, file) in files.iter().enumerate() {
             for (at, decl) in file.decls.iter().enumerate() {
                 let entry = self.files[index].decls[at];
@@ -508,7 +570,7 @@ impl Binder {
     /// Resolve `ty` directly without peeling holder wrappers (`Option<T>`,
     /// `Array<T>`), used for `impl` / `extension` targets so `extension [Item]`
     /// does not attach to `Item`.
-    fn resolve_written_direct(
+    pub(super) fn resolve_written_direct(
         &self,
         module: NodeId,
         ty: &Written,

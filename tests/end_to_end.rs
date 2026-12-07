@@ -1,5 +1,5 @@
 //! End-to-end tests of `deslop-please` on small workspaces across Rust,
-//! TypeScript/JavaScript, Go, Python, and Swift.
+//! TypeScript/JavaScript, Go, Python, Swift, Java and Kotlin.
 //!
 //! A fixture family is a base workspace in `tests/fixtures/<family>` and its
 //! variants in `tests/variants/<family>/<variant>`, each holding only the files
@@ -986,6 +986,73 @@ fn a_python_workspace_reports_its_cycle_tangle_property_leak_and_skips_test_file
 }
 
 #[test]
+fn a_java_and_kotlin_build_is_one_workspace_whose_languages_use_each_other() {
+    let cycle = "module-cycle demo.com.example.a,demo.com.example.b";
+    let tangle = "tangle demo.com.example.a.Alpha,demo.com.example.b.Beta";
+    let leak = "field-leak demo.com.example.queue.Queue::items";
+    let kotlin_clock = "time-in-test demo.com.example.app.AppTest::clearsTheQueue";
+    let java_clock = "time-in-test demo.com.example.queue.QueueTest::fillsUp";
+    let workspace = workspace("jvm", None, "jvm");
+    let result = run(&workspace, &[]);
+    assert_eq!(result.code, Some(1));
+    // A Kotlin class and a Java class import each other.
+    assert!(result.stdout.contains(
+        "error[module-cycle]: 2 modules in `demo.com.example` use each other in a circle"
+    ));
+    // Kotlin code writes the list a Java getter hands out.
+    assert!(result.stdout.contains(
+        "error[field-leak]: `Queue::items` is known outside `Queue`: 1 place in 1 module"
+    ));
+    assert!(result.stdout.contains(
+        "    demo.com.example.queue.Queue\n\
+         \x20     items ◀━━━ 1  demo.com.example.app\n\
+         \x20     kept: limit\n"
+    ));
+    // The tests write it too, but test code never counts.
+    assert!(!result.stdout.contains("AppTest.kt:8"), "{}", result.stdout);
+    assert!(
+        !result.stdout.contains("QueueTest.java:7"),
+        "{}",
+        result.stdout
+    );
+    let mut all = vec![leak, cycle, tangle, kotlin_clock, java_clock];
+    all.sort_unstable();
+    assert_eq!(keys(&workspace), all);
+    assert_eq!(
+        configured_keys(&workspace, &["--lang", "java"]),
+        [java_clock]
+    );
+    assert_eq!(
+        configured_keys(&workspace, &["--lang", "kt"]),
+        [kotlin_clock]
+    );
+}
+
+#[test]
+fn an_expression_nested_thousands_deep_is_read_to_its_end() {
+    let workspace = workspace("jvm", None, "jvm_deep");
+    // A thread's own stack ends about a thousand levels down.
+    let terms = vec!["1"; 5_000].join(" + ");
+    let java = workspace.join("src/main/java/com/example/b/Deep.java");
+    std::fs::write(
+        &java,
+        format!(
+            "package com.example.b;\n\nclass Deep {{\n    int sum() {{ return {terms}; }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    let kotlin = workspace.join("src/main/kotlin/com/example/a/Deep.kt");
+    std::fs::write(
+        &kotlin,
+        format!("package com.example.a\n\nfun sum(): Int = {terms}\n"),
+    )
+    .unwrap();
+    let result = run(&workspace, &[]);
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(result.stdout.contains("error[module-cycle]"));
+}
+
+#[test]
 fn a_member_no_one_can_place_may_be_the_field_however_it_is_reached() {
     // `RunQueue` keeps `_limit` to itself, so handing out `items` is a leak.
     let leak = "field-leak app.queue.ring.RunQueue::items";
@@ -1242,7 +1309,7 @@ fn outside_a_workspace_or_with_a_missing_language_reports_error() {
     assert!(
         outside
             .stderr
-            .contains("no Rust, TypeScript, Go, Python or Swift workspace found"),
+            .contains("no Rust, TypeScript, Go, Python, Swift, Java or Kotlin workspace found"),
         "{}",
         outside.stderr
     );
