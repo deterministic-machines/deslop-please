@@ -106,17 +106,18 @@ fn parts(name: &str) -> impl Iterator<Item = &str> {
 }
 
 /// A call of what keeps time, found in a file.
-struct Found {
+struct Found<'w> {
     call: &'static str,
     clock: Clock,
     line: u32,
     holder: Option<ItemId>,
+    callbacks: Vec<&'w Node>,
     zero: bool,
 }
 
 /// Every use of the real clock in test code.
 pub(super) fn uses(program: &Program, code: &Code<'_>) -> Vec<ClockUse> {
-    let mut by_file: Vec<(Vec<Found>, Vec<Option<ItemId>>)> = (0..program.files.len())
+    let mut by_file: Vec<(Vec<Found<'_>>, Vec<Option<ItemId>>)> = (0..program.files.len())
         .map(|_| Default::default())
         .collect();
     for place in &code.places {
@@ -134,17 +135,26 @@ pub(super) fn uses(program: &Program, code: &Code<'_>) -> Vec<ClockUse> {
     }
     let mut uses = Vec::new();
     for (index, (found, paused)) in by_file.into_iter().enumerate() {
-        let fakes: Vec<Option<ItemId>> = found
+        let fakes: Vec<_> = found
             .iter()
             .filter(|found| found.clock == Fake)
-            .map(|found| found.holder)
-            .chain(paused)
+            .map(|found| (found.holder, found.callbacks.last().copied()))
+            .chain(paused.into_iter().map(|holder| (holder, None)))
             .collect();
         for found in found {
-            let faked = fakes.iter().any(|fake| match (fake, found.holder) {
-                (None, _) => true,
-                (Some(fake), Some(holder)) => is_inside(program, holder, *fake),
-                (Some(_), None) => false,
+            let faked = fakes.iter().any(|(fake, callback)| {
+                let in_holder = match (fake, found.holder) {
+                    (None, _) => true,
+                    (Some(fake), Some(holder)) => is_inside(program, holder, *fake),
+                    (Some(_), None) => false,
+                };
+                in_holder
+                    && callback.is_none_or(|scope| {
+                        found
+                            .callbacks
+                            .iter()
+                            .any(|&inside| std::ptr::eq(scope, inside))
+                    })
             });
             if found.clock == Real && !found.zero && !faked {
                 uses.push(ClockUse {
@@ -161,7 +171,7 @@ pub(super) fn uses(program: &Program, code: &Code<'_>) -> Vec<ClockUse> {
 
 /// The calls of what keeps time written in `place`: nodes whose symbol is
 /// outside the workspace and in the table of its language.
-fn calls(code: &Code<'_>, place: &Place<'_>) -> Vec<Found> {
+fn calls<'w>(code: &Code<'w>, place: &Place<'w>) -> Vec<Found<'w>> {
     let Some(language) = place.language else {
         return Vec::new();
     };
@@ -188,11 +198,49 @@ fn calls(code: &Code<'_>, place: &Place<'_>) -> Vec<Found> {
                 clock,
                 line: node.line,
                 holder: place.holder,
+                callbacks: if language == Language::TypeScript {
+                    callbacks(above, clock)
+                } else {
+                    Vec::new()
+                },
                 zero,
             });
         });
     }
     found
+}
+
+/// JavaScript test callbacks can share a file or line. Their IR nodes keep
+/// their lexical scopes distinct, even when they have the same line number.
+fn callbacks<'w>(above: &[&'w Node], clock: Clock) -> Vec<&'w Node> {
+    let mut scopes: Vec<_> = above
+        .iter()
+        .copied()
+        .filter(|node| node.kind == Kind::Closure)
+        .collect();
+    // A setup hook configures the clock for the surrounding suite (or file).
+    if clock == Fake
+        && let Some([parent, _]) = above.windows(2).rfind(|pair| pair[1].kind == Kind::Closure)
+        && is_setup_hook(parent)
+    {
+        scopes.pop();
+    }
+    scopes
+}
+
+fn is_setup_hook(call: &Node) -> bool {
+    call.kind == Kind::Call
+        && call.children.first().is_some_and(|callee| {
+            matches!(
+                callee.symbol.as_deref().unwrap_or_else(|| callee.name()),
+                "beforeEach"
+                    | "beforeAll"
+                    | "vitest.beforeEach"
+                    | "vitest.beforeAll"
+                    | "@jest/globals.beforeEach"
+                    | "@jest/globals.beforeAll"
+            )
+        })
 }
 
 /// Whether an annotation starts a test with its clock paused:

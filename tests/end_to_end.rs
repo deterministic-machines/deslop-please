@@ -1199,6 +1199,40 @@ fn a_test_that_waits_on_or_reads_the_real_clock_is_reported_in_every_language() 
 }
 
 #[test]
+fn a_typescript_fake_clock_stays_in_its_callback_or_setup_suite() {
+    let workspace = workspace("typescript", None, "fake-clock-callback");
+    write(
+        &workspace,
+        "src/fake-clock.test.ts",
+        r#"import { beforeEach as setup, describe, test, vi } from 'vitest';
+test('local fake timer', () => { vi.useFakeTimers(); setTimeout(() => {}, 20); }); test('real clock', () => { Date.now(); });
+describe('fake timers for this suite', () => {
+    setup(() => { vi.useFakeTimers(); });
+    test('suite fake timer', () => { setTimeout(() => {}, 30); });
+});
+test('an independent timer', () => { setInterval(() => {}, 40); });
+"#,
+    );
+    let run = run(&workspace, &["--json"]);
+    let report: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    let clocks: Vec<_> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|diagnostic| diagnostic["lint"] == "time-in-test")
+        .collect();
+    assert_eq!(clocks.len(), 1);
+    assert_eq!(clocks[0]["file"], "src/fake-clock.test.ts");
+    assert_eq!(
+        clocks[0]["notes"],
+        serde_json::json!([
+            "src/fake-clock.test.ts:2:1: `Date.now`",
+            "src/fake-clock.test.ts:7:1: `setInterval`",
+        ])
+    );
+}
+
+#[test]
 fn outside_a_workspace_or_with_a_missing_language_reports_error() {
     let empty = std::env::temp_dir().join(format!("{TOOL}-not-a-workspace-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
