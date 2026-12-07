@@ -1,4 +1,4 @@
-//! Architectural linter for Rust, TypeScript/JavaScript, Go, and Python
+//! Architectural linter for Rust, TypeScript/JavaScript, Go, Python, and Swift
 //! workspaces: enforces deep modules and narrow interfaces.
 
 mod allow;
@@ -66,13 +66,13 @@ fn usage() -> String {
         "\
 usage: {TOOL} [crate_or_mod] [--allow <path>] [--update-allow <path>]
        [--ignore <lint>]
-       [--lang <rust|typescript|go|python>] [--target <triple>]
+       [--lang <rust|typescript|go|python|swift>] [--target <triple>]
        [-F, --features <features>] [--all-features] [--no-default-features]
        [--json | --sarif] [--write-ir <path> | --from-ir <path>]
 
 Runs the lints (module-cycle, tangle, field-leak, shallow-module,
 wide-directory, long-file, time-in-test) on the Rust, TypeScript/JavaScript,
-Go and Python workspace.
+Go, Python and Swift workspace.
 
 options:
   <crate_or_mod>               check only one crate, package, or module
@@ -81,9 +81,9 @@ options:
   --ignore <lint>              ignore a lint class; may be given more than once
                                or as a comma-separated list (e.g. wide-directory)
   --lang <lang>                read only this language: `rust`, `typescript`
-                               (`ts`, `js`, `javascript`), `go`, or `python`
-                               (`py`); may be given more than once; the default
-                               reads every language found
+                               (`ts`, `js`, `javascript`), `go`, `python`
+                               (`py`), or `swift`; may be given more than once;
+                               the default reads every language found
   --json                       write diagnostics as JSON to stdout
   --sarif                      write diagnostics as SARIF 2.1.0 to stdout
   --write-ir <path>            write the workspace's IR to <path> (see
@@ -207,7 +207,7 @@ fn parse_arguments(arguments: &[String]) -> Result<Options, String> {
                 for name in value.split(',').filter(|name| !name.is_empty()) {
                     let language = Language::parse(name).ok_or_else(|| {
                         format!(
-                            "'{name}' is not a language: use 'rust', 'typescript', 'go' or 'python'"
+                            "'{name}' is not a language: use 'rust', 'typescript', 'go', 'python' or 'swift'"
                         )
                     })?;
                     if !options.languages.contains(&language) {
@@ -501,6 +501,10 @@ mod tests {
                 .unwrap()
                 .languages,
             [Language::Go, Language::Python]
+        );
+        assert_eq!(
+            parsed(&["--lang", "swift"]).unwrap().languages,
+            [Language::Swift]
         );
     }
 

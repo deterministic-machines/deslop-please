@@ -122,6 +122,8 @@ pub struct Decl {
     pub name: String,
     /// Exported as the module's default (TypeScript).
     pub default_export: bool,
+    /// Visible across its enclosing package without an explicit import (Swift `internal`/`package`/`public`/`open`).
+    pub package_visible: bool,
     /// An `impl` block of a trait, or a function in one.
     pub trait_impl: bool,
     /// The def, with its name bare and nothing bound: its symbol, `in`, `of`

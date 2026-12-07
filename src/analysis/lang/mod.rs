@@ -6,6 +6,7 @@ mod go;
 mod python;
 mod receiver;
 mod rust;
+mod swift;
 mod types;
 mod typescript;
 
@@ -35,6 +36,7 @@ pub(super) fn methods(language: Option<Language>) -> &'static super::access::Met
         Some(Language::Go) => &go::METHODS,
         Some(Language::Python) => &python::METHODS,
         Some(Language::TypeScript) => &typescript::METHODS,
+        Some(Language::Swift) => &swift::METHODS,
         None => &super::access::Methods::EMPTY,
     }
 }
@@ -43,7 +45,9 @@ pub(super) fn methods(language: Option<Language>) -> &'static super::access::Met
 pub(super) fn types(language: Option<Language>) -> &'static Types {
     match language {
         Some(Language::Rust) => &rust::TYPES,
-        Some(Language::Go | Language::Python | Language::TypeScript) | None => &Types::EMPTY,
+        Some(Language::Go | Language::Python | Language::TypeScript | Language::Swift) | None => {
+            &Types::EMPTY
+        }
     }
 }
 

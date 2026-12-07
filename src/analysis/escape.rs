@@ -36,7 +36,10 @@ pub(super) fn mark(program: &mut Program, code: &Code<'_>) {
         let language = program.tree.node(item.owner).language;
         let def = code.index.def(field);
         let bare = bare(&item.name);
-        let escapes = (matches!(language, Some(Language::Rust | Language::Go)) && def.exported)
+        let escapes = (matches!(
+            language,
+            Some(Language::Rust | Language::Go | Language::Swift)
+        ) && def.exported)
             || by_name.get(bare).is_some_and(|sites| {
                 sites.iter().any(|site| {
                     !site.is_call
@@ -58,18 +61,24 @@ pub(super) fn mark(program: &mut Program, code: &Code<'_>) {
 }
 
 /// Whether code at `site` can see `field`: inside its module in Rust, inside
-/// its package in Go, anywhere in TypeScript and Python.
+/// its package in Go, inside its file in Swift (`private`/`fileprivate`),
+/// anywhere in TypeScript and Python.
 fn seen_from(
     program: &Program,
     field: ItemId,
     site: &Unresolved<'_>,
     language: Option<Language>,
 ) -> bool {
-    let owner = program.items[field.index()].owner;
+    let item = &program.items[field.index()];
+    let owner = item.owner;
     let tree = &program.tree;
     match language {
         Some(Language::Rust) => tree.is_within(site.from, owner),
         Some(Language::Go) => tree.package_of(site.from) == tree.package_of(owner),
+        Some(Language::Swift) => match (item.file, site.file) {
+            (Some(field_file), Some(site_file)) => field_file == site_file,
+            _ => tree.package_of(site.from) == tree.package_of(owner),
+        },
         Some(Language::TypeScript | Language::Python) | None => true,
     }
 }

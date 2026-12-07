@@ -4,6 +4,7 @@
 //! a fixpoint, so a chain of `pub use` names the def it starts from.
 
 use crate::ir::DefKind;
+use crate::language::Language;
 use crate::tree::NodeId;
 use crate::treesitter::lang::{LanguageFrontend, ResolvedImport};
 use crate::treesitter::lowered::{ImportKind, Lowered};
@@ -303,6 +304,14 @@ impl Binder {
         if let Some(target) = self.lookup_direct(module, name) {
             return Some(target);
         }
+        if self.tree.node(module).language == Some(Language::Swift)
+            && let Some(&entry) = self
+                .package_decls
+                .get(&self.package_root(module))
+                .and_then(|decls| decls.get(name))
+        {
+            return Some(Target::Entry(entry));
+        }
         self.package_names
             .get(name)
             .map(|&node| Target::Module(node))
@@ -334,6 +343,8 @@ impl Binder {
         if let Some(node) = self.tree.find_child_by_name(module, name) {
             return Some(Target::Module(node));
         }
+        let swift_test =
+            self.tree.node(module).language == Some(Language::Swift) && self.tree.is_test(module);
         for glob in self
             .module_globs
             .get(&module)
@@ -347,17 +358,25 @@ impl Binder {
             {
                 return Some(Target::Entry(entry));
             }
+            if swift_test
+                && let Some(&entry) = self
+                    .package_decls
+                    .get(glob)
+                    .and_then(|decls| decls.get(name))
+            {
+                return Some(Target::Entry(entry));
+            }
         }
         None
     }
 
-    fn package_root(&self, module: NodeId) -> NodeId {
+    pub(super) fn package_root(&self, module: NodeId) -> NodeId {
         self.tree
             .package_of(module)
             .unwrap_or_else(|| self.tree.root())
     }
 
-    fn member_any(&self, entry: usize, name: &str) -> Option<usize> {
+    pub(super) fn member_any(&self, entry: usize, name: &str) -> Option<usize> {
         let current = &self.entries[entry];
         if current.is_module() {
             let module = current.module?;
@@ -383,12 +402,49 @@ impl Binder {
             .or_else(|| find(&self.type_fields))
     }
 
+    /// Resolve a Swift nested type or static constant starting from `start_ty`
+    /// (or any enclosing `DefKind::Type`), walking remaining path segments.
+    pub(super) fn resolve_nested_from(
+        &self,
+        start_ty: usize,
+        segments: &[String],
+    ) -> Option<usize> {
+        let (first, rest) = segments.split_first()?;
+        let mut enclosing = Some(start_ty);
+        let mut hit = None;
+        for _ in 0..16 {
+            let Some(ty) = enclosing else { break };
+            if let Some(&member) = self.type_methods.get(&ty).and_then(|m| m.get(first))
+                && matches!(self.entries[member].kind, DefKind::Type | DefKind::Constant)
+            {
+                hit = Some(member);
+                break;
+            }
+            enclosing = self.entries[ty]
+                .parent
+                .filter(|&parent| self.entries[parent].kind == DefKind::Type);
+        }
+        let mut current = hit?;
+        for segment in rest {
+            current = self.member_any(current, segment)?;
+        }
+        Some(current)
+    }
+
     /// A member named through a module imported whole or a module's path.
     pub(super) fn module_member(&self, module: NodeId, member: &str) -> Option<usize> {
         if let Some(&entry) = self
             .module_exports
             .get(&module)
             .and_then(|exports| exports.get(member))
+        {
+            return Some(entry);
+        }
+        if self.tree.node(module).language == Some(Language::Swift)
+            && let Some(&entry) = self
+                .package_decls
+                .get(&module)
+                .and_then(|decls| decls.get(member))
         {
             return Some(entry);
         }

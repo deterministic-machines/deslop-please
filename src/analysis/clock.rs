@@ -91,12 +91,38 @@ const TYPESCRIPT: &[(&str, Clock)] = &[
     ("@sinonjs/fake-timers.install", Fake),
 ];
 
+/// Swift standard library, Foundation, Dispatch and POSIX clocks/timers.
+const SWIFT: &[(&str, Clock)] = &[
+    ("Task.sleep", Real),
+    ("Thread.sleep", Real),
+    ("Foundation.Thread.sleep", Real),
+    ("sleep", Real),
+    ("usleep", Real),
+    ("nanosleep", Real),
+    ("Darwin.sleep", Real),
+    ("Darwin.usleep", Real),
+    ("Glibc.sleep", Real),
+    ("Glibc.usleep", Real),
+    ("Date.now", Real),
+    ("Foundation.Date.now", Real),
+    ("CFAbsoluteTimeGetCurrent", Real),
+    ("CACurrentMediaTime", Real),
+    ("ContinuousClock.now", Real),
+    ("SuspendingClock.now", Real),
+    ("DispatchTime.now", Real),
+    ("DispatchWallTime.now", Real),
+    ("DispatchQueue.main.asyncAfter", Real),
+    ("Timer.scheduledTimer", Real),
+    ("Foundation.Timer.scheduledTimer", Real),
+];
+
 fn keeping_time(language: Language) -> &'static [(&'static str, Clock)] {
     match language {
         Language::Rust => RUST,
         Language::Go => GO,
         Language::Python => PYTHON,
         Language::TypeScript => TYPESCRIPT,
+        Language::Swift => SWIFT,
     }
 }
 
@@ -191,7 +217,11 @@ fn calls<'w>(code: &Code<'w>, place: &Place<'w>) -> Vec<Found<'w>> {
                 && above
                     .last()
                     .and_then(|call| call.children.get(1..))
-                    .and_then(<[Node]>::last)
+                    .and_then(|args| match language {
+                        // Swift sleep calls take the duration first (`Task.sleep(for: .seconds(5), tolerance: .zero)`).
+                        Language::Swift => args.first(),
+                        _ => args.last(),
+                    })
                     .is_some_and(written_zero);
             found.push(Found {
                 call,
@@ -272,7 +302,12 @@ fn written_zero(node: &Node) -> bool {
         }
         Kind::Name | Kind::Field => {
             let name = node.name();
-            name == "ZERO" || name.ends_with("::ZERO") || name.ends_with(".ZERO")
+            name == "ZERO"
+                || name.ends_with("::ZERO")
+                || name.ends_with(".ZERO")
+                || name == "zero"
+                || name == ".zero"
+                || name.ends_with(".zero")
         }
         Kind::Call => match node.children.as_slice() {
             [_, only] => written_zero(only),
@@ -312,9 +347,12 @@ mod tests {
             lit(".0"),
             Node::named(Kind::Name, 1, "Duration::ZERO"),
             Node::named(Kind::Name, 1, "std::time::Duration::ZERO"),
+            Node::named(Kind::Name, 1, ".zero"),
             Node::named(Kind::Field, 1, "ZERO").with(vec![Node::named(Kind::Name, 1, "Duration")]),
+            Node::named(Kind::Field, 1, "zero").with(vec![Node::named(Kind::Name, 1, "Duration")]),
             call("Duration::from_millis", lit("0")),
             call("Duration::from_secs_f64", lit("0.0")),
+            call(".seconds", lit("0")),
         ];
         for zero in &zeros {
             assert!(written_zero(zero), "{zero:?}");

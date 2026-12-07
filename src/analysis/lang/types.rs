@@ -110,7 +110,9 @@ pub(in crate::analysis) fn shape(ty: &Type) -> Option<Shape> {
         Some(Form::Channel) => named("chan", args.next().and_then(shape).into_iter().collect()),
         Some(Form::Lifetime) => return None,
         None => match ty.name.as_str() {
-            "impl" | "dyn" | "for" | "..." | "~" | "readonly" | "keyof" => shape(args.next()?)?,
+            "impl" | "dyn" | "for" | "..." | "~" | "readonly" | "keyof" | "some" | "any" => {
+                shape(args.next()?)?
+            }
             "+" => args.find_map(shape)?,
             "as" => shape(args.nth(1)?)?,
             "!" => Shape::named(Vec::new(), Vec::new()),
@@ -152,7 +154,7 @@ pub(in crate::analysis) fn is_reference_field(
 
 /// Types whose values are plain data: a borrow of one reads a value, no matter
 /// how the owning struct keeps it.
-const PLAIN_DATA: [&str; 59] = [
+const PLAIN_DATA: [&str; 80] = [
     "bool",
     "char",
     "i8",
@@ -212,11 +214,32 @@ const PLAIN_DATA: [&str; 59] = [
     "bytes",
     "None",
     "Decimal",
+    "Bool",
+    "Int",
+    "Int8",
+    "Int16",
+    "Int32",
+    "Int64",
+    "UInt",
+    "UInt8",
+    "UInt16",
+    "UInt32",
+    "UInt64",
+    "Float",
+    "Double",
+    "CGFloat",
+    "Character",
+    "Substring",
+    "StaticString",
+    "Data",
+    "UUID",
+    "URL",
+    "TimeInterval",
 ];
 
 /// Scalar primitives: a non-mutating method call on one cannot reach into more
 /// than its own value.
-const SCALARS: [&str; 41] = [
+const SCALARS: [&str; 57] = [
     "bool",
     "char",
     "i8",
@@ -258,6 +281,22 @@ const SCALARS: [&str; 41] = [
     "rune",
     "str",
     "bytes",
+    "Bool",
+    "Int",
+    "Int8",
+    "Int16",
+    "Int32",
+    "Int64",
+    "UInt",
+    "UInt8",
+    "UInt16",
+    "UInt32",
+    "UInt64",
+    "Float",
+    "Double",
+    "CGFloat",
+    "Character",
+    "TimeInterval",
 ];
 
 /// Whether `ty` holds only plain data (numbers, text, bytes, optionally inside

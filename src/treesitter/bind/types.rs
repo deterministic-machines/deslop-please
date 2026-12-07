@@ -38,6 +38,7 @@ pub(super) fn written(language: Language, ty: &ir::Type) -> Option<Written> {
         Language::Python => python_written(ty),
         Language::TypeScript => typescript_written(ty),
         Language::Rust => rust_written(ty),
+        Language::Swift => swift_written(ty),
     }
 }
 
@@ -88,6 +89,31 @@ fn python_written(ty: &ir::Type) -> Option<Written> {
             ty.args.iter().filter_map(python_written).collect(),
         )
     })
+}
+
+/// A Swift type, with optionals, `some`/`any` and compositions seen through,
+/// and array/dictionary shorthand normalized to `Array<T>` and `Dictionary<K, V>`.
+fn swift_written(ty: &ir::Type) -> Option<Written> {
+    let mut args = ty.args.iter();
+    let named = |name: &str, args: Vec<Written>| Some(Written::named(vec![name.to_owned()], args));
+    match ty.name.as_str() {
+        "?" | "some" | "any" | "&" | "Type" => swift_written(args.next()?),
+        "[]" => named(
+            "Array",
+            args.next().and_then(swift_written).into_iter().collect(),
+        ),
+        "[:]" => named("Dictionary", args.filter_map(swift_written).collect()),
+        "()" => Some(Written::named(
+            Vec::new(),
+            args.filter_map(swift_written).collect(),
+        )),
+        "fn" | "" => None,
+        name if name.contains(['(', ')', '<', '>', '[', ']', ' ']) => None,
+        name => Some(Written::named(
+            name.split('.').map(str::to_owned).collect(),
+            args.filter_map(swift_written).collect(),
+        )),
+    }
 }
 
 /// A Go type, with pointers, variadic parameters and constraints seen
@@ -186,10 +212,11 @@ fn element(ty: &Type) -> Option<Written> {
 }
 
 /// What holds a value and is seen through to reach it.
-const HOLDERS: [&str; 36] = [
+const HOLDERS: [&str; 42] = [
     "Optional",
     "List",
     "Dict",
+    "Dictionary",
     "Sequence",
     "Iterable",
     "Awaitable",
@@ -218,11 +245,16 @@ const HOLDERS: [&str; 36] = [
     "BTreeMap",
     "Promise",
     "Array",
+    "ArraySlice",
+    "ContiguousArray",
     "Readonly",
     "ReadonlyArray",
     "Set",
     "Map",
     "Weak",
+    "Task",
+    "AsyncStream",
+    "CheckedContinuation",
 ];
 
 /// `Option<Arc<Queue>>` as `Queue`.
@@ -234,8 +266,8 @@ fn peel_holder(ty: &Written) -> &Written {
         };
         let inner = if HOLDERS.contains(&name) {
             match name {
-                "Result" => current.args.first(),
-                "Map" | "HashMap" | "BTreeMap" => current.args.last(),
+                "Result" | "Task" => current.args.first(),
+                "Map" | "HashMap" | "BTreeMap" | "Dictionary" => current.args.last(),
                 _ if current.args.len() == 1 => current.args.first(),
                 _ => None,
             }
@@ -255,6 +287,23 @@ impl Binder {
     /// Place each `impl` block under its type and its items with it, and
     /// work out the types fields hold and functions return.
     pub(super) fn bind_types(&mut self, files: &[Lowered]) {
+        // Pre-register nested types under their enclosing type so aliases and
+        // `extension Outer.Inner` blocks can resolve qualified nested paths.
+        for (index, file) in files.iter().enumerate() {
+            for (at, decl) in file.decls.iter().enumerate() {
+                if decl.def.kind != DefKind::Type {
+                    continue;
+                }
+                let Some(parent_at) = decl.parent else {
+                    continue;
+                };
+                let parent = self.files[index].decls[parent_at];
+                if self.entries[parent].kind == DefKind::Type {
+                    let entry = self.files[index].decls[at];
+                    self.register_member(parent, &decl.name, entry, decl.def.kind);
+                }
+            }
+        }
         // Aliases first, so that what is looked up through one sees through it.
         for (index, file) in files.iter().enumerate() {
             for (at, decl) in file.decls.iter().enumerate() {
@@ -289,8 +338,23 @@ impl Binder {
                     .def
                     .ty
                     .as_ref()
+                    .filter(|ty| {
+                        file.language != Language::Swift
+                            || (ty.form.is_none()
+                                && !matches!(
+                                    ty.name.as_str(),
+                                    "?" | "[]"
+                                        | "[:]"
+                                        | "()"
+                                        | "some"
+                                        | "any"
+                                        | "&"
+                                        | "fn"
+                                        | "Type"
+                                ))
+                    })
                     .and_then(|ty| self.written(index, ty))
-                    .and_then(|ty| self.resolve_written(module, &ty, None));
+                    .and_then(|ty| self.resolve_written_direct(module, &ty, None));
                 if let Some(target) = resolved {
                     self.self_types.insert(entry, target);
                 }
@@ -343,7 +407,12 @@ impl Binder {
                     DefKind::Type => {
                         self.entries[entry].parent = Some(parent);
                         // A field or a variant is named under its type: `RunQueue::items`.
-                        if matches!(decl.def.kind, DefKind::Field | DefKind::Variant) {
+                        // In Swift, members (including nested types, methods, and static
+                        // constants) are named under their enclosing type (`Outer::Inner`,
+                        // `Queue::push`) whether declared in the type body or an `extension`.
+                        if matches!(decl.def.kind, DefKind::Field | DefKind::Variant)
+                            || file.language == Language::Swift
+                        {
                             let type_name = self.entries[parent].name.clone();
                             self.entries[entry].name = format!("{type_name}::{}", decl.name);
                         }
@@ -436,20 +505,48 @@ impl Binder {
         entry
     }
 
+    /// Resolve `ty` directly without peeling holder wrappers (`Option<T>`,
+    /// `Array<T>`), used for `impl` / `extension` targets so `extension [Item]`
+    /// does not attach to `Item`.
+    fn resolve_written_direct(
+        &self,
+        module: NodeId,
+        ty: &Written,
+        self_type: Option<usize>,
+    ) -> Option<usize> {
+        self.resolve_written_entry(module, ty, self_type)
+            .map(|entry| self.resolve_alias(entry))
+    }
+
     fn resolve_written_raw(
         &self,
         module: NodeId,
         ty: &Written,
         self_type: Option<usize>,
     ) -> Option<usize> {
-        let peeled = peel_holder(ty);
-        if peeled.path.is_empty() {
+        self.resolve_written_entry(module, peel_holder(ty), self_type)
+    }
+
+    fn resolve_written_entry(
+        &self,
+        module: NodeId,
+        ty: &Written,
+        self_type: Option<usize>,
+    ) -> Option<usize> {
+        if ty.path.is_empty() {
             return None;
         }
-        if peeled.path.last().map(String::as_str) == Some("Self") {
+        if ty.path.last().map(String::as_str) == Some("Self") {
             return self_type;
         }
-        let entry = self.resolve_path(module, &peeled.path)?;
+        let entry = if self.tree.node(module).language == Some(Language::Swift)
+            && let Some(st) = self_type
+            && let Some(nested) = self.resolve_nested_from(st, &ty.path)
+        {
+            nested
+        } else {
+            self.resolve_path(module, &ty.path)?
+        };
         (self.entries[entry].kind == DefKind::Type).then_some(entry)
     }
 }
