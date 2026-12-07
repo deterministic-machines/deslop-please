@@ -117,7 +117,9 @@ pub(in crate::analysis) fn shape(ty: &Type) -> Option<Shape> {
         Some(Form::Channel) => named("chan", args.next().and_then(shape).into_iter().collect()),
         Some(Form::Lifetime) => return None,
         None => match ty.name.as_str() {
-            "impl" | "dyn" | "for" | "..." | "~" | "readonly" | "keyof" => shape(args.next()?)?,
+            "impl" | "dyn" | "for" | "..." | "~" | "readonly" | "keyof" | "some" | "any" => {
+                shape(args.next()?)?
+            }
             "+" => args.find_map(shape)?,
             "as" => shape(args.nth(1)?)?,
             "!" => Shape::named(Vec::new(), Vec::new()),

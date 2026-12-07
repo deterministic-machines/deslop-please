@@ -8,6 +8,7 @@ pub enum Language {
     TypeScript,
     Go,
     Python,
+    Swift,
     Java,
     Kotlin,
 }
@@ -21,6 +22,7 @@ impl Language {
             "typescript" | "ts" | "javascript" | "js" => Some(Language::TypeScript),
             "go" | "golang" => Some(Language::Go),
             "python" | "py" => Some(Language::Python),
+            "swift" => Some(Language::Swift),
             "java" => Some(Language::Java),
             "kotlin" | "kt" => Some(Language::Kotlin),
             _ => None,
@@ -33,6 +35,7 @@ impl Language {
             Language::TypeScript => "typescript",
             Language::Go => "go",
             Language::Python => "python",
+            Language::Swift => "swift",
             Language::Java => "java",
             Language::Kotlin => "kotlin",
         }
@@ -43,7 +46,7 @@ impl Language {
     pub fn separator(self) -> &'static str {
         match self {
             Language::Rust => "::",
-            Language::TypeScript | Language::Go => "/",
+            Language::TypeScript | Language::Go | Language::Swift => "/",
             Language::Python | Language::Java | Language::Kotlin => ".",
         }
     }

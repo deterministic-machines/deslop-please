@@ -1,5 +1,5 @@
 //! In-process workspace loader: a Cargo, TypeScript/JavaScript, Go, Python,
-//! or Maven/Gradle (Java, Kotlin) workspace is read with `toml`,
+//! Swift, or Maven/Gradle (Java, Kotlin) workspace is read with `toml`,
 //! `serde_json`, and `tree-sitter` alone — no external compiler, language
 //! server, or toolchain subprocess — and lowered to the IR.
 //!
@@ -23,6 +23,7 @@ use crate::treesitter::lang::go::GoFrontend;
 use crate::treesitter::lang::jvm::JvmFrontend;
 use crate::treesitter::lang::python::PythonFrontend;
 use crate::treesitter::lang::rust::RustFrontend;
+use crate::treesitter::lang::swift::SwiftFrontend;
 use crate::treesitter::lang::typescript::TypeScriptFrontend;
 use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout, jvm};
 
@@ -81,9 +82,18 @@ fn load<T>(
     let typescript = TypeScriptFrontend::new();
     let go = GoFrontend;
     let python = PythonFrontend;
+    let swift = SwiftFrontend;
     let java = JvmFrontend::new(Language::Java);
     let kotlin = JvmFrontend::new(Language::Kotlin);
-    let all: [&dyn LanguageFrontend; 6] = [&rust, &typescript, &go, &python, &java, &kotlin];
+    let all: [&dyn LanguageFrontend; 7] = [
+        &rust,
+        &typescript,
+        &go,
+        &python,
+        &swift,
+        &java,
+        &kotlin,
+    ];
     let frontends: Vec<&dyn LanguageFrontend> = all
         .into_iter()
         .filter(|frontend| {
@@ -93,7 +103,7 @@ fn load<T>(
         .collect();
     if frontends.is_empty() {
         let asked = if languages.is_empty() {
-            "Rust, TypeScript, Go, Python, Java or Kotlin".to_owned()
+            "Rust, TypeScript, Go, Python, Swift, Java or Kotlin".to_owned()
         } else {
             languages
                 .iter()
@@ -169,6 +179,9 @@ fn workspace_root(start: &Path) -> PathBuf {
                 .find(|above| declares_uv_workspace(&above.join("pyproject.toml")))
                 .map_or_else(|| directory.to_path_buf(), Path::to_path_buf);
         }
+        if directory.join("Package.swift").is_file() || has_xcode_project(directory) {
+            return directory.to_path_buf();
+        }
         if jvm::is_build(directory) || jvm::is_build_root(directory) {
             return directory
                 .ancestors()
@@ -178,6 +191,18 @@ fn workspace_root(start: &Path) -> PathBuf {
         }
     }
     start.to_path_buf()
+}
+
+/// Whether `directory` holds an Xcode `.xcodeproj` or `.xcworkspace` bundle.
+fn has_xcode_project(directory: &Path) -> bool {
+    std::fs::read_dir(directory).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                (name.ends_with(".xcodeproj") || name.ends_with(".xcworkspace"))
+                    && entry.path().is_dir()
+            })
+        })
+    })
 }
 
 /// Whether `manifest` declares a Cargo `[workspace]`.

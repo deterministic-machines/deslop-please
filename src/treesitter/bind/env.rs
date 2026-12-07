@@ -102,9 +102,8 @@ impl Reader<'_> {
     fn wrapped(self, node: &ir::Node) -> Option<&ir::Node> {
         let wraps = match (self.language, node.kind) {
             (_, Kind::Deref | Kind::Ref | Kind::Address | Kind::Propagate) => true,
-            (Language::Rust, Kind::Await | Kind::Index) | (Language::TypeScript, Kind::Await) => {
-                true
-            }
+            (Language::Rust, Kind::Await | Kind::Index)
+            | (Language::TypeScript | Language::Swift, Kind::Await) => true,
             (Language::Go, Kind::Op) => node.children.len() == 1,
             // Kotlin's `x!!` is `x`, or a throw.
             (Language::Kotlin, Kind::View) => node.name() == "!!",
@@ -145,6 +144,14 @@ impl Reader<'_> {
             (Language::Java | Language::Kotlin, Kind::Name) => {
                 Recv::Path(self.segments(node.name()))
             }
+            (Language::Swift, Kind::Local) if node.name() == "self" => Recv::SelfValue,
+            (Language::Swift, Kind::Name)
+                if node.name().chars().next().is_some_and(char::is_uppercase)
+                    || self.namespace(node.name()) =>
+            {
+                Recv::Path(self.segments(node.name()))
+            }
+            (Language::Swift, Kind::Name) => Recv::Local(node.name().to_owned()),
             (_, Kind::Local) if node.name() == "self" => Recv::SelfValue,
             (_, Kind::Local) => Recv::Local(node.name().to_owned()),
             (_, Kind::Name) if node.name().contains("::") || !node.children.is_empty() => {
@@ -194,6 +201,7 @@ impl Reader<'_> {
                 Language::Go
                 | Language::Python
                 | Language::TypeScript
+                | Language::Swift
                 | Language::Java
                 | Language::Kotlin,
                 Kind::Local,
@@ -419,7 +427,10 @@ impl Binder {
                         Found::Module(_) => None,
                     }
                 }
-                Value::Var(name) => env.get(&name).copied(),
+                Value::Var(name) => env
+                    .get(&name)
+                    .copied()
+                    .or_else(|| self.swift_self_member_type(module, env, &name)),
             },
             Init::TupleElement { call, index } => {
                 let Value::Call(callee) = reader.value(call)? else {
@@ -462,6 +473,12 @@ impl Binder {
         {
             let ty = *env.get("self")?;
             return self.member_of_type(ty, member, true);
+        }
+        if self.tree.node(module).language == Some(Language::Swift)
+            && let Some(&self_ty) = env.get("self")
+            && let Some(found) = self.resolve_nested_from(self_ty, segments)
+        {
+            return Some(found);
         }
         self.resolve_path(module, segments)
     }
@@ -569,8 +586,8 @@ impl Binder {
                 .eval_receiver(module, env, receiver)?
             {
                 Found::Type(ty) => {
-                    if let Some(function) = self.type_methods.get(&ty).and_then(|m| m.get(method)) {
-                        return self.return_types.get(function).copied();
+                    if let Some(member) = self.type_methods.get(&ty).and_then(|m| m.get(method)) {
+                        return self.returned(*member);
                     }
                     TRANSPARENT_METHODS.contains(&method.as_str()).then_some(ty)
                 }
@@ -594,7 +611,11 @@ impl Binder {
     fn eval_receiver(&self, module: NodeId, env: &Env, expression: &Recv) -> Option<Found> {
         match expression {
             Recv::SelfValue => env.get("self").copied().map(Found::Type),
-            Recv::Local(name) => env.get(name).copied().map(Found::Type),
+            Recv::Local(name) => env
+                .get(name)
+                .copied()
+                .or_else(|| self.swift_self_member_type(module, env, name))
+                .map(Found::Type),
             Recv::Path(segments) => {
                 if let [name] = segments.as_slice() {
                     if name == "self" || name == "this" || name == "Self" {
@@ -614,11 +635,27 @@ impl Binder {
             }
             Recv::Chain { base, fields } => {
                 let mut current = self.eval_receiver(module, env, base)?;
+                let is_swift = self.tree.node(module).language == Some(Language::Swift);
                 for field in fields {
                     current = match current {
                         Found::Type(ty) => {
-                            let field = self.type_fields.get(&ty)?.get(field)?;
-                            Found::Type(*self.field_types.get(field)?)
+                            let next = self
+                                .type_fields
+                                .get(&ty)
+                                .and_then(|fields| fields.get(field))
+                                .and_then(|field| self.field_types.get(field))
+                                .copied()
+                                .or_else(|| {
+                                    if !is_swift {
+                                        return None;
+                                    }
+                                    let &member = self.type_methods.get(&ty)?.get(field)?;
+                                    match self.entries[member].kind {
+                                        DefKind::Type => Some(self.resolve_alias(member)),
+                                        _ => self.return_types.get(&member).copied(),
+                                    }
+                                })?;
+                            Found::Type(next)
                         }
                         Found::Module(node) => {
                             let entry = self.module_member(node, field)?;
@@ -635,6 +672,22 @@ impl Binder {
             }
             Recv::Call(callee) => self.callee_return(module, env, callee).map(Found::Type),
             Recv::Unknown => None,
+        }
+    }
+
+    /// In Swift, an unqualified member name inside a method refers to `self.<name>`.
+    fn swift_self_member_type(&self, module: NodeId, env: &Env, name: &str) -> Option<usize> {
+        if self.tree.node(module).language != Some(Language::Swift) {
+            return None;
+        }
+        let &self_ty = env.get("self")?;
+        if let Some(&field) = self.type_fields.get(&self_ty).and_then(|f| f.get(name)) {
+            return self.field_types.get(&field).copied();
+        }
+        let &member = self.type_methods.get(&self_ty).and_then(|m| m.get(name))?;
+        match self.entries[member].kind {
+            DefKind::Type => Some(self.resolve_alias(member)),
+            _ => self.return_types.get(&member).copied(),
         }
     }
 }

@@ -7,6 +7,7 @@ mod jvm;
 mod python;
 mod receiver;
 mod rust;
+mod swift;
 mod types;
 mod typescript;
 
@@ -36,6 +37,7 @@ pub(super) fn methods(language: Option<Language>) -> &'static super::access::Met
         Some(Language::Go) => &go::METHODS,
         Some(Language::Python) => &python::METHODS,
         Some(Language::TypeScript) => &typescript::METHODS,
+        Some(Language::Swift) => &swift::METHODS,
         Some(Language::Java | Language::Kotlin) => &jvm::METHODS,
         None => &super::access::Methods::EMPTY,
     }
@@ -48,6 +50,7 @@ pub(super) fn types(language: Option<Language>) -> &'static Types {
         Some(Language::Go) => &go::TYPES,
         Some(Language::Python) => &python::TYPES,
         Some(Language::TypeScript) => &typescript::TYPES,
+        Some(Language::Swift) => &swift::TYPES,
         Some(Language::Java | Language::Kotlin) => &jvm::TYPES,
         None => &Types::EMPTY,
     }

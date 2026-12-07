@@ -27,7 +27,7 @@ Nix:
 nix run github:deterministic-machines/deslop-please
 ```
 
-Supports Rust, TypeScript, JavaScript, Go, Python, Java and Kotlin. More languages are welcome as long as they have a [`tree-sitter`](https://tree-sitter.github.io/tree-sitter/) grammar.
+Supports Rust, TypeScript, JavaScript, Go, Python, Swift, Java and Kotlin. More languages are welcome as long as they have a [`tree-sitter`](https://tree-sitter.github.io/tree-sitter/) grammar.
 
 ```bash
 > deslop-please
@@ -47,7 +47,7 @@ error[field-leak]: `RunQueue::items` is known outside `RunQueue`: 4 places in 2 
 deslop-please: 65535 errors, well done!
 ```
 
-Pass `--lang` to check one language (`rust`, `typescript`/`ts`/`js`, `go`, `python`/`py`, `java`, `kotlin`/`kt`):
+Pass `--lang` to check one language (`rust`, `typescript`/`ts`/`js`, `go`, `python`/`py`, `swift`, `java`, `kotlin`/`kt`):
 
 ```bash
 deslop-please --lang ts

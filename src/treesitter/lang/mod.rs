@@ -4,6 +4,7 @@ pub mod go;
 pub(crate) mod jvm;
 pub mod python;
 pub mod rust;
+pub mod swift;
 pub mod typescript;
 
 use std::collections::{HashMap, HashSet};
@@ -83,7 +84,7 @@ pub enum ResolvedImport {
 }
 
 /// Language frontend trait implemented by the Rust, TypeScript, Go, Python,
-/// Java and Kotlin frontends.
+/// Swift, Java and Kotlin frontends.
 pub trait LanguageFrontend: Sync {
     fn language(&self) -> Language;
 

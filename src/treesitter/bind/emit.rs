@@ -23,6 +23,8 @@ struct Site<'a> {
     env: &'a Env,
     scope: Scope,
     reader: Reader<'a>,
+    /// Inside a Swift instance method, computed property, `init`, or `deinit`.
+    swift_implicit_self: bool,
     imports: &'a [Import],
     inline_modules: &'a [InlineModule],
 }
@@ -140,11 +142,17 @@ impl Binder {
             })
             .collect();
         for ((decl, env), receiver) in decls.iter_mut().zip(&envs).zip(&receivers) {
+            let swift_implicit_self = language == Language::Swift
+                && (receiver.as_deref() == Some("self")
+                    || (decl.def.kind == DefKind::Function
+                        && decl.name == "init"
+                        && env.contains_key("self")));
             let site = Site {
                 module: self.scope_of(index, decl.scope),
                 env,
                 scope: decl.scope,
                 reader: reader(language, receiver.as_deref(), imports),
+                swift_implicit_self,
                 imports,
                 inline_modules,
             };
@@ -178,6 +186,7 @@ impl Binder {
                 env: &empty,
                 scope: *scope,
                 reader: reader(language, None, imports),
+                swift_implicit_self: false,
                 imports,
                 inline_modules,
             };
@@ -188,7 +197,7 @@ impl Binder {
     fn bind_type(&self, site: &Site<'_>, ty: &mut ir::Type) {
         if asks(ty.symbol.as_ref()) {
             let path = site.reader.segments(&ty.name);
-            ty.symbol = self.path_symbol(site, &path);
+            ty.symbol = self.path_symbol(site, &path, false);
         }
         ty.form = match ty.symbol.as_deref() {
             Some("std::option::Option" | "core::option::Option" | "typing.Optional") => {
@@ -206,7 +215,49 @@ impl Binder {
     /// Bind `node` and what is inside it. `callee`: it is what a call calls;
     /// `new`: the struct literal it is a field of.
     fn bind_node(&self, site: &Site<'_>, node: &mut ir::Node, callee: bool, new: Option<&str>) {
+        // In Swift, bind a `Field`'s receiver child first so implicit `self`
+        // bases (`items.append(x)`) are rewritten to `Field("items", [Local("self")])`
+        // before `field_path` inspects the chain.
+        let children_first = site.reader.language == Language::Swift && node.kind == Kind::Field;
+        if children_first {
+            for child in &mut node.children {
+                self.bind_node(site, child, false, None);
+            }
+        }
         if asks(node.symbol.as_ref()) {
+            // Swift allows implicit `self.` member access inside methods,
+            // computed properties, and initializers. Materialize instance
+            // members as `Field(name, [Local("self")])` so field-leak and
+            // wrapper analysis read them identically to explicit `self.x`.
+            if site.reader.language == Language::Swift
+                && node.kind == Kind::Name
+                && !node.name().contains('.')
+                && !site.env.contains_key(node.name())
+                && let Some(&self_ty) = site.env.get("self")
+                && let Some(entry) = self.member_of_type(self_ty, node.name(), callee)
+            {
+                let kind = self.entries[entry].kind;
+                let is_instance = matches!(kind, DefKind::Field | DefKind::Function);
+                if site.swift_implicit_self && is_instance {
+                    node.kind = Kind::Field;
+                    node.symbol = Some(self.entries[entry].symbol.clone());
+                    if node.children.is_empty() {
+                        node.children
+                            .push(ir::Node::named(Kind::Local, node.line, "self"));
+                    }
+                    if let Some(ty) = &mut node.ty {
+                        self.bind_type(site, ty);
+                    }
+                    return;
+                }
+                if !is_instance || (!site.swift_implicit_self && kind == DefKind::Function) {
+                    node.symbol = Some(self.entries[entry].symbol.clone());
+                    if let Some(ty) = &mut node.ty {
+                        self.bind_type(site, ty);
+                    }
+                    return;
+                }
+            }
             node.symbol = match node.kind {
                 Kind::Field => {
                     let value = node
@@ -221,10 +272,10 @@ impl Binder {
                         .map(|entry| self.entries[entry].symbol.clone());
                     match found {
                         Some(symbol) => Some(symbol),
-                        // Go, Python and TypeScript write a module's member as
-                        // a field of its name.
+                        // Go, Python, TypeScript and Swift write a module's or
+                        // external type's member as a field of its name.
                         None if site.reader.language != Language::Rust => {
-                            field_path(node).and_then(|path| self.external(site, &path))
+                            field_path(node).and_then(|path| self.external(site, &path, callee))
                         }
                         None => None,
                     }
@@ -238,18 +289,20 @@ impl Binder {
                     let path = site.reader.segments(node.name());
                     self.implicit_member(site, &path, callee)
                         .map(|entry| self.entries[entry].symbol.clone())
-                        .or_else(|| self.path_symbol(site, &path))
+                        .or_else(|| self.path_symbol(site, &path, callee))
                 }
             };
         }
         if let Some(ty) = &mut node.ty {
             self.bind_type(site, ty);
         }
-        let kind = node.kind;
-        let name = node.name.clone();
-        for (at, child) in node.children.iter_mut().enumerate() {
-            let new = (kind == Kind::New).then_some(name.as_deref()).flatten();
-            self.bind_node(site, child, kind == Kind::Call && at == 0, new);
+        if !children_first {
+            let kind = node.kind;
+            let name = node.name.clone();
+            for (at, child) in node.children.iter_mut().enumerate() {
+                let new = (kind == Kind::New).then_some(name.as_deref()).flatten();
+                self.bind_node(site, child, kind == Kind::Call && at == 0, new);
+            }
         }
     }
 
@@ -279,10 +332,10 @@ impl Binder {
 
     /// The symbol of the def a path names, or the path it stands for outside
     /// the workspace.
-    fn path_symbol(&self, site: &Site<'_>, path: &[String]) -> Option<ir::Symbol> {
+    fn path_symbol(&self, site: &Site<'_>, path: &[String], callee: bool) -> Option<ir::Symbol> {
         match self.path_ref(site.module, site.env, path) {
             Some(entry) => Some(self.entries[entry].symbol.clone()),
-            None => self.external(site, path),
+            None => self.external(site, path, callee),
         }
     }
 
@@ -292,7 +345,7 @@ impl Binder {
     /// when it has more than one segment. Go writes the package's import
     /// path, and TypeScript the specifier imported from, or the path as
     /// written.
-    fn external(&self, site: &Site<'_>, path: &[String]) -> Option<ir::Symbol> {
+    fn external(&self, site: &Site<'_>, path: &[String], callee: bool) -> Option<ir::Symbol> {
         let (first, rest) = path.split_first()?;
         if site.reader.language == Language::TypeScript {
             let symbol = std::iter::once(specified(site, first).unwrap_or_else(|| first.clone()))
@@ -346,6 +399,36 @@ impl Binder {
                 .collect::<Vec<_>>()
                 .join(".");
             return (!self.symbols.contains(&symbol)).then_some(symbol);
+        }
+        if site.reader.language == Language::Swift {
+            if matches!(first.as_str(), "self" | "Self" | "super" | "")
+                || first.starts_with('.')
+                || self.package_names.contains_key(first)
+                || self
+                    .path_ref(site.module, site.env, std::slice::from_ref(first))
+                    .is_some()
+            {
+                return None;
+            }
+            let mut full = match imported(site, first) {
+                Some(full) => full,
+                None if rest.is_empty() && callee => vec![first.clone()],
+                None if !rest.is_empty()
+                    && first.chars().next().is_some_and(char::is_uppercase) =>
+                {
+                    vec![first.clone()]
+                }
+                None => return None,
+            };
+            if full
+                .first()
+                .is_some_and(|head| self.package_names.contains_key(head))
+            {
+                return None;
+            }
+            full.extend(rest.iter().cloned());
+            let symbol = full.join(".");
+            return (!self.symbols.contains(&symbol) && symbol != ASK).then_some(symbol);
         }
         if matches!(first.as_str(), "crate" | "self" | "super" | "Self" | "")
             || self.package_names.contains_key(first)
@@ -543,8 +626,9 @@ fn binding(import: &Import, language: Language) -> Option<(&str, Vec<String>)> {
     match &import.kind {
         ImportKind::Namespace { alias } | ImportKind::Default { alias } => Some((alias, path)),
         ImportKind::Named { name, alias } => {
-            // Rust writes the name in the path: `use std::time::Instant as Now`.
-            if language != Language::Rust {
+            // Rust and Swift write the name in the path: `use std::time::Instant as Now`,
+            // `import struct Core.Queue`.
+            if !matches!(language, Language::Rust | Language::Swift) {
                 path.push(name.clone());
             }
             Some((alias.as_deref().unwrap_or(name), path))

@@ -273,6 +273,7 @@ impl<'s, 't> Lowerer<'s, 't> {
             parent,
             name: name.to_owned(),
             default_export: false,
+            package_visible: false,
             trait_impl: false,
             def,
             bindings: Vec::new(),
