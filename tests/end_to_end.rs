@@ -925,6 +925,21 @@ fn a_go_workspace_reports_a_field_leak_and_a_tangle_and_skips_test_files() {
 }
 
 #[test]
+fn a_go_file_that_is_not_utf8_keeps_its_diagnostics() {
+    let workspace = workspace("go", None, "go-invalid-utf8");
+    let expected = keys(&workspace);
+    assert_eq!(expected.len(), 2);
+
+    let path = workspace.join("app/app.go");
+    let mut source = std::fs::read(&path).unwrap();
+    source.extend_from_slice(b"\n// caf\xe9\n");
+    std::fs::write(&path, source).unwrap();
+
+    // A file that a decoder rejects is read lossily, so it still reports.
+    assert_eq!(keys(&workspace), expected);
+}
+
+#[test]
 fn a_python_workspace_reports_its_cycle_tangle_property_leak_and_skips_test_files() {
     let workspace = workspace("python", None, "python");
     let result = run(&workspace, &[]);
@@ -1248,6 +1263,40 @@ fn a_test_that_waits_on_or_reads_the_real_clock_is_reported_in_every_language() 
         .map(String::from),
     );
     assert_eq!(keys(&workspace), expected);
+}
+
+#[test]
+fn a_typescript_fake_clock_stays_in_its_callback_or_setup_suite() {
+    let workspace = workspace("typescript", None, "fake-clock-callback");
+    write(
+        &workspace,
+        "src/fake-clock.test.ts",
+        r#"import { beforeEach as setup, describe, test, vi } from 'vitest';
+test('local fake timer', () => { vi.useFakeTimers(); setTimeout(() => {}, 20); }); test('real clock', () => { Date.now(); });
+describe('fake timers for this suite', () => {
+    setup(() => { vi.useFakeTimers(); });
+    test('suite fake timer', () => { setTimeout(() => {}, 30); });
+});
+test('an independent timer', () => { setInterval(() => {}, 40); });
+"#,
+    );
+    let run = run(&workspace, &["--json"]);
+    let report: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    let clocks: Vec<_> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|diagnostic| diagnostic["lint"] == "time-in-test")
+        .collect();
+    assert_eq!(clocks.len(), 1);
+    assert_eq!(clocks[0]["file"], "src/fake-clock.test.ts");
+    assert_eq!(
+        clocks[0]["notes"],
+        serde_json::json!([
+            "src/fake-clock.test.ts:2:1: `Date.now`",
+            "src/fake-clock.test.ts:7:1: `setInterval`",
+        ])
+    );
 }
 
 #[test]

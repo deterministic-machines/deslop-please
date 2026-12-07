@@ -45,7 +45,10 @@ pub fn ir(
                 .files
                 .par_iter()
                 .map(|file| {
-                    let source = std::fs::read_to_string(&file.abs_path).unwrap_or_default();
+                    // A file that is not valid UTF-8 is read lossily, not dropped
+                    // as empty: a decode error must not cost it its diagnostics.
+                    let bytes = std::fs::read(&file.abs_path).unwrap_or_default();
+                    let source = String::from_utf8_lossy(&bytes);
                     frontend_of(frontends, file.language).lower_file(file, &source, configuration)
                 })
                 .collect()

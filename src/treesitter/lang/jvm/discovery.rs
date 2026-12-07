@@ -66,7 +66,10 @@ pub(in crate::treesitter::lang) fn discover(
                 package
             }
         };
-        let source = fs::read_to_string(path).unwrap_or_default();
+        // Read lossily, as lowering reads it, so a file that is not UTF-8
+        // keeps its package.
+        let bytes = fs::read(path).unwrap_or_default();
+        let source = String::from_utf8_lossy(&bytes);
         let mut module = package;
         for segment in declared_package(&source) {
             module = layout.tree.child(module, NodeKind::Module, &segment);
@@ -442,6 +445,22 @@ mod tests {
         let layout = discover_all(root);
         assert_eq!(display(&layout, "a1/src/main/java/q/One.java"), "a1.q");
         assert_eq!(display(&layout, "a2/src/main/java/q/One.java"), "a2.q");
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_keeps_its_package() {
+        let temp = TempWorkspace::new("jvm-latin1");
+        let root = temp.path();
+        write(
+            root,
+            "pom.xml",
+            "<project><artifactId>app</artifactId></project>",
+        );
+        let path = root.join("src/main/java/q/Caf.java");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"// caf\xe9\npackage q;\n").unwrap();
+        let layout = discover_all(root);
+        assert_eq!(display(&layout, "src/main/java/q/Caf.java"), "app.q");
     }
 
     #[test]
