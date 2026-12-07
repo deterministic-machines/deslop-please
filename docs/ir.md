@@ -412,10 +412,10 @@ only holds its parts.
   extends and implements.
 - A member written without `this.` is a `field` of `local this`, or of the
   `name` of its class when it is static or the class is one around the
-  code's own. A name the class does not declare stays a `name`: binding
-  looks for it first on the type of `this`, with what that type extends
-  and implements, which finds an inherited member and a member of the
-  type an extension extends. `new X(a)` is a call of an
+  code's own. A name the class does not declare is resolved by binding
+  first on the type of `this`, with what that type extends and implements,
+  turning an inherited field or method—or one of the type a Kotlin
+  extension extends—into a `field` of `local this`. `new X(a)` is a call of an
   `other` named `new` holding `X`; in Kotlin `X(a)` calls `X`. A class
   written in code, an anonymous one or an object literal, is an `other`
   named `class` holding a closure for each method. A lambda with no
