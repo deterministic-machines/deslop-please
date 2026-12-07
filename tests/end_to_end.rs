@@ -1,5 +1,5 @@
 //! End-to-end tests of `deslop-please` on small workspaces across Rust,
-//! TypeScript/JavaScript, Go, and Python.
+//! TypeScript/JavaScript, Go, Python, and Swift.
 //!
 //! A fixture family is a base workspace in `tests/fixtures/<family>` and its
 //! variants in `tests/variants/<family>/<variant>`, each holding only the files
@@ -1193,7 +1193,7 @@ fn outside_a_workspace_or_with_a_missing_language_reports_error() {
     assert!(
         outside
             .stderr
-            .contains("no Rust, TypeScript, Go or Python workspace found"),
+            .contains("no Rust, TypeScript, Go, Python or Swift workspace found"),
         "{}",
         outside.stderr
     );
@@ -1213,5 +1213,56 @@ fn outside_a_workspace_or_with_a_missing_language_reports_error() {
         unknown.stderr.contains("'cobol' is not a language"),
         "{}",
         unknown.stderr
+    );
+}
+
+#[test]
+fn swift_workspace_reports_field_leaks_and_time_in_test_without_spawning_swift() {
+    let swift = workspace("swift", None, "swift-end-to-end");
+    let result = run_without_path(&swift, &["--lang", "swift"]);
+    assert_eq!(result.code, Some(1), "stderr: {}", result.stderr);
+    assert_eq!(
+        keys(&swift),
+        [
+            "field-leak Core/Queue/Queue::buffer",
+            "field-leak Core/Queue/Queue::items",
+            "time-in-test ShopTests/ShopTests::testPushWaits",
+        ]
+    );
+}
+
+#[test]
+fn xcode_project_fallback_lints_swift_directories_end_to_end() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("swift-xcode-end-to-end");
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    std::fs::create_dir_all(dir.join("Demo.xcodeproj")).unwrap();
+    std::fs::write(
+        dir.join("Demo.xcodeproj/project.pbxproj"),
+        "// !$*UTF8*$!\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("Demo/Alpha")).unwrap();
+    std::fs::create_dir_all(dir.join("Demo/Beta")).unwrap();
+    std::fs::write(
+        dir.join("Demo/Alpha/Alpha.swift"),
+        "struct Alpha { let beta: Beta }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("Demo/Beta/Beta.swift"),
+        "struct Beta { let alpha: Alpha }\n",
+    )
+    .unwrap();
+
+    let result = run_without_path(&dir, &[]);
+    assert_eq!(result.code, Some(1), "stderr: {}", result.stderr);
+    assert_eq!(
+        keys(&dir),
+        [
+            "module-cycle Demo/Demo/Alpha,Demo/Demo/Beta",
+            "tangle Demo/Demo/Alpha/Alpha,Demo/Demo/Beta/Beta",
+        ]
     );
 }

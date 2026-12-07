@@ -22,6 +22,7 @@ use crate::treesitter::lang::Language;
 use crate::treesitter::lang::go::GoFrontend;
 use crate::treesitter::lang::python::PythonFrontend;
 use crate::treesitter::lang::rust::RustFrontend;
+use crate::treesitter::lang::swift::SwiftFrontend;
 use crate::treesitter::lang::typescript::TypeScriptFrontend;
 use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout};
 
@@ -64,7 +65,8 @@ fn load<T>(
     let typescript = TypeScriptFrontend::new();
     let go = GoFrontend;
     let python = PythonFrontend;
-    let all: [&dyn LanguageFrontend; 4] = [&rust, &typescript, &go, &python];
+    let swift = SwiftFrontend;
+    let all: [&dyn LanguageFrontend; 5] = [&rust, &typescript, &go, &python, &swift];
     let frontends: Vec<&dyn LanguageFrontend> = all
         .into_iter()
         .filter(|frontend| {
@@ -74,7 +76,7 @@ fn load<T>(
         .collect();
     if frontends.is_empty() {
         let asked = if languages.is_empty() {
-            "Rust, TypeScript, Go or Python".to_owned()
+            "Rust, TypeScript, Go, Python or Swift".to_owned()
         } else {
             languages
                 .iter()
@@ -149,8 +151,23 @@ fn workspace_root(start: &Path) -> PathBuf {
                 .find(|above| declares_uv_workspace(&above.join("pyproject.toml")))
                 .map_or_else(|| directory.to_path_buf(), Path::to_path_buf);
         }
+        if directory.join("Package.swift").is_file() || has_xcode_project(directory) {
+            return directory.to_path_buf();
+        }
     }
     start.to_path_buf()
+}
+
+/// Whether `directory` holds an Xcode `.xcodeproj` or `.xcworkspace` bundle.
+fn has_xcode_project(directory: &Path) -> bool {
+    std::fs::read_dir(directory).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                (name.ends_with(".xcodeproj") || name.ends_with(".xcworkspace"))
+                    && entry.path().is_dir()
+            })
+        })
+    })
 }
 
 /// Whether `manifest` declares a Cargo `[workspace]`.

@@ -101,6 +101,8 @@ struct Binder {
     module_entries: HashMap<NodeId, usize>,
     /// Every def declared directly in a module, exported or not.
     module_decls: HashMap<NodeId, HashMap<String, usize>>,
+    /// Package-visible top-level defs across all modules of a package (Swift).
+    package_decls: HashMap<NodeId, HashMap<String, usize>>,
     /// The exported defs of every module, before imports are followed.
     local_exports: HashMap<NodeId, HashMap<String, usize>>,
     /// The exported defs of every module, re-exports followed.
@@ -141,6 +143,7 @@ impl Binder {
             entries: Vec::new(),
             module_entries: HashMap::new(),
             module_decls: HashMap::new(),
+            package_decls: HashMap::new(),
             local_exports: HashMap::new(),
             module_exports: HashMap::new(),
             module_default: HashMap::new(),
@@ -347,6 +350,19 @@ impl Binder {
                         .entry(owner)
                         .or_default()
                         .insert(decl.name.clone(), entry);
+                }
+                if decl.package_visible {
+                    let package = self.package_root(owner);
+                    self.package_decls
+                        .entry(package)
+                        .or_default()
+                        .insert(decl.name.clone(), entry);
+                    if decl.def.exported && owner != package {
+                        self.local_exports
+                            .entry(package)
+                            .or_default()
+                            .insert(decl.name.clone(), entry);
+                    }
                 }
                 if decl.default_export {
                     self.module_default.insert(owner, entry);

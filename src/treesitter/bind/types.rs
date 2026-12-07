@@ -38,6 +38,7 @@ pub(super) fn written(language: Language, ty: &ir::Type) -> Option<Written> {
         Language::Python => python_written(ty),
         Language::TypeScript => typescript_written(ty),
         Language::Rust => rust_written(ty),
+        Language::Swift => swift_written(ty),
     }
 }
 
@@ -88,6 +89,31 @@ fn python_written(ty: &ir::Type) -> Option<Written> {
             ty.args.iter().filter_map(python_written).collect(),
         )
     })
+}
+
+/// A Swift type, with optionals, `some`/`any` and compositions seen through,
+/// and array/dictionary shorthand normalized to `Array<T>` and `Dictionary<K, V>`.
+fn swift_written(ty: &ir::Type) -> Option<Written> {
+    let mut args = ty.args.iter();
+    let named = |name: &str, args: Vec<Written>| Some(Written::named(vec![name.to_owned()], args));
+    match ty.name.as_str() {
+        "?" | "some" | "any" | "&" | "Type" => swift_written(args.next()?),
+        "[]" => named(
+            "Array",
+            args.next().and_then(swift_written).into_iter().collect(),
+        ),
+        "[:]" => named("Dictionary", args.filter_map(swift_written).collect()),
+        "()" => Some(Written::named(
+            Vec::new(),
+            args.filter_map(swift_written).collect(),
+        )),
+        "fn" | "" => None,
+        name if name.contains(['(', ')', '<', '>', '[', ']', ' ']) => None,
+        name => Some(Written::named(
+            name.split('.').map(str::to_owned).collect(),
+            args.filter_map(swift_written).collect(),
+        )),
+    }
 }
 
 /// A Go type, with pointers, variadic parameters and constraints seen
@@ -186,10 +212,11 @@ fn element(ty: &Type) -> Option<Written> {
 }
 
 /// What holds a value and is seen through to reach it.
-const HOLDERS: [&str; 36] = [
+const HOLDERS: [&str; 42] = [
     "Optional",
     "List",
     "Dict",
+    "Dictionary",
     "Sequence",
     "Iterable",
     "Awaitable",
@@ -218,11 +245,16 @@ const HOLDERS: [&str; 36] = [
     "BTreeMap",
     "Promise",
     "Array",
+    "ArraySlice",
+    "ContiguousArray",
     "Readonly",
     "ReadonlyArray",
     "Set",
     "Map",
     "Weak",
+    "Task",
+    "AsyncStream",
+    "CheckedContinuation",
 ];
 
 /// `Option<Arc<Queue>>` as `Queue`.
@@ -234,8 +266,8 @@ fn peel_holder(ty: &Written) -> &Written {
         };
         let inner = if HOLDERS.contains(&name) {
             match name {
-                "Result" => current.args.first(),
-                "Map" | "HashMap" | "BTreeMap" => current.args.last(),
+                "Result" | "Task" => current.args.first(),
+                "Map" | "HashMap" | "BTreeMap" | "Dictionary" => current.args.last(),
                 _ if current.args.len() == 1 => current.args.first(),
                 _ => None,
             }
@@ -343,7 +375,12 @@ impl Binder {
                     DefKind::Type => {
                         self.entries[entry].parent = Some(parent);
                         // A field or a variant is named under its type: `RunQueue::items`.
-                        if matches!(decl.def.kind, DefKind::Field | DefKind::Variant) {
+                        // In Swift, methods on a type use the same `Type::method` name
+                        // whether declared in the type body or in an `extension`.
+                        if matches!(decl.def.kind, DefKind::Field | DefKind::Variant)
+                            || (file.language == Language::Swift
+                                && decl.def.kind == DefKind::Function)
+                        {
                             let type_name = self.entries[parent].name.clone();
                             self.entries[entry].name = format!("{type_name}::{}", decl.name);
                         }

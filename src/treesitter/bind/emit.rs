@@ -207,6 +207,28 @@ impl Binder {
     /// `new`: the struct literal it is a field of.
     fn bind_node(&self, site: &Site<'_>, node: &mut ir::Node, callee: bool, new: Option<&str>) {
         if asks(node.symbol.as_ref()) {
+            // Swift allows implicit `self.` member access inside methods and
+            // computed properties. Materialize it as `Field(name, [Local("self")])`
+            // so field-leak and wrapper analysis read it identically to explicit `self.x`.
+            if site.reader.language == Language::Swift
+                && node.kind == Kind::Name
+                && site.reader.receiver == Some("self")
+                && !node.name().contains('.')
+                && !site.env.contains_key(node.name())
+                && let Some(&self_ty) = site.env.get("self")
+                && let Some(entry) = self.member_of_type(self_ty, node.name(), callee)
+            {
+                node.kind = Kind::Field;
+                node.symbol = Some(self.entries[entry].symbol.clone());
+                if node.children.is_empty() {
+                    node.children
+                        .push(ir::Node::named(Kind::Local, node.line, "self"));
+                }
+                if let Some(ty) = &mut node.ty {
+                    self.bind_type(site, ty);
+                }
+                return;
+            }
             node.symbol = match node.kind {
                 Kind::Field => {
                     let value = node
@@ -294,6 +316,15 @@ impl Binder {
                 .chain(rest.iter().cloned())
                 .collect::<Vec<_>>()
                 .join(".");
+            return (!self.symbols.contains(&symbol)).then_some(symbol);
+        }
+        if site.reader.language == Language::Swift {
+            if matches!(first.as_str(), "self" | "Self" | "super" | "")
+                || self.package_names.contains_key(first)
+            {
+                return None;
+            }
+            let symbol = path.join(".");
             return (!self.symbols.contains(&symbol)).then_some(symbol);
         }
         if matches!(first.as_str(), "crate" | "self" | "super" | "Self" | "")
@@ -464,8 +495,9 @@ fn binding(import: &Import, language: Language) -> Option<(&str, Vec<String>)> {
     match &import.kind {
         ImportKind::Namespace { alias } | ImportKind::Default { alias } => Some((alias, path)),
         ImportKind::Named { name, alias } => {
-            // Rust writes the name in the path: `use std::time::Instant as Now`.
-            if language != Language::Rust {
+            // Rust and Swift write the name in the path: `use std::time::Instant as Now`,
+            // `import struct Core.Queue`.
+            if !matches!(language, Language::Rust | Language::Swift) {
                 path.push(name.clone());
             }
             Some((alias.as_deref().unwrap_or(name), path))

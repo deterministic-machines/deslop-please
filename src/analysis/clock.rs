@@ -91,12 +91,44 @@ const TYPESCRIPT: &[(&str, Clock)] = &[
     ("@sinonjs/fake-timers.install", Fake),
 ];
 
+/// Swift standard library, Foundation, Dispatch and POSIX clocks/timers, plus
+/// common fake clocks (`swift-clocks`).
+const SWIFT: &[(&str, Clock)] = &[
+    ("Task.sleep", Real),
+    ("Thread.sleep", Real),
+    ("Foundation.Thread.sleep", Real),
+    ("sleep", Real),
+    ("usleep", Real),
+    ("nanosleep", Real),
+    ("Darwin.sleep", Real),
+    ("Darwin.usleep", Real),
+    ("Glibc.sleep", Real),
+    ("Glibc.usleep", Real),
+    ("Date.now", Real),
+    ("Foundation.Date.now", Real),
+    ("Date", Real),
+    ("Foundation.Date", Real),
+    ("CFAbsoluteTimeGetCurrent", Real),
+    ("CACurrentMediaTime", Real),
+    ("ContinuousClock.now", Real),
+    ("SuspendingClock.now", Real),
+    ("DispatchTime.now", Real),
+    ("DispatchWallTime.now", Real),
+    ("DispatchQueue.main.asyncAfter", Real),
+    ("DispatchQueue.global.asyncAfter", Real),
+    ("Timer.scheduledTimer", Real),
+    ("Foundation.Timer.scheduledTimer", Real),
+    ("TestClock", Fake),
+    ("ImmediateClock", Fake),
+];
+
 fn keeping_time(language: Language) -> &'static [(&'static str, Clock)] {
     match language {
         Language::Rust => RUST,
         Language::Go => GO,
         Language::Python => PYTHON,
         Language::TypeScript => TYPESCRIPT,
+        Language::Swift => SWIFT,
     }
 }
 
@@ -224,7 +256,12 @@ fn written_zero(node: &Node) -> bool {
         }
         Kind::Name | Kind::Field => {
             let name = node.name();
-            name == "ZERO" || name.ends_with("::ZERO") || name.ends_with(".ZERO")
+            name == "ZERO"
+                || name.ends_with("::ZERO")
+                || name.ends_with(".ZERO")
+                || name == "zero"
+                || name == ".zero"
+                || name.ends_with(".zero")
         }
         Kind::Call => match node.children.as_slice() {
             [_, only] => written_zero(only),

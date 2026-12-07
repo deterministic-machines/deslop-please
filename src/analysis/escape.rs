@@ -36,7 +36,10 @@ pub(super) fn mark(program: &mut Program, code: &Code<'_>) {
         let language = program.tree.node(item.owner).language;
         let def = code.index.def(field);
         let bare = bare(&item.name);
-        let escapes = (matches!(language, Some(Language::Rust | Language::Go)) && def.exported)
+        let escapes = (matches!(
+            language,
+            Some(Language::Rust | Language::Go | Language::Swift)
+        ) && def.exported)
             || by_name.get(bare).is_some_and(|sites| {
                 sites.iter().any(|site| {
                     !site.is_call
@@ -69,7 +72,9 @@ fn seen_from(
     let tree = &program.tree;
     match language {
         Some(Language::Rust) => tree.is_within(site.from, owner),
-        Some(Language::Go) => tree.package_of(site.from) == tree.package_of(owner),
+        Some(Language::Go | Language::Swift) => {
+            tree.package_of(site.from) == tree.package_of(owner)
+        }
         Some(Language::TypeScript | Language::Python) | None => true,
     }
 }

@@ -7,7 +7,7 @@ use std::process::Command;
 const PROGRAM: &str = env!("CARGO_BIN_EXE_deslop-please");
 
 /// The fixtures whose every file a producer of the IR reads.
-const FIXTURES: [&str; 14] = [
+const FIXTURES: [&str; 15] = [
     "clean",
     "field_leak",
     "gated",
@@ -19,6 +19,7 @@ const FIXTURES: [&str; 14] = [
     "python",
     "shallow",
     "small_types",
+    "swift",
     "tangle",
     "two_crates",
     "typescript",
