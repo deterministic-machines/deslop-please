@@ -203,7 +203,12 @@ impl Lowerer<'_> {
             .iter()
             .filter_map(|entry| self.name(*entry, "simple_identifier"))
             .map(|name| self.code.identifier(name, at, false));
-        let index = ir::Node::new(Kind::Index, at).with(base.into_iter().chain(indices).collect());
+        let index_parts: Vec<ir::Node> = base.into_iter().chain(indices).collect();
+        let index = if (1..=4).contains(&index_parts.len()) {
+            ir::Node::new(Kind::Index, at).with(index_parts)
+        } else {
+            tree(Kind::Other, at, "[]", index_parts)
+        };
         ir::Node::new(Kind::Assign, at).with([index].into_iter().chain(value).collect())
     }
 
@@ -298,6 +303,9 @@ impl Lowerer<'_> {
             }
         }
         self.code.leave();
+        if parts.is_empty() {
+            parts.push(ir::Node::new(Kind::Block, at));
+        }
         ir::Node::new(Kind::Closure, at).with(parts)
     }
 
@@ -334,18 +342,41 @@ impl Lowerer<'_> {
     }
 
     /// `base` and what follows it, in order: `.b` and `?.b` a field of what
-    /// is before, `[i]` an index into it.
+    /// is before, `[i]` an index into it, `(args)` a call on it.
     fn chain(&mut self, parts: &[Node<'_>], at: u32) -> ir::Node {
         let Some((base, suffixes)) = parts.split_first() else {
             return ir::Node::new(Kind::Other, at);
         };
-        let mut value = self.expr(*base);
+        let mut value = if base.kind() == "simple_identifier"
+            && suffixes
+                .first()
+                .is_some_and(|suffix| suffix.kind() == "call_suffix")
+        {
+            self.code.identifier(self.text(*base), at, true)
+        } else {
+            self.expr(*base)
+        };
         for suffix in suffixes {
             value = match suffix.kind() {
                 "indexing_suffix" => {
                     let mut parts = vec![value];
                     parts.extend(self.all(*suffix));
-                    ir::Node::new(Kind::Index, at).with(parts)
+                    if (1..=4).contains(&parts.len()) {
+                        ir::Node::new(Kind::Index, at).with(parts)
+                    } else {
+                        tree(Kind::Other, at, "[]", parts)
+                    }
+                }
+                "call_suffix" => {
+                    let mut call = vec![value];
+                    for part in children(*suffix) {
+                        match part.kind() {
+                            "value_arguments" => call.extend(self.arguments(part)),
+                            "annotated_lambda" => call.push(self.expr(part)),
+                            _ => {}
+                        }
+                    }
+                    ir::Node::new(Kind::Call, at).with(call)
                 }
                 "navigation_suffix" => match children(*suffix).last() {
                     Some(name) if name.kind() == "simple_identifier" => {
@@ -457,8 +488,8 @@ impl Lowerer<'_> {
                     .collect();
                 match operator.as_str() {
                     "" => ir::Node::ungroup(at, argument),
-                    "!!" => tree(Kind::View, at, "!!", argument),
-                    "++" | "--" => {
+                    "!!" if argument.len() == 1 => tree(Kind::View, at, "!!", argument),
+                    "++" | "--" if argument.len() == 1 => {
                         let operation = ir::Node::named(Kind::Op, at, &operator);
                         ir::Node::new(Kind::Assign, at)
                             .with(argument.into_iter().chain([operation]).collect())
@@ -473,11 +504,7 @@ impl Lowerer<'_> {
             | "conjunction_expression"
             | "disjunction_expression"
             | "elvis_expression"
-            | "range_expression" => {
-                let operator = self.operator(node);
-                let parts = self.all(node);
-                tree(Kind::Op, at, &operator, parts)
-            }
+            | "range_expression" => self.binary(node),
             // `x in xs`, `x !in xs`, `x is T`, `x !is T`.
             "check_expression" => {
                 let operator = self.operator(node);
@@ -509,7 +536,7 @@ impl Lowerer<'_> {
             },
             "as_expression" => {
                 let pieces = children(node);
-                let parts = pieces
+                let parts: Vec<ir::Node> = pieces
                     .first()
                     .map(|left| self.expr(*left))
                     .into_iter()
@@ -519,7 +546,11 @@ impl Lowerer<'_> {
                 } else {
                     "as"
                 };
-                let mut view = tree(Kind::View, at, name, parts);
+                let mut view = if parts.len() == 1 {
+                    tree(Kind::View, at, name, parts)
+                } else {
+                    tree(Kind::Other, at, name, parts)
+                };
                 view.ty = pieces.get(1).map(|ty| self.ty(*ty));
                 view
             }
@@ -627,19 +658,69 @@ impl Lowerer<'_> {
                 if base.is_empty() {
                     return self.code.identifier(name, at, true);
                 }
-                asking(Kind::Field, at, name, base)
+                if base.len() == 1 {
+                    asking(Kind::Field, at, name, base)
+                } else {
+                    tree(Kind::Other, at, name, base)
+                }
             }
             "collection_literal" => {
                 let parts = self.all(node);
                 tree(Kind::Other, at, "[]", parts)
             }
-            "spread_expression" => ir::Node::new(Kind::Spread, at).with(self.all(node)),
+            "spread_expression" => {
+                let parts = self.all(node);
+                if parts.len() == 1 {
+                    ir::Node::new(Kind::Spread, at).with(parts)
+                } else {
+                    tree(Kind::Other, at, "*", parts)
+                }
+            }
             "property_declaration" => self.local(node),
             _ => {
                 let parts = self.all(node);
                 tree(Kind::Other, at, kind, parts)
             }
         }
+    }
+
+    /// Unwind left-nested binary expressions iteratively so deeply chained
+    /// `+` / `&&` / `||` expressions stay O(1) in lowering stack depth.
+    fn binary(&mut self, mut node: Node<'_>) -> ir::Node {
+        const BINARY: [&str; 8] = [
+            "additive_expression",
+            "multiplicative_expression",
+            "comparison_expression",
+            "equality_expression",
+            "conjunction_expression",
+            "disjunction_expression",
+            "elvis_expression",
+            "range_expression",
+        ];
+        let mut chain: Vec<(u32, String, Vec<Node<'_>>)> = Vec::new();
+        while BINARY.contains(&node.kind()) {
+            let at = line(node);
+            let operator = self.operator(node);
+            let mut items = children(node).into_iter();
+            let Some(left) = items.next() else {
+                let mut acc = tree(Kind::Op, at, &operator, Vec::new());
+                for (at, operator, rest) in chain.into_iter().rev() {
+                    let mut parts = vec![acc];
+                    parts.extend(rest.into_iter().map(|part| self.expr(part)));
+                    acc = tree(Kind::Op, at, &operator, parts);
+                }
+                return acc;
+            };
+            chain.push((at, operator, items.collect()));
+            node = left;
+        }
+        let mut acc = self.expr(node);
+        for (at, operator, rest) in chain.into_iter().rev() {
+            let mut parts = vec![acc];
+            parts.extend(rest.into_iter().map(|part| self.expr(part)));
+            acc = tree(Kind::Op, at, &operator, parts);
+        }
+        acc
     }
 
     /// `when (x) { a, b -> ...; is T -> ...; else -> ... }`: a branch on
@@ -693,7 +774,11 @@ impl Lowerer<'_> {
             }
         }
         self.code.leave();
-        ir::Node::new(Kind::Branch, at).with(parts)
+        if parts.is_empty() {
+            tree(Kind::Other, at, "when", parts)
+        } else {
+            ir::Node::new(Kind::Branch, at).with(parts)
+        }
     }
 
     /// What a `when` entry tests: a value, `is T` or `in range`.

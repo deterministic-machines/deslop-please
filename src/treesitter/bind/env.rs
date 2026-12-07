@@ -51,9 +51,17 @@ enum Value {
 
 /// What a value evaluates to, when it is a type or a module of the workspace.
 #[derive(Debug, Clone, Copy)]
-enum Found {
+pub(super) enum Found {
     Type(usize),
     Module(NodeId),
+}
+
+/// A Kotlin extension registered in its declaring module.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Extension {
+    pub entry: usize,
+    pub receiver: usize,
+    pub exported: bool,
 }
 
 /// How the code of one def is read: its language, what it calls its
@@ -319,10 +327,20 @@ impl Binder {
     ) -> Env {
         let module = self.scope_of(file, decl.scope);
         let mut env = Env::new();
-        let self_type = self.self_type(entry);
+        let jvm = matches!(reader.language, Language::Java | Language::Kotlin);
+        let has_this = !jvm
+            || decl.def.kind != DefKind::Function
+            || decl.def.params.first().is_some_and(|p| p.name == "this");
+        let self_type = if jvm && decl.def.kind == DefKind::Type {
+            Some(entry)
+        } else {
+            self.self_type(entry)
+        };
         if let Some(parent) = self_type {
-            for name in ["self", "this", "Self"] {
-                env.insert(name.to_owned(), parent);
+            env.insert("Self".to_owned(), parent);
+            if has_this {
+                env.insert("self".to_owned(), parent);
+                env.insert("this".to_owned(), parent);
             }
         }
         for param in decl.def.params.iter().filter(|param| !param.receiver) {
@@ -350,31 +368,41 @@ impl Binder {
         env
     }
 
-    /// A Java or Kotlin field written with no type has the type of its value,
-    /// as a local does: `private val queue = Queue()`. A Kotlin function whose
-    /// first parameter is `this` but not a receiver is an extension of that
-    /// parameter's type.
+    /// Record Kotlin extensions (with their receiver workspace type) and
+    /// Java/Kotlin type supertypes across all files first, then infer untyped
+    /// field types once every type's hierarchy and extensions are known.
     pub(super) fn bind_jvm(&mut self, files: &[Lowered]) {
+        // Pass 1: extensions and supertypes across all JVM files.
         for (index, file) in files.iter().enumerate() {
             if !matches!(file.language, Language::Java | Language::Kotlin) {
                 continue;
             }
-            let reader = Reader {
-                language: file.language,
-                receiver: None,
-                imports: &file.imports,
-            };
             for (at, decl) in file.decls.iter().enumerate() {
                 let entry = self.files[index].decls[at];
-                if decl
-                    .def
-                    .params
-                    .first()
-                    .is_some_and(|param| param.name == "this" && !param.receiver)
-                {
-                    self.extensions.insert(entry);
-                }
                 let module = self.scope_of(index, decl.scope);
+                if file.language == Language::Kotlin
+                    && let Some(param) = decl
+                        .def
+                        .params
+                        .first()
+                        .filter(|param| param.name == "this" && !param.receiver)
+                    && let Some(ty) = param.ty.as_ref().and_then(|ty| written(file.language, ty))
+                    && let Some(receiver) =
+                        self.resolve_written_direct(module, &ty, self.self_type(entry))
+                {
+                    self.extensions.insert(entry, receiver);
+                    let owner = self.entries[entry].owner;
+                    self.module_extensions
+                        .entry(owner)
+                        .or_default()
+                        .entry(decl.name.clone())
+                        .or_default()
+                        .push(Extension {
+                            entry,
+                            receiver,
+                            exported: decl.def.exported,
+                        });
+                }
                 if decl.def.kind == DefKind::Type {
                     let supertypes: Vec<usize> = decl
                         .supertypes
@@ -389,19 +417,46 @@ impl Binder {
                         self.supertypes.insert(entry, supertypes);
                     }
                 }
-                let (DefKind::Field, None, Some(body)) =
-                    (decl.def.kind, &decl.def.ty, &decl.def.body)
-                else {
+            }
+        }
+        // Pass 2: infer untyped field types once all supertypes and extensions exist.
+        for _ in 0..4 {
+            let mut changed = false;
+            for (index, file) in files.iter().enumerate() {
+                if !matches!(file.language, Language::Java | Language::Kotlin) {
                     continue;
-                };
-                let env: Env = self
-                    .self_type(entry)
-                    .map(|ty| ("this".to_owned(), ty))
-                    .into_iter()
-                    .collect();
-                if let Some(ty) = self.init_type(reader, module, &env, &Init::Value(body.clone())) {
-                    self.field_types.insert(entry, ty);
                 }
+                let reader = Reader {
+                    language: file.language,
+                    receiver: None,
+                    imports: &file.imports,
+                };
+                for (at, decl) in file.decls.iter().enumerate() {
+                    let entry = self.files[index].decls[at];
+                    if self.field_types.contains_key(&entry) {
+                        continue;
+                    }
+                    let (DefKind::Field, None, Some(body)) =
+                        (decl.def.kind, &decl.def.ty, &decl.def.body)
+                    else {
+                        continue;
+                    };
+                    let module = self.scope_of(index, decl.scope);
+                    let env: Env = self
+                        .self_type(entry)
+                        .map(|ty| ("this".to_owned(), ty))
+                        .into_iter()
+                        .collect();
+                    if let Some(ty) =
+                        self.init_type(reader, module, &env, &Init::Value(body.clone()))
+                    {
+                        self.field_types.insert(entry, ty);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
             }
         }
     }
@@ -416,13 +471,13 @@ impl Binder {
         match init {
             Init::Value(node) => match reader.value(node)? {
                 Value::Struct(path) => self.type_from_path(module, env, &path),
-                Value::Call(callee) => self.callee_return(module, env, &callee),
+                Value::Call(callee) => self.callee_return(module, env, reader.language, &callee),
                 Value::Chain { base, fields } => {
                     let chain = Recv::Chain {
                         base: Box::new(base),
                         fields,
                     };
-                    match self.eval_receiver(module, env, &chain)? {
+                    match self.eval_receiver(module, env, reader.language, &chain)? {
                         Found::Type(ty) => Some(ty),
                         Found::Module(_) => None,
                     }
@@ -430,13 +485,13 @@ impl Binder {
                 Value::Var(name) => env
                     .get(&name)
                     .copied()
-                    .or_else(|| self.swift_self_member_type(module, env, &name)),
+                    .or_else(|| self.implicit_self_member_type(reader.language, env, &name)),
             },
             Init::TupleElement { call, index } => {
                 let Value::Call(callee) = reader.value(call)? else {
                     return None;
                 };
-                let function = self.resolve_callee(module, env, &callee)?;
+                let function = self.resolve_callee(module, env, reader.language, &callee)?;
                 self.return_tuple_types
                     .get(&function)?
                     .get(*index)
@@ -504,14 +559,80 @@ impl Binder {
         &self,
         module: NodeId,
         env: &Env,
+        language: Language,
         receiver: &Recv,
         member: &str,
         is_call: bool,
     ) -> Option<usize> {
-        match self.eval_receiver(module, env, receiver)? {
+        match self.eval_receiver(module, env, language, receiver)? {
             Found::Module(node) => self.module_member(node, member),
             Found::Type(ty) => self.member_of_type(ty, member, is_call),
         }
+    }
+
+    /// A Kotlin extension named `name` in scope in `module` whose receiver
+    /// type is `recv_ty` or one of its supertypes.
+    pub(super) fn extension_for(
+        &self,
+        module: NodeId,
+        recv_ty: usize,
+        name: &str,
+    ) -> Option<usize> {
+        let match_list = |candidates: &[Extension], require_exported: bool| {
+            self.inherited(recv_ty, |ty| {
+                candidates
+                    .iter()
+                    .find(|ext| ext.receiver == ty && (!require_exported || ext.exported))
+                    .map(|ext| ext.entry)
+            })
+        };
+        if let Some(candidates) = self
+            .module_extensions
+            .get(&module)
+            .and_then(|names| names.get(name))
+            && let Some(found) = match_list(candidates, false)
+        {
+            return Some(found);
+        }
+        if let Some(&imported) = self
+            .module_imports
+            .get(&module)
+            .and_then(|imports| imports.get(name))
+        {
+            if let Some(&target) = self.extensions.get(&imported)
+                && self
+                    .inherited(recv_ty, |ty| (ty == target).then_some(ty))
+                    .is_some()
+            {
+                return Some(imported);
+            }
+            let owner = self.entries[imported].owner;
+            let declared = &self.entries[imported].name;
+            if let Some(candidates) = self
+                .module_extensions
+                .get(&owner)
+                .and_then(|names| names.get(declared))
+                && let Some(found) = match_list(candidates, owner != module)
+            {
+                return Some(found);
+            }
+        }
+        for &glob in self
+            .module_globs
+            .get(&module)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            if let Some(candidates) = self
+                .module_extensions
+                .get(&glob)
+                .and_then(|names| names.get(name))
+                && let Some(found) = match_list(candidates, glob != module)
+            {
+                return Some(found);
+            }
+        }
+        None
     }
 
     pub(super) fn member_of_type(
@@ -561,14 +682,24 @@ impl Binder {
         None
     }
 
-    fn resolve_callee(&self, module: NodeId, env: &Env, callee: &Callee) -> Option<usize> {
+    fn resolve_callee(
+        &self,
+        module: NodeId,
+        env: &Env,
+        language: Language,
+        callee: &Callee,
+    ) -> Option<usize> {
         match callee {
             Callee::Path(segments) => self.resolve_path_in_env(module, env, segments),
             Callee::Method { receiver, method } => {
-                match self.eval_receiver(module, env, receiver)? {
-                    Found::Type(ty) => {
-                        self.inherited(ty, |ty| self.type_methods.get(&ty)?.get(method).copied())
-                    }
+                match self.eval_receiver(module, env, language, receiver)? {
+                    Found::Type(ty) => self
+                        .inherited(ty, |ty| self.type_methods.get(&ty)?.get(method).copied())
+                        .or_else(|| {
+                            (language == Language::Kotlin)
+                                .then(|| self.extension_for(module, ty, method))
+                                .flatten()
+                        }),
                     Found::Module(target) => self.module_member(target, method),
                 }
             }
@@ -576,23 +707,36 @@ impl Binder {
     }
 
     /// The workspace type a call returns.
-    fn callee_return(&self, module: NodeId, env: &Env, callee: &Callee) -> Option<usize> {
+    fn callee_return(
+        &self,
+        module: NodeId,
+        env: &Env,
+        language: Language,
+        callee: &Callee,
+    ) -> Option<usize> {
         match callee {
             Callee::Path(segments) => {
                 let entry = self.resolve_path_in_env(module, env, segments)?;
                 self.returned(entry)
             }
-            Callee::Method { receiver, method } => match self
-                .eval_receiver(module, env, receiver)?
-            {
-                Found::Type(ty) => {
-                    if let Some(member) = self.type_methods.get(&ty).and_then(|m| m.get(method)) {
-                        return self.returned(*member);
+            Callee::Method { receiver, method } => {
+                match self.eval_receiver(module, env, language, receiver)? {
+                    Found::Type(ty) => {
+                        if let Some(member) = self
+                            .inherited(ty, |ty| self.type_methods.get(&ty)?.get(method).copied())
+                        {
+                            return self.returned(member);
+                        }
+                        if language == Language::Kotlin
+                            && let Some(ext) = self.extension_for(module, ty, method)
+                        {
+                            return self.returned(ext);
+                        }
+                        TRANSPARENT_METHODS.contains(&method.as_str()).then_some(ty)
                     }
-                    TRANSPARENT_METHODS.contains(&method.as_str()).then_some(ty)
+                    Found::Module(target) => self.returned(self.module_member(target, method)?),
                 }
-                Found::Module(target) => self.returned(self.module_member(target, method)?),
-            },
+            }
         }
     }
 
@@ -608,24 +752,44 @@ impl Binder {
 
     /// What `expression` evaluates to, when it is a type or a module of the
     /// workspace.
-    fn eval_receiver(&self, module: NodeId, env: &Env, expression: &Recv) -> Option<Found> {
+    pub(super) fn eval_receiver(
+        &self,
+        module: NodeId,
+        env: &Env,
+        language: Language,
+        expression: &Recv,
+    ) -> Option<Found> {
         match expression {
             Recv::SelfValue => env.get("self").copied().map(Found::Type),
             Recv::Local(name) => env
                 .get(name)
                 .copied()
-                .or_else(|| self.swift_self_member_type(module, env, name))
+                .or_else(|| self.implicit_self_member_type(language, env, name))
                 .map(Found::Type),
             Recv::Path(segments) => {
                 if let [name] = segments.as_slice() {
-                    if name == "self" || name == "this" || name == "Self" {
+                    if name == "this" {
+                        return env
+                            .get("this")
+                            .or_else(|| env.get("self"))
+                            .copied()
+                            .map(Found::Type);
+                    }
+                    if name == "self" || name == "Self" {
                         return env.get("self").copied().map(Found::Type);
                     }
                     if let Some(&ty) = env.get(name) {
                         return Some(Found::Type(ty));
                     }
                 }
-                let entry = self.resolve_path(module, segments)?;
+                let Some(entry) = self.resolve_path(module, segments) else {
+                    if let [name] = segments.as_slice() {
+                        return self
+                            .implicit_self_member_type(language, env, name)
+                            .map(Found::Type);
+                    }
+                    return None;
+                };
                 let found = &self.entries[entry];
                 match found.kind {
                     DefKind::Type => Some(Found::Type(self.resolve_alias(entry))),
@@ -634,26 +798,33 @@ impl Binder {
                 }
             }
             Recv::Chain { base, fields } => {
-                let mut current = self.eval_receiver(module, env, base)?;
-                let is_swift = self.tree.node(module).language == Some(Language::Swift);
+                let mut current = self.eval_receiver(module, env, language, base)?;
+                let getter_properties = matches!(language, Language::Swift | Language::Kotlin);
                 for field in fields {
                     current = match current {
                         Found::Type(ty) => {
                             let next = self
-                                .type_fields
-                                .get(&ty)
-                                .and_then(|fields| fields.get(field))
-                                .and_then(|field| self.field_types.get(field))
-                                .copied()
+                                .inherited(ty, |ty| {
+                                    let field = self.type_fields.get(&ty)?.get(field)?;
+                                    self.field_types.get(field).copied()
+                                })
                                 .or_else(|| {
-                                    if !is_swift {
-                                        return None;
-                                    }
-                                    let &member = self.type_methods.get(&ty)?.get(field)?;
+                                    let member = self.inherited(ty, |ty| {
+                                        self.type_methods.get(&ty)?.get(field).copied()
+                                    })?;
                                     match self.entries[member].kind {
                                         DefKind::Type => Some(self.resolve_alias(member)),
-                                        _ => self.return_types.get(&member).copied(),
+                                        _ if getter_properties => {
+                                            self.return_types.get(&member).copied()
+                                        }
+                                        _ => None,
                                     }
+                                })
+                                .or_else(|| {
+                                    (language == Language::Kotlin)
+                                        .then(|| self.extension_for(module, ty, field))
+                                        .flatten()
+                                        .and_then(|ext| self.return_types.get(&ext).copied())
                                 })?;
                             Found::Type(next)
                         }
@@ -670,24 +841,40 @@ impl Binder {
                 }
                 Some(current)
             }
-            Recv::Call(callee) => self.callee_return(module, env, callee).map(Found::Type),
+            Recv::Call(callee) => self
+                .callee_return(module, env, language, callee)
+                .map(Found::Type),
             Recv::Unknown => None,
         }
     }
 
-    /// In Swift, an unqualified member name inside a method refers to `self.<name>`.
-    fn swift_self_member_type(&self, module: NodeId, env: &Env, name: &str) -> Option<usize> {
-        if self.tree.node(module).language != Some(Language::Swift) {
-            return None;
+    /// The workspace type of an unqualified member of `self` (Swift) or `this`
+    /// (Java/Kotlin), following supertypes.
+    fn implicit_self_member_type(
+        &self,
+        language: Language,
+        env: &Env,
+        name: &str,
+    ) -> Option<usize> {
+        let self_ty = match language {
+            Language::Swift => *env.get("self")?,
+            Language::Java | Language::Kotlin => *env.get("this")?,
+            _ => return None,
+        };
+        if let Some(ty) = self.inherited(self_ty, |ty| {
+            let field = self.type_fields.get(&ty)?.get(name)?;
+            self.field_types.get(field).copied()
+        }) {
+            return Some(ty);
         }
-        let &self_ty = env.get("self")?;
-        if let Some(&field) = self.type_fields.get(&self_ty).and_then(|f| f.get(name)) {
-            return self.field_types.get(&field).copied();
-        }
-        let &member = self.type_methods.get(&self_ty).and_then(|m| m.get(name))?;
+        let member =
+            self.inherited(self_ty, |ty| self.type_methods.get(&ty)?.get(name).copied())?;
         match self.entries[member].kind {
             DefKind::Type => Some(self.resolve_alias(member)),
-            _ => self.return_types.get(&member).copied(),
+            _ if matches!(language, Language::Swift | Language::Kotlin) => {
+                self.return_types.get(&member).copied()
+            }
+            _ => None,
         }
     }
 }

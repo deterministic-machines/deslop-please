@@ -116,7 +116,7 @@ impl<'s> Lowerer<'s> {
                 self.type_declaration(node, None);
             }
             "function_declaration" => self.function(node, None, Place::Top),
-            "property_declaration" => self.property(node, None, Place::Top, &mut Vec::new()),
+            "property_declaration" => self.property(node, None, Place::Top, &[], &mut Vec::new()),
             "type_alias" => self.type_alias(node, None),
             _ => {}
         }
@@ -459,12 +459,7 @@ impl<'s> Lowerer<'s> {
         let at = line(member);
         match member.kind() {
             "property_declaration" => {
-                self.code.enter();
-                for name in constructor {
-                    self.code.declare(name);
-                }
-                self.property(member, Some(owner), place, parts);
-                self.code.leave();
+                self.property(member, Some(owner), place, constructor, parts);
             }
             "function_declaration" => self.function(member, Some(owner), place),
             "class_declaration" | "object_declaration" => {
@@ -698,6 +693,7 @@ impl<'s> Lowerer<'s> {
         node: Node<'_>,
         owner: Option<usize>,
         place: Place,
+        constructor: &[String],
         parts: &mut Vec<ir::Node>,
     ) {
         let Some(declaration) = children(node)
@@ -751,11 +747,19 @@ impl<'s> Lowerer<'s> {
                 self.code.bind("field", ty.clone(), None);
                 Some(self.function_body(getter))
             }
-            None => value.map(|value| self.expr(value)),
+            None => {
+                for name in constructor {
+                    self.code.declare(name);
+                }
+                value.map(|value| self.expr(value))
+            }
         };
         let bindings = self.code.end(saved);
         if let (Some(_), Some(value)) = (getter, value) {
             let saved = self.code.begin(is_static);
+            for name in constructor {
+                self.code.declare(name);
+            }
             parts.push(self.expr(value));
             self.code.end(saved);
         }

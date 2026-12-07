@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 
-use super::{BUILD_FILES, is_build};
+use super::{BUILD_FILES, is_build, is_build_root};
 use crate::Error;
 use crate::tree::{NodeId, NodeKind};
 use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout, relative_path};
@@ -100,6 +100,8 @@ pub(in crate::treesitter::lang) fn discover(
 fn walker(root: &Path) -> WalkBuilder {
     let mut walk = WalkBuilder::new(root);
     walk.standard_filters(true);
+    walk.git_global(false);
+    walk.git_exclude(false);
     walk.follow_links(false);
     walk.sort_by_file_path(|a, b| a.cmp(b));
     walk.filter_entry(|entry| {
@@ -109,7 +111,12 @@ fn walker(root: &Path) -> WalkBuilder {
             .to_str()
             .is_some_and(|name| OUTPUT_DIRECTORIES.contains(&name));
         // Only a build's own output: `com/example/build` is a package.
-        !(is_dir && output && entry.path().parent().is_some_and(is_build))
+        !(is_dir
+            && output
+            && entry
+                .path()
+                .parent()
+                .is_some_and(|parent| is_build(parent) || is_build_root(parent)))
     });
     walk
 }
@@ -150,12 +157,21 @@ fn build_names(root: &Path, layout: &WorkspaceLayout) -> HashMap<PathBuf, String
         .iter()
         .map(|(directory, name)| {
             let taken = counts[name.as_str()] > 1 || other_language(name);
-            let name = if taken && directory != root {
+            let mut resolved = if taken && directory != root {
                 relative_path(root, directory)
             } else {
                 name.clone()
             };
-            (directory.clone(), name)
+            if other_language(&resolved) {
+                let base = format!("{resolved}-jvm");
+                resolved = base.clone();
+                let mut suffix = 2;
+                while other_language(&resolved) {
+                    resolved = format!("{base}-{suffix}");
+                    suffix += 1;
+                }
+            }
+            (directory.clone(), resolved)
         })
         .collect()
 }
@@ -217,60 +233,133 @@ fn root_project_name(settings: &str) -> Option<String> {
 /// The segments of the `package` a Java or Kotlin file declares, before
 /// any import or declaration; none when it declares none.
 pub(super) fn declared_package(source: &str) -> Vec<String> {
-    let mut in_comment = false;
-    for raw in source.lines() {
-        let mut line = String::new();
-        let mut rest = raw;
-        loop {
-            if in_comment {
-                match rest.find("*/") {
-                    Some(end) => {
-                        rest = &rest[end + 2..];
-                        in_comment = false;
-                    }
-                    None => break,
+    let bytes = source.as_bytes();
+    let mut pos = 0;
+    loop {
+        pos = skip_trivia(bytes, pos);
+        if bytes.get(pos) == Some(&b'@') {
+            pos = skip_annotation(bytes, pos);
+            continue;
+        }
+        break;
+    }
+    let rest = &source[pos..];
+    let Some(after) = rest.strip_prefix("package") else {
+        return Vec::new();
+    };
+    if !after.starts_with(char::is_whitespace) && !after.starts_with("/*") {
+        return Vec::new();
+    }
+    // Strip inline comments up to the line break or `;` that ends the declaration.
+    let mut cleaned = String::new();
+    let mut tail = after;
+    while !tail.is_empty() {
+        if let Some(after_block) = tail.strip_prefix("/*") {
+            match after_block.find("*/") {
+                Some(end) => {
+                    tail = &after_block[end + 2..];
+                    cleaned.push(' ');
                 }
-            } else {
-                let block = rest.find("/*");
-                let comment = rest.find("//");
-                match (block, comment) {
-                    (Some(block), comment) if comment.is_none_or(|comment| block < comment) => {
-                        line.push_str(&rest[..block]);
-                        rest = &rest[block + 2..];
-                        in_comment = true;
-                    }
-                    (_, Some(comment)) => {
-                        line.push_str(&rest[..comment]);
+                None => break,
+            }
+        } else if tail.starts_with("//") || tail.starts_with(';') || tail.starts_with('\n') {
+            break;
+        } else {
+            let ch = tail.chars().next().unwrap();
+            cleaned.push(ch);
+            tail = &tail[ch.len_utf8()..];
+        }
+    }
+    cleaned
+        .trim()
+        .split('.')
+        .map(|segment| segment.trim().trim_matches('`').to_owned())
+        .filter(|segment| !segment.is_empty())
+        .collect()
+}
+
+/// Advance past whitespace, `//` line comments, and `/* ... */` block comments.
+fn skip_trivia(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() {
+        if bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        } else if bytes[pos..].starts_with(b"//") {
+            pos += 2;
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+        } else if bytes[pos..].starts_with(b"/*") {
+            pos += 2;
+            while pos + 1 < bytes.len() && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/') {
+                pos += 1;
+            }
+            pos = (pos + 2).min(bytes.len());
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Advance past a leading `@...` annotation (including `@file:Suppress(...)`
+/// or `@file:[...]` spanning multiple lines).
+fn skip_annotation(bytes: &[u8], mut pos: usize) -> usize {
+    // Consume `@` and the annotation's target/name (`@file:JvmName`, `@pkg.Ann`).
+    pos += 1;
+    while pos < bytes.len()
+        && (bytes[pos].is_ascii_alphanumeric()
+            || matches!(bytes[pos], b'_' | b'$' | b'.' | b':' | b'`'))
+    {
+        pos += 1;
+    }
+    pos = skip_trivia(bytes, pos);
+    if !matches!(bytes.get(pos), Some(b'(' | b'[')) {
+        return pos;
+    }
+    let mut depth: usize = 0;
+    while pos < bytes.len() {
+        pos = skip_trivia(bytes, pos);
+        if pos >= bytes.len() {
+            break;
+        }
+        if bytes[pos..].starts_with(b"\"\"\"") {
+            pos += 3;
+            while pos + 2 < bytes.len() && !bytes[pos..].starts_with(b"\"\"\"") {
+                pos += 1;
+            }
+            pos = (pos + 3).min(bytes.len());
+            continue;
+        }
+        match bytes[pos] {
+            b'"' | b'\'' => {
+                let quote = bytes[pos];
+                pos += 1;
+                while pos < bytes.len() {
+                    if bytes[pos] == b'\\' {
+                        pos = (pos + 2).min(bytes.len());
+                    } else if bytes[pos] == quote {
+                        pos += 1;
                         break;
-                    }
-                    _ => {
-                        line.push_str(rest);
-                        break;
+                    } else {
+                        pos += 1;
                     }
                 }
             }
+            b'(' | b'[' => {
+                depth += 1;
+                pos += 1;
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                pos += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => pos += 1,
         }
-        let line = line.trim();
-        // A file annotation (`@file:JvmName("Queues")`) comes first.
-        if line.is_empty() || line.starts_with('@') {
-            continue;
-        }
-        let Some(name) = line
-            .strip_prefix("package")
-            .filter(|rest| rest.starts_with(char::is_whitespace))
-        else {
-            return Vec::new();
-        };
-        // `package a; import b.C;` may share a line.
-        let name = name.split(';').next().unwrap_or_default();
-        return name
-            .trim()
-            .split('.')
-            .map(|segment| segment.trim().trim_matches('`').to_owned())
-            .filter(|segment| !segment.is_empty())
-            .collect();
     }
-    Vec::new()
+    pos
 }
 
 /// The source set a build's `src/<set>/...` file is in.
@@ -517,8 +606,73 @@ mod tests {
         assert_eq!(declared_package("package a.`when`\n"), ["a", "when"]);
         assert_eq!(declared_package("/** doc */ package a; // x\n"), ["a"]);
         assert_eq!(declared_package("package q; class One {}\n"), ["q"]);
+        assert_eq!(
+            declared_package(
+                "@file:Suppress(\n  \"UNUSED\",\n  \"DEPRECATION\"\n)\npackage com.example\n"
+            ),
+            ["com", "example"]
+        );
+        assert_eq!(
+            declared_package(
+                "@file:[\n  JvmName(\"Queues\")\n  Suppress(\"a)b\")\n]\npackage com.example\n"
+            ),
+            ["com", "example"]
+        );
+        assert_eq!(
+            declared_package("@Deprecated(since = \"1.0\") package com.example;\n"),
+            ["com", "example"]
+        );
         assert!(declared_package("import a.b;\npackage c;\n").is_empty());
         assert!(declared_package("class packaged {}\n").is_empty());
+    }
+
+    #[test]
+    fn a_root_build_collision_with_another_language_and_gradle_root_output_are_handled() {
+        let temp = TempWorkspace::new("jvm-root-collision");
+        let root = temp.path();
+        write(
+            root,
+            "settings.gradle.kts",
+            "rootProject.name = \"app\"\ninclude(\"core\")\n",
+        );
+        write(root, "build/Generated.java", "package gen;\n");
+        write(
+            root,
+            "src/main/java/com/example/Main.java",
+            "package com.example;\n",
+        );
+        write(
+            root,
+            "src/main/kotlin/com/example/Helper.kt",
+            "package com.example\n",
+        );
+        let mut layout = WorkspaceLayout::new(root.to_path_buf());
+        let rust_pkg = layout.tree.child_with_lang(
+            layout.tree.root(),
+            NodeKind::Package,
+            "app",
+            Some(Language::Rust),
+        );
+        layout.package_names.insert("app".to_owned(), rust_pkg);
+        discover(root, &mut layout, Language::Java, ".java").unwrap();
+        discover(root, &mut layout, Language::Kotlin, ".kt").unwrap();
+        let paths: Vec<&str> = layout.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert!(
+            !paths.contains(&"build/Generated.java"),
+            "root `build/` under `settings.gradle.kts` is skipped: {paths:?}"
+        );
+        assert_eq!(
+            display(&layout, "src/main/java/com/example/Main.java"),
+            "app-jvm.com.example"
+        );
+        assert_eq!(
+            layout.file_to_module["src/main/java/com/example/Main.java"],
+            layout.file_to_module["src/main/kotlin/com/example/Helper.kt"],
+            "Java and Kotlin still share the disambiguated JVM package"
+        );
+        let jvm_pkg = layout.package_names["app-jvm"];
+        assert_ne!(jvm_pkg, rust_pkg);
+        assert_eq!(layout.tree.node(jvm_pkg).language, Some(Language::Java));
     }
 
     #[test]

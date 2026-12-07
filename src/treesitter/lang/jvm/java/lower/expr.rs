@@ -193,10 +193,11 @@ impl Lowerer<'_> {
             "explicit_constructor_invocation" => {
                 let mut parts = Vec::new();
                 if let Some(constructor) = node.child_by_field_name("constructor") {
-                    let mut callee = ir::Node::named(Kind::Local, at, self.text(constructor));
-                    if let Some(object) = node.child_by_field_name("object") {
-                        callee.children.push(self.expr(object));
-                    }
+                    let name = self.text(constructor);
+                    let callee = match node.child_by_field_name("object") {
+                        Some(object) => tree(Kind::Field, at, name, vec![self.expr(object)]),
+                        None => ir::Node::named(Kind::Local, at, name),
+                    };
                     parts.push(callee);
                 }
                 parts.extend(
@@ -204,7 +205,11 @@ impl Lowerer<'_> {
                         .map(|arguments| self.all(arguments))
                         .unwrap_or_default(),
                 );
-                ir::Node::new(Kind::Call, at).with(parts)
+                if parts.is_empty() {
+                    tree(Kind::Other, at, "constructor", parts)
+                } else {
+                    ir::Node::new(Kind::Call, at).with(parts)
+                }
             }
             kind if TYPES.contains(&kind) => {
                 let class = node
@@ -429,10 +434,10 @@ impl Lowerer<'_> {
                     // `Outer.this` is the instance of a class around.
                     return ir::Node::named(Kind::Local, at, "this");
                 }
-                let object = node
-                    .child_by_field_name("object")
-                    .map(|object| self.expr(object));
-                asking(Kind::Field, at, name, object.into_iter().collect())
+                match node.child_by_field_name("object") {
+                    Some(object) => asking(Kind::Field, at, name, vec![self.expr(object)]),
+                    None => asking(Kind::Name, at, name, Vec::new()),
+                }
             }
             "method_invocation" => {
                 let name = node
@@ -537,16 +542,7 @@ impl Lowerer<'_> {
                 parts.push(ir::Node::named(Kind::Op, at, operator));
                 ir::Node::new(Kind::Assign, at).with(parts)
             }
-            "binary_expression" => {
-                let operator = node
-                    .child_by_field_name("operator")
-                    .map_or("", |operator| self.text(operator));
-                let mut parts = Vec::new();
-                for field in ["left", "right"] {
-                    parts.extend(node.child_by_field_name(field).map(|part| self.expr(part)));
-                }
-                tree(Kind::Op, at, operator, parts)
-            }
+            "binary_expression" => self.binary(node),
             "unary_expression" => {
                 let operator = node
                     .child_by_field_name("operator")
@@ -617,6 +613,9 @@ impl Lowerer<'_> {
                 }
                 parts.extend(node.child_by_field_name("body").map(|body| self.expr(body)));
                 self.code.leave();
+                if parts.is_empty() {
+                    parts.push(ir::Node::new(Kind::Block, at));
+                }
                 ir::Node::new(Kind::Closure, at).with(parts)
             }
             "method_reference" => {
@@ -629,14 +628,18 @@ impl Lowerer<'_> {
                     | "array_type" => self.type_node(*base),
                     _ => self.expr(*base),
                 });
-                match parts.get(1).filter(|name| name.kind() == "identifier") {
-                    Some(name) => asking(
+                match parts
+                    .iter()
+                    .skip(1)
+                    .find(|part| part.kind() == "identifier")
+                {
+                    Some(name) if base.is_some() => asking(
                         Kind::Field,
                         at,
                         self.text(*name),
                         base.into_iter().collect(),
                     ),
-                    None => tree(Kind::Other, at, "::new", base.into_iter().collect()),
+                    _ => tree(Kind::Other, at, "::new", base.into_iter().collect()),
                 }
             }
             "class_literal" => {
@@ -668,6 +671,44 @@ impl Lowerer<'_> {
                 tree(Kind::Other, at, kind, parts)
             }
         }
+    }
+
+    /// Unwind left-nested binary expressions iteratively so deeply chained
+    /// `+` / `&&` / `||` expressions stay O(1) in lowering stack depth.
+    fn binary(&mut self, mut node: Node<'_>) -> ir::Node {
+        let mut chain = Vec::new();
+        while node.kind() == "binary_expression" {
+            let at = line(node);
+            let operator = node
+                .child_by_field_name("operator")
+                .map_or("", |operator| self.text(operator));
+            let Some(left) = node.child_by_field_name("left") else {
+                let mut parts = Vec::new();
+                if let Some(right) = node.child_by_field_name("right") {
+                    parts.push(self.expr(right));
+                }
+                let mut acc = tree(Kind::Op, at, operator, parts);
+                for (at, operator, right) in chain.into_iter().rev() {
+                    let mut parts = vec![acc];
+                    if let Some(right) = right {
+                        parts.push(self.expr(right));
+                    }
+                    acc = tree(Kind::Op, at, operator, parts);
+                }
+                return acc;
+            };
+            chain.push((at, operator, node.child_by_field_name("right")));
+            node = left;
+        }
+        let mut acc = self.expr(node);
+        for (at, operator, right) in chain.into_iter().rev() {
+            let mut parts = vec![acc];
+            if let Some(right) = right {
+                parts.push(self.expr(right));
+            }
+            acc = tree(Kind::Op, at, operator, parts);
+        }
+        acc
     }
 
     /// A type written where a value is, as what `new` makes or a method

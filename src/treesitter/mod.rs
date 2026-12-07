@@ -59,9 +59,9 @@ pub fn ir(
 }
 
 /// The stack each thread that reads files gets, and the one that binds
-/// and lints them: room for code nested tens of thousands deep. Only the
+/// and lints them: room for deeply nested generated expressions. Only the
 /// pages a thread touches take memory.
-pub(crate) const STACK: usize = 256 << 20;
+pub(crate) const STACK: usize = 32 << 20;
 
 /// The number of lines of `source`, blank and comment lines too.
 pub(crate) fn line_count(source: &str) -> usize {
@@ -85,15 +85,8 @@ fn load<T>(
     let swift = SwiftFrontend;
     let java = JvmFrontend::new(Language::Java);
     let kotlin = JvmFrontend::new(Language::Kotlin);
-    let all: [&dyn LanguageFrontend; 7] = [
-        &rust,
-        &typescript,
-        &go,
-        &python,
-        &swift,
-        &java,
-        &kotlin,
-    ];
+    let all: [&dyn LanguageFrontend; 7] =
+        [&rust, &typescript, &go, &python, &swift, &java, &kotlin];
     let frontends: Vec<&dyn LanguageFrontend> = all
         .into_iter()
         .filter(|frontend| {

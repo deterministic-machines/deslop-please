@@ -570,7 +570,7 @@ impl Binder {
     /// Resolve `ty` directly without peeling holder wrappers (`Option<T>`,
     /// `Array<T>`), used for `impl` / `extension` targets so `extension [Item]`
     /// does not attach to `Item`.
-    fn resolve_written_direct(
+    pub(super) fn resolve_written_direct(
         &self,
         module: NodeId,
         ty: &Written,

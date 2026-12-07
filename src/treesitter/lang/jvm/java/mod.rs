@@ -480,4 +480,219 @@ class User {
             Some(Wrapper::Accessor { .. })
         ));
     }
+
+    #[test]
+    fn inherited_field_leaks_chaining_static_methods_method_refs_and_clocks() {
+        let temp = TempWorkspace::new("java-regressions");
+        let root = temp.path();
+        write(
+            root,
+            "pom.xml",
+            "<project><artifactId>shop</artifactId></project>\n",
+        );
+        write(
+            root,
+            "src/main/java/q/Queue.java",
+            r#"
+package q;
+
+public class Queue {
+    public void push(int x) {}
+    public static <T> void bar(T x) {}
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/q/Util.java",
+            r#"
+package q;
+
+public class Util {
+    public static int ping() { return 1; }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/q/Base.java",
+            r#"
+package q;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class Base {
+    private int secret;
+    protected final List<String> items = new ArrayList<>();
+    protected Queue queue;
+
+    public Queue getQueue() { return queue; }
+    public int ping() { return secret; }
+    public void work() { secret += 1; }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/app/Sub.java",
+            r#"
+package app;
+
+import static q.Util.ping;
+import q.Base;
+import q.Queue;
+import java.util.function.Consumer;
+
+public class Sub extends Base {
+    public void leak() {
+        items.add("x");
+    }
+
+    public void chain() {
+        queue.push(1);
+        getQueue().push(2);
+        Consumer<String> ref = Queue::<String>bar;
+        ref.accept("a");
+    }
+
+    public static int staticCallsImported() {
+        return ping();
+    }
+
+    class Inner extends Base {
+        Inner(Sub outer) {
+            outer.super();
+        }
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/app/Outer.java",
+            r#"
+package app;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class Outer {
+    private final List<String> outerItems = new ArrayList<>();
+    public void work() { outerItems.add("a"); }
+
+    public static class PlainNested {
+        private int unused;
+        public final List<String> data = new ArrayList<>();
+    }
+
+    public static class GuardedNested {
+        private int kept;
+        public final List<String> leaked = new ArrayList<>();
+        public void bump() { kept += 1; }
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/app/Caller.java",
+            r#"
+package app;
+
+public class Caller {
+    void touch(Outer.PlainNested plain, Outer.GuardedNested guarded) {
+        plain.data.add("a");
+        guarded.leaked.add("b");
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/java/app/ClockTest.java",
+            r#"
+package app;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+
+class ClockTest {
+    void injectedClockIsAllowed(Clock fixedClock) {
+        Instant.now(fixedClock);
+        LocalDate.now(fixedClock);
+        Instant.now(Clock.fixed(Instant.EPOCH, ZoneOffset.UTC));
+    }
+
+    void realClockIsReported() {
+        Instant.now();
+        LocalDate.now(ZoneOffset.UTC);
+        Clock.systemUTC();
+    }
+}
+"#,
+        );
+
+        let workspace = crate::treesitter::ir(root, &Configuration::default(), &[Language::Java])
+            .expect("ir builds");
+        let problems = crate::ir::validate(&workspace);
+        assert!(problems.is_empty(), "invalid IR: {problems:?}");
+
+        let program = crate::analysis::analyze(&workspace);
+        let leaks: Vec<_> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .collect();
+        let leak_messages: Vec<&str> = leaks.iter().map(|d| d.message.as_str()).collect();
+
+        // Inherited bare `items.add("x")` in `Sub` leaks `Base::items`.
+        assert!(
+            leaks.iter().any(|d| d.key.ends_with("Base::items")),
+            "expected inherited field leak for Base::items, got: {leak_messages:?}"
+        );
+        // `PlainNested` has no methods working on its own fields -> no false leak.
+        assert!(
+            !leaks.iter().any(|d| d.key.contains("PlainNested")),
+            "unexpected leak on PlainNested without methods: {leak_messages:?}"
+        );
+        // `GuardedNested` reports `Outer::GuardedNested`, not `Outer`.
+        let guarded = leaks
+            .iter()
+            .find(|d| d.key.ends_with("Outer::GuardedNested::leaked"))
+            .unwrap_or_else(|| panic!("expected GuardedNested leak, got: {leak_messages:?}"));
+        assert!(
+            guarded.message.contains("outside `Outer::GuardedNested`"),
+            "wrong owner name in message: {}",
+            guarded.message
+        );
+
+        // Inherited field and method chaining + generic method reference.
+        let chain = item(&program, "Sub::chain", ItemKind::Function);
+        let push = item(&program, "Queue::push", ItemKind::Function);
+        let bar = item(&program, "Queue::bar", ItemKind::Function);
+        assert_eq!(references(&program, chain, push), 2);
+        assert_eq!(references(&program, chain, bar), 1);
+
+        // Static method does not get hijacked by inherited instance method `Base::ping`.
+        let static_fn = item(&program, "Sub::staticCallsImported", ItemKind::Function);
+        let util_ping = item(&program, "Util::ping", ItemKind::Function);
+        let base_ping = item(&program, "Base::ping", ItemKind::Function);
+        assert_eq!(references(&program, static_fn, util_ping), 1);
+        assert_eq!(references(&program, static_fn, base_ping), 0);
+
+        // Clock checks: injected `Clock` calls are clean; real clock calls are reported.
+        let clock_calls: Vec<&str> = program.clock_uses.iter().map(|c| c.call).collect();
+        assert_eq!(
+            clock_calls,
+            [
+                "java.time.Instant.now",
+                "java.time.LocalDate.now",
+                "java.time.Clock.systemUTC",
+            ],
+            "unexpected clock uses: {:?}",
+            program.clock_uses
+        );
+    }
 }

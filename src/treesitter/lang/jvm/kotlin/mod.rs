@@ -385,4 +385,168 @@ fun Store.second(): Int = kind("") + items.size
         let conflated = item(&program, "Channel::CONFLATED", ItemKind::Constant);
         assert_eq!(references(&program, capacity, conflated), 1);
     }
+
+    #[test]
+    fn extensions_respect_receiver_types_and_inheritance_chaining_and_ir_validates() {
+        let temp = TempWorkspace::new("kotlin-regressions");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"shop\"\n");
+        // Named `A_*.kt` so it sorts BEFORE `Z_Base.kt`, verifying two-pass `bind_jvm`.
+        write(
+            root,
+            "src/main/kotlin/app/A_Consumer.kt",
+            r#"
+package app
+
+import core.Queue
+import core.Ring
+import core.Store
+import core.Sub
+import core.SubQueue
+import core.Unrelated
+import core.format
+import core.sleep
+
+val limit = 99
+
+class Config(limit: Int) {
+    val cap = limit * 2
+    val prop: Int = limit
+        get() = field + 1
+}
+
+class Consumer(val sub: Sub) {
+    val q = sub.makeQueue()
+
+    fun go(queue: Queue, subQueue: SubQueue, ring: Ring, other: Unrelated, text: String) {
+        q.push(1)
+        sub.queue.push(2)
+        sub.getQueue().items = mutableListOf()
+        queue.format()
+        subQueue.format()
+        ring.format()
+        other.format()
+        text.format()
+        when {}
+        val anon = object {
+            fun stub()
+        }
+    }
+}
+
+fun Store.leakItems() {
+    items.add("x")
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/core/Z_Base.kt",
+            r#"
+package core
+
+open class Queue {
+    var items: MutableList<String> = mutableListOf()
+    fun push(x: Int) {}
+}
+
+class SubQueue : Queue()
+class Ring
+class Unrelated
+
+class Store {
+    private var secret = 0
+    val items: MutableList<String> = mutableListOf()
+    fun touch() { secret += 1 }
+}
+
+open class Base {
+    private val backing = Queue()
+    fun makeQueue(): Queue = backing
+    fun getQueue(): Queue = backing
+    val queue: Queue
+        get() = backing
+}
+
+class Sub : Base()
+
+fun Queue.format(): String = "q"
+fun Ring.format(): String = "r"
+fun Queue.sleep(ms: Long) {}
+"#,
+        );
+        write(
+            root,
+            "src/test/kotlin/app/SleepTest.kt",
+            r#"
+package app
+
+import core.sleep
+
+class SleepTest {
+    fun sleeps() {
+        Thread.sleep(10)
+    }
+}
+"#,
+        );
+
+        let workspace = crate::treesitter::ir(root, &Configuration::default(), &[Language::Kotlin])
+            .expect("ir builds");
+        let problems = crate::ir::validate(&workspace);
+        assert!(problems.is_empty(), "invalid IR: {problems:?}");
+
+        let program = crate::analysis::analyze(&workspace);
+
+        // Two-pass untyped field inference + inherited Kotlin getter chaining + call-chain assignment.
+        let go = item(&program, "Consumer::go", ItemKind::Function);
+        let push = item(&program, "Queue::push", ItemKind::Function);
+        let queue_items = item(&program, "Queue::items", ItemKind::Field);
+        let get_queue = item(&program, "Base::getQueue", ItemKind::Function);
+        assert_eq!(references(&program, go, push), 2);
+        assert_eq!(references(&program, go, get_queue), 1);
+        assert_eq!(references(&program, go, queue_items), 1);
+
+        // Extension dispatch matches receiver type (and does NOT match unrelated/external receivers).
+        let format_fns: Vec<ItemId> = program
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.name == "format" && item.kind == ItemKind::Function)
+            .map(|(i, _)| ItemId::new(i))
+            .collect();
+        assert_eq!(format_fns.len(), 2);
+        assert_eq!(
+            references(&program, go, format_fns[0]),
+            2,
+            "Queue.format called on `queue` and `subQueue`, not `ring`, `other`, or `text`"
+        );
+        assert_eq!(
+            references(&program, go, format_fns[1]),
+            1,
+            "Ring.format called only on `ring`, not `queue`, `other`, or `text`"
+        );
+
+        // `Thread.sleep(10)` is not shadowed by `fun Queue.sleep(ms: Long)`.
+        assert_eq!(program.clock_uses.len(), 1, "{:?}", program.clock_uses);
+        assert_eq!(program.clock_uses[0].call, "Thread.sleep");
+
+        // Primary constructor param `limit` in `Config` initializers stays local, not top-level `limit`.
+        let top_limit = item(&program, "limit", ItemKind::Constant);
+        let config = item(&program, "Config", ItemKind::Type);
+        let cap = item(&program, "Config::cap", ItemKind::Field);
+        assert_eq!(references(&program, cap, top_limit), 0);
+        assert_eq!(references(&program, config, top_limit), 0);
+
+        // Extension bare mutation `items.add("x")` triggers `field-leak` on `Store::items`.
+        let leaks: Vec<_> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .collect();
+        assert!(
+            leaks.iter().any(|d| d.key.ends_with("Store::items")),
+            "expected extension field leak for Store::items, got: {:?}",
+            leaks.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+    }
 }

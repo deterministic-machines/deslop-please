@@ -15,7 +15,7 @@ use crate::tree::NodeId;
 use crate::treesitter::lowered::{ASK, Import, ImportKind, InlineModule, Lowered, Scope, asks};
 
 use super::Binder;
-use super::env::{Env, Reader, Recv};
+use super::env::{Env, Found, Reader, Recv};
 
 /// Where the code being bound is written.
 struct Site<'a> {
@@ -25,6 +25,9 @@ struct Site<'a> {
     reader: Reader<'a>,
     /// Inside a Swift instance method, computed property, `init`, or `deinit`.
     swift_implicit_self: bool,
+    /// Inside a Java or Kotlin instance method, constructor, extension,
+    /// field initializer, or type initializer block with an implicit `this`.
+    jvm_implicit_this: bool,
     imports: &'a [Import],
     inline_modules: &'a [InlineModule],
 }
@@ -147,12 +150,16 @@ impl Binder {
                     || (decl.def.kind == DefKind::Function
                         && decl.name == "init"
                         && env.contains_key("self")));
+            let jvm_implicit_this = matches!(language, Language::Java | Language::Kotlin)
+                && (decl.def.params.first().is_some_and(|p| p.name == "this")
+                    || matches!(decl.def.kind, DefKind::Type | DefKind::Field));
             let site = Site {
                 module: self.scope_of(index, decl.scope),
                 env,
                 scope: decl.scope,
                 reader: reader(language, receiver.as_deref(), imports),
                 swift_implicit_self,
+                jvm_implicit_this,
                 imports,
                 inline_modules,
             };
@@ -187,6 +194,7 @@ impl Binder {
                 scope: *scope,
                 reader: reader(language, None, imports),
                 swift_implicit_self: false,
+                jvm_implicit_this: false,
                 imports,
                 inline_modules,
             };
@@ -215,10 +223,14 @@ impl Binder {
     /// Bind `node` and what is inside it. `callee`: it is what a call calls;
     /// `new`: the struct literal it is a field of.
     fn bind_node(&self, site: &Site<'_>, node: &mut ir::Node, callee: bool, new: Option<&str>) {
-        // In Swift, bind a `Field`'s receiver child first so implicit `self`
-        // bases (`items.append(x)`) are rewritten to `Field("items", [Local("self")])`
-        // before `field_path` inspects the chain.
-        let children_first = site.reader.language == Language::Swift && node.kind == Kind::Field;
+        // In Swift, Java and Kotlin, bind a `Field`'s receiver child first so
+        // implicit `self`/`this` bases (`items.add(x)`) are rewritten to
+        // `Field("items", [Local("self"/"this")])` before `field_path` or
+        // receiver chain evaluation inspects them.
+        let children_first = matches!(
+            site.reader.language,
+            Language::Swift | Language::Java | Language::Kotlin
+        ) && node.kind == Kind::Field;
         if children_first {
             for child in &mut node.children {
                 self.bind_node(site, child, false, None);
@@ -258,6 +270,30 @@ impl Binder {
                     return;
                 }
             }
+            // Java and Kotlin allow bare access to inherited members and to
+            // members of a Kotlin extension receiver. Materialize fields and
+            // methods as `Field(name, [Local("this")])` so `place_access` and
+            // receiver chains treat them identically to direct class members.
+            if site.jvm_implicit_this
+                && node.kind == Kind::Name
+                && !node.name().contains('.')
+                && !site.env.contains_key(node.name())
+                && let Some(entry) = self.implicit_member(site, node.name(), callee)
+            {
+                let kind = self.entries[entry].kind;
+                if matches!(kind, DefKind::Field | DefKind::Function) {
+                    node.kind = Kind::Field;
+                    if node.children.is_empty() {
+                        node.children
+                            .push(ir::Node::named(Kind::Local, node.line, "this"));
+                    }
+                }
+                node.symbol = Some(self.entries[entry].symbol.clone());
+                if let Some(ty) = &mut node.ty {
+                    self.bind_type(site, ty);
+                }
+                return;
+            }
             node.symbol = match node.kind {
                 Kind::Field => {
                     let value = node
@@ -265,10 +301,18 @@ impl Binder {
                         .first()
                         .map(|value| site.reader.receiver(value));
                     let found = value
+                        .as_ref()
                         .and_then(|value| {
-                            self.member_ref(site.module, site.env, &value, node.name(), callee)
+                            self.member_ref(
+                                site.module,
+                                site.env,
+                                site.reader.language,
+                                value,
+                                node.name(),
+                                callee,
+                            )
                         })
-                        .or_else(|| self.extension(site, node.name()))
+                        .or_else(|| self.extension(site, value.as_ref(), node.name()))
                         .map(|entry| self.entries[entry].symbol.clone());
                     match found {
                         Some(symbol) => Some(symbol),
@@ -282,12 +326,19 @@ impl Binder {
                 }
                 Kind::Init => {
                     let value = Recv::Path(site.reader.segments(new.unwrap_or_default()));
-                    self.member_ref(site.module, site.env, &value, node.name(), false)
-                        .map(|entry| self.entries[entry].symbol.clone())
+                    self.member_ref(
+                        site.module,
+                        site.env,
+                        site.reader.language,
+                        &value,
+                        node.name(),
+                        false,
+                    )
+                    .map(|entry| self.entries[entry].symbol.clone())
                 }
                 _ => {
                     let path = site.reader.segments(node.name());
-                    self.implicit_member(site, &path, callee)
+                    self.implicit_extension(site, &path)
                         .map(|entry| self.entries[entry].symbol.clone())
                         .or_else(|| self.path_symbol(site, &path, callee))
                 }
@@ -310,24 +361,37 @@ impl Binder {
     /// anything of its module: one a class has from its supertypes, or one
     /// of the type a Kotlin extension extends. A member the class declares
     /// itself its lowering already writes on `this`.
-    fn implicit_member(&self, site: &Site<'_>, path: &[String], callee: bool) -> Option<usize> {
-        if !matches!(site.reader.language, Language::Java | Language::Kotlin) {
+    fn implicit_member(&self, site: &Site<'_>, name: &str, callee: bool) -> Option<usize> {
+        if !site.jvm_implicit_this {
+            return None;
+        }
+        self.member_of_type(*site.env.get("this")?, name, callee)
+    }
+
+    /// A Kotlin extension called bare on the implicit `this` receiver.
+    fn implicit_extension(&self, site: &Site<'_>, path: &[String]) -> Option<usize> {
+        if site.reader.language != Language::Kotlin || !site.jvm_implicit_this {
             return None;
         }
         let [name] = path else {
             return None;
         };
-        self.member_of_type(*site.env.get("this")?, name, callee)
+        let &this_ty = site.env.get("this")?;
+        self.extension_for(site.module, this_ty, name)
     }
 
-    /// The Kotlin extension in scope at `site` that a member named `name` may
-    /// call.
-    fn extension(&self, site: &Site<'_>, name: &str) -> Option<usize> {
+    /// The Kotlin extension in scope at `site` whose receiver type matches
+    /// `receiver` (or one of its supertypes).
+    fn extension(&self, site: &Site<'_>, receiver: Option<&Recv>, name: &str) -> Option<usize> {
         if site.reader.language != Language::Kotlin {
             return None;
         }
-        self.path_ref(site.module, site.env, &[name.to_owned()])
-            .filter(|entry| self.extensions.contains(entry))
+        let Found::Type(recv_ty) =
+            self.eval_receiver(site.module, site.env, site.reader.language, receiver?)?
+        else {
+            return None;
+        };
+        self.extension_for(site.module, recv_ty, name)
     }
 
     /// The symbol of the def a path names, or the path it stands for outside

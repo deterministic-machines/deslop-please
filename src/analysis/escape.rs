@@ -40,11 +40,7 @@ pub(super) fn mark(program: &mut Program, code: &Code<'_>) {
         let escapes = (matches!(
             language,
             Some(
-                Language::Rust
-                    | Language::Go
-                    | Language::Swift
-                    | Language::Java
-                    | Language::Kotlin,
+                Language::Rust | Language::Go | Language::Swift | Language::Java | Language::Kotlin,
             )
         ) && def.exported)
             || by_name.get(bare).is_some_and(|sites| {
