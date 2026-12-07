@@ -925,6 +925,21 @@ fn a_go_workspace_reports_a_field_leak_and_a_tangle_and_skips_test_files() {
 }
 
 #[test]
+fn a_go_file_that_is_not_utf8_keeps_its_diagnostics() {
+    let workspace = workspace("go", None, "go-invalid-utf8");
+    let expected = keys(&workspace);
+    assert_eq!(expected.len(), 2);
+
+    let path = workspace.join("app/app.go");
+    let mut source = std::fs::read(&path).unwrap();
+    source.extend_from_slice(b"\n// caf\xe9\n");
+    std::fs::write(&path, source).unwrap();
+
+    // A file that a decoder rejects is read lossily, so it still reports.
+    assert_eq!(keys(&workspace), expected);
+}
+
+#[test]
 fn a_python_workspace_reports_its_cycle_tangle_property_leak_and_skips_test_files() {
     let workspace = workspace("python", None, "python");
     let result = run(&workspace, &[]);
