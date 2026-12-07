@@ -1,72 +1,17 @@
-//! Kotlin frontend: Maven and Gradle builds as packages, the packages their
-//! files declare as modules, and lowering by Tree-sitter into the IR.
-//! What Kotlin shares with Java is in [`super::jvm`].
+//! Kotlin's lowering, and its tests through [`super::JvmFrontend`], which
+//! reads Kotlin as it reads Java.
 
-mod lower;
-
-use std::path::Path;
-
-use crate::Error;
-use crate::configuration::Configuration;
-use crate::tree::NodeId;
-use crate::treesitter::lang::jvm;
-use crate::treesitter::lang::{
-    DiscoveredFile, Language, LanguageFrontend, ResolvedImport, WorkspaceLayout,
-};
-use crate::treesitter::lowered::{Import, Lowered};
-
-/// Kotlin frontend.
-#[derive(Default)]
-pub struct KotlinFrontend {
-    imports: jvm::Imports,
-}
-
-impl LanguageFrontend for KotlinFrontend {
-    fn language(&self) -> Language {
-        Language::Kotlin
-    }
-
-    fn detect(&self, root: &Path) -> bool {
-        jvm::detect(root)
-    }
-
-    fn discover(
-        &self,
-        root: &Path,
-        _configuration: &Configuration,
-        layout: &mut WorkspaceLayout,
-    ) -> Result<(), Error> {
-        jvm::discover(root, layout, Language::Kotlin, ".kt")
-    }
-
-    fn lower_file(
-        &self,
-        file: &DiscoveredFile,
-        source: &str,
-        _configuration: &Configuration,
-    ) -> Lowered {
-        lower::lower(file, source)
-    }
-
-    fn bind_import(
-        &self,
-        layout: &WorkspaceLayout,
-        from_file: &DiscoveredFile,
-        _from_module: NodeId,
-        import: &Import,
-    ) -> Option<ResolvedImport> {
-        self.imports.bind(layout, from_file, import)
-    }
-}
+pub(super) mod lower;
 
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::Path;
 
-    use super::KotlinFrontend;
+    use super::super::JvmFrontend;
     use crate::analysis::{ItemId, ItemKind, Program, Wrapper};
     use crate::configuration::Configuration;
+    use crate::language::Language;
     use crate::treesitter::lang::{TempWorkspace, program_of};
 
     fn write(root: &Path, relative: &str, contents: &str) {
@@ -195,7 +140,11 @@ class QueueTest {
 }
 "#,
         );
-        let program = program_of(root, &KotlinFrontend::default(), &Configuration::default());
+        let program = program_of(
+            root,
+            &JvmFrontend::new(Language::Kotlin),
+            &Configuration::default(),
+        );
 
         let module_of = |path: &str| {
             program
@@ -315,7 +264,11 @@ class Queue : Base(1) {
 internal class Hidden(val tag: String)
 "#,
         );
-        let program = program_of(root, &KotlinFrontend::default(), &Configuration::default());
+        let program = program_of(
+            root,
+            &JvmFrontend::new(Language::Kotlin),
+            &Configuration::default(),
+        );
         let queue = item(&program, "Queue", ItemKind::Type);
         let base = item(&program, "Base", ItemKind::Type);
         let go = item(&program, "Queue::go", ItemKind::Function);
@@ -366,7 +319,11 @@ fun first(): Int = store.kind("")
 fun Store.second(): Int = kind("") + items.size
 "#,
         );
-        let program = program_of(root, &KotlinFrontend::default(), &Configuration::default());
+        let program = program_of(
+            root,
+            &JvmFrontend::new(Language::Kotlin),
+            &Configuration::default(),
+        );
         item(&program, "Store::items", ItemKind::Field);
         item(&program, "Store::put", ItemKind::Function);
         let kind = item(&program, "Store::kind", ItemKind::Function);
@@ -397,7 +354,11 @@ fun Store.second(): Int = kind("") + items.size
             "src/jvmMain/kotlin/k/Clock.jvm.kt",
             "package k\n\nactual fun now(): Long = 0\n\nactual class Ticker { actual fun tick() {} }\n",
         );
-        let program = program_of(root, &KotlinFrontend::default(), &Configuration::default());
+        let program = program_of(
+            root,
+            &JvmFrontend::new(Language::Kotlin),
+            &Configuration::default(),
+        );
         let count = |name: &str| {
             program
                 .items
@@ -427,7 +388,11 @@ fun Store.second(): Int = kind("") + items.size
             "src/main/kotlin/app/Main.kt",
             "package app\n\nimport c.Channel.Factory.CONFLATED\n\nfun capacity(): Int = CONFLATED\n",
         );
-        let program = program_of(root, &KotlinFrontend::default(), &Configuration::default());
+        let program = program_of(
+            root,
+            &JvmFrontend::new(Language::Kotlin),
+            &Configuration::default(),
+        );
         let capacity = item(&program, "capacity", ItemKind::Function);
         let conflated = item(&program, "Channel::CONFLATED", ItemKind::Constant);
         assert_eq!(references(&program, capacity, conflated), 1);

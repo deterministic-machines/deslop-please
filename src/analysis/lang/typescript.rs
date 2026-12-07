@@ -20,5 +20,4 @@ pub(super) const TYPES: Types = Types {
     ..Types::EMPTY
 };
 
-/// Scalar values: a method call on one cannot reach past its value.
 const SCALARS: [&str; 5] = ["number", "string", "boolean", "bigint", "symbol"];

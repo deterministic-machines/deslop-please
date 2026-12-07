@@ -214,19 +214,7 @@ impl<'s> Lowerer<'s> {
             let at = line(annotation);
             for part in children(annotation) {
                 match part.kind() {
-                    "constructor_invocation" => {
-                        let mut call = Vec::new();
-                        for inner in children(part) {
-                            match inner.kind() {
-                                "value_arguments" => call.extend(self.arguments(inner)),
-                                _ => {
-                                    let name = self.ty(inner).name;
-                                    call.push(asking(Kind::Name, at, &name, Vec::new()));
-                                }
-                            }
-                        }
-                        found.push(ir::Node::new(Kind::Call, at).with(call));
-                    }
+                    "constructor_invocation" => found.extend(self.heritage_code(&[part])),
                     "use_site_target" => {}
                     _ => {
                         let name = self.ty(part).name;
@@ -598,13 +586,7 @@ impl<'s> Lowerer<'s> {
         let saved = self.code.begin(is_static);
         let mut params = Vec::new();
         if let Some(extended) = extended {
-            params.push(ir::Param {
-                name: "this".to_owned(),
-                ty: Some(extended),
-                receiver: false,
-                passing: Some(ir::Passing::Object),
-                default: None,
-            });
+            params.push(extended_this(extended));
         } else if !is_static {
             params.push(this());
         }
@@ -759,13 +741,7 @@ impl<'s> Lowerer<'s> {
         let saved = self.code.begin(is_static && extended.is_none());
         let mut params = Vec::new();
         if let Some(extended) = extended {
-            params.push(ir::Param {
-                name: "this".to_owned(),
-                ty: Some(extended),
-                receiver: false,
-                passing: Some(ir::Passing::Object),
-                default: None,
-            });
+            params.push(extended_this(extended));
         } else if getter_like && !is_static {
             params.push(this());
         }
@@ -844,32 +820,12 @@ impl<'s> Lowerer<'s> {
     /// as a closure. Its members are reached through its own `this`.
     pub fn anonymous(&mut self, body: Node<'_>) -> ir::Node {
         let members = children(body);
-        let mut class = self.class(String::new(), &members, false);
-        class.path = self.code.class_path();
+        let class = self.class(self.code.class_path(), &members, false);
         self.code.enter_class(class);
         let mut parts = Vec::new();
         for member in members {
-            let at = line(member);
             match member.kind() {
-                "function_declaration" => {
-                    self.code.enter();
-                    let mut closure: Vec<ir::Node> = Vec::new();
-                    for part in children(member) {
-                        match part.kind() {
-                            "function_value_parameters" => {
-                                for param in self.parameters(part) {
-                                    let mut bound = ir::Node::named(Kind::Let, at, &param.name);
-                                    bound.ty = param.ty;
-                                    closure.push(bound);
-                                }
-                            }
-                            "function_body" => closure.push(self.function_body(part)),
-                            _ => {}
-                        }
-                    }
-                    self.code.leave();
-                    parts.push(ir::Node::new(Kind::Closure, at).with(closure));
-                }
+                "function_declaration" => parts.push(self.function_literal(member)),
                 "property_declaration" | "anonymous_initializer" => {
                     self.statement(member, &mut parts);
                 }
@@ -878,6 +834,18 @@ impl<'s> Lowerer<'s> {
         }
         self.code.leave_class();
         ir::Node::named(Kind::Other, line(body), "class").with(parts)
+    }
+}
+
+/// The `this` an extension takes: the first parameter, of the type it
+/// extends, and no receiver.
+fn extended_this(extended: ir::Type) -> ir::Param {
+    ir::Param {
+        name: "this".to_owned(),
+        ty: Some(extended),
+        receiver: false,
+        passing: Some(ir::Passing::Object),
+        default: None,
     }
 }
 

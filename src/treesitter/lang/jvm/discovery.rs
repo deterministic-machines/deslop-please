@@ -11,7 +11,7 @@ use ignore::WalkBuilder;
 use super::{BUILD_FILES, is_build};
 use crate::Error;
 use crate::tree::{NodeId, NodeKind};
-use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout};
+use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout, relative_path};
 
 /// Directories a build writes its output to. Discovery skips them when they sit
 /// in a build.
@@ -48,16 +48,13 @@ pub(in crate::treesitter::lang) fn discover(
             .ancestors()
             .skip(1)
             .take_while(|dir| dir.starts_with(root))
-            .find(|dir| is_build(dir))
+            .find(|dir| names.contains_key(*dir))
             .unwrap_or(root)
             .to_path_buf();
         let package = match builds.get(&build_dir) {
             Some(&package) => package,
             None => {
-                let name = names
-                    .get(&build_dir)
-                    .cloned()
-                    .unwrap_or_else(|| build_name(root, &build_dir));
+                let name = names[&build_dir].clone();
                 let package = layout.tree.child_with_lang(
                     layout.tree.root(),
                     NodeKind::Package,
@@ -291,22 +288,6 @@ fn is_test(directories: &[&str], source_set: Option<&str>) -> bool {
             .iter()
             .any(|directory| matches!(*directory, "test" | "tests")),
     }
-}
-
-/// A path relative to `base`, `/`-separated.
-fn relative_path(base: &Path, path: &Path) -> String {
-    path.strip_prefix(base)
-        .map(|relative| {
-            relative
-                .components()
-                .filter_map(|component| match component {
-                    std::path::Component::Normal(part) => Some(part.to_string_lossy()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("/")
-        })
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -17,7 +17,6 @@ pub(super) const TYPES: Types = Types {
     ..Types::EMPTY
 };
 
-/// Scalar values: a method call on one cannot reach past its value.
 const SCALARS: [&str; 19] = [
     "bool",
     "string",
@@ -40,5 +39,4 @@ const SCALARS: [&str; 19] = [
     "rune",
 ];
 
-/// Other types whose values are plain data.
 const PLAIN: [&str; 1] = ["Duration"];

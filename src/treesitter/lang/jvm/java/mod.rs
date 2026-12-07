@@ -1,72 +1,17 @@
-//! Java frontend: Maven and Gradle builds as packages, the packages their
-//! files declare as modules, and lowering by Tree-sitter into the IR.
-//! What Java shares with Kotlin is in [`super::jvm`].
+//! Java's lowering, and its tests through [`super::JvmFrontend`], which
+//! reads Java as it reads Kotlin.
 
-mod lower;
-
-use std::path::Path;
-
-use crate::Error;
-use crate::configuration::Configuration;
-use crate::tree::NodeId;
-use crate::treesitter::lang::jvm;
-use crate::treesitter::lang::{
-    DiscoveredFile, Language, LanguageFrontend, ResolvedImport, WorkspaceLayout,
-};
-use crate::treesitter::lowered::{Import, Lowered};
-
-/// Java frontend.
-#[derive(Default)]
-pub struct JavaFrontend {
-    imports: jvm::Imports,
-}
-
-impl LanguageFrontend for JavaFrontend {
-    fn language(&self) -> Language {
-        Language::Java
-    }
-
-    fn detect(&self, root: &Path) -> bool {
-        jvm::detect(root)
-    }
-
-    fn discover(
-        &self,
-        root: &Path,
-        _configuration: &Configuration,
-        layout: &mut WorkspaceLayout,
-    ) -> Result<(), Error> {
-        jvm::discover(root, layout, Language::Java, ".java")
-    }
-
-    fn lower_file(
-        &self,
-        file: &DiscoveredFile,
-        source: &str,
-        _configuration: &Configuration,
-    ) -> Lowered {
-        lower::lower(file, source)
-    }
-
-    fn bind_import(
-        &self,
-        layout: &WorkspaceLayout,
-        from_file: &DiscoveredFile,
-        _from_module: NodeId,
-        import: &Import,
-    ) -> Option<ResolvedImport> {
-        self.imports.bind(layout, from_file, import)
-    }
-}
+pub(super) mod lower;
 
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::Path;
 
-    use super::JavaFrontend;
+    use super::super::JvmFrontend;
     use crate::analysis::{ItemId, ItemKind, Program, Wrapper};
     use crate::configuration::Configuration;
+    use crate::language::Language;
     use crate::treesitter::lang::{TempWorkspace, program_of};
 
     fn write(root: &Path, relative: &str, contents: &str) {
@@ -78,7 +23,11 @@ mod tests {
     }
 
     fn build(root: &Path) -> Program {
-        program_of(root, &JavaFrontend::default(), &Configuration::default())
+        program_of(
+            root,
+            &JvmFrontend::new(Language::Java),
+            &Configuration::default(),
+        )
     }
 
     fn item(program: &Program, name: &str, kind: ItemKind) -> ItemId {

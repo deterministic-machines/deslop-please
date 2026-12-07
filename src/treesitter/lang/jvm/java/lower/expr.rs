@@ -5,7 +5,7 @@
 use tree_sitter::Node;
 
 use crate::ir::{self, Kind};
-use crate::treesitter::lang::jvm::lower::{asking, children, line, named_type, tree};
+use crate::treesitter::lang::jvm::lower::{asking, children, line, named_type, tested, tree};
 
 use super::{Lowerer, TYPES};
 
@@ -53,20 +53,6 @@ impl Lowerer<'_> {
         }
     }
 
-    /// A local declared `name`, of the type written `ty`, to `value`.
-    fn local(
-        &mut self,
-        name: &str,
-        at: u32,
-        ty: Option<ir::Type>,
-        value: Option<ir::Node>,
-    ) -> ir::Node {
-        self.code.bind(name, ty.clone(), value.as_ref());
-        let mut lowered = tree(Kind::Let, at, name, value.into_iter().collect());
-        lowered.ty = ty;
-        lowered
-    }
-
     /// The type a declaration writes, or none for `var`.
     fn declared(&mut self, node: Node<'_>) -> Option<ir::Type> {
         let ty = node.child_by_field_name("type")?;
@@ -88,7 +74,7 @@ impl Lowerer<'_> {
                 .child_by_field_name("value")
                 .map(|value| self.expr(value));
             let name = self.text(name);
-            out.push(self.local(name, line(declarator), ty.clone(), value));
+            out.push(self.code.local(name, line(declarator), ty.clone(), value));
         }
     }
 
@@ -165,7 +151,7 @@ impl Lowerer<'_> {
                 if let Some(name) = node.child_by_field_name("name") {
                     let ty = self.declared(node);
                     let name = self.text(name);
-                    parts.push(self.local(name, at, ty, None));
+                    parts.push(self.code.local(name, at, ty, None));
                 }
                 parts.extend(
                     node.child_by_field_name("body")
@@ -253,7 +239,7 @@ impl Lowerer<'_> {
                             .child_by_field_name("value")
                             .map(|value| self.expr(value));
                         let name = self.text(name);
-                        parts.push(self.local(name, line(resource), ty, value));
+                        parts.push(self.code.local(name, line(resource), ty, value));
                     }
                     None => parts.extend(self.all(resource)),
                 }
@@ -280,8 +266,6 @@ impl Lowerer<'_> {
                                     .into_iter()
                                     .filter(|child| child.kind() == "catch_type")
                                     .flat_map(children)
-                                    .collect::<Vec<_>>()
-                                    .into_iter()
                                     .map(|ty| self.ty(ty))
                                     .collect();
                                 let ty = match <[ir::Type; 1]>::try_from(types) {
@@ -295,7 +279,7 @@ impl Lowerer<'_> {
                                     }
                                 };
                                 let name = self.text(name);
-                                inner.push(self.local(name, at, ty, None));
+                                inner.push(self.code.local(name, at, ty, None));
                             }
                             "block" => inner.push(self.block(part)),
                             _ => {}
@@ -374,13 +358,9 @@ impl Lowerer<'_> {
                 match parts.iter().find(|part| part.kind() == "identifier") {
                     Some(name) => {
                         let name = self.text(*name);
-                        out.push(self.local(name, at, ty, None));
+                        out.push(self.code.local(name, at, ty, None));
                     }
-                    None => {
-                        let mut tested = ir::Node::named(Kind::Other, at, "is");
-                        tested.ty = ty;
-                        out.push(tested);
-                    }
+                    None => out.push(tested(at, ty)),
                 }
             }
             "record_pattern" => {
@@ -433,8 +413,6 @@ impl Lowerer<'_> {
                     .into_iter()
                     .filter(|child| child.kind() == "string_interpolation")
                     .flat_map(children)
-                    .collect::<Vec<_>>()
-                    .into_iter()
                     .map(|field| self.expr(field))
                     .collect();
                 if fields.is_empty() {
@@ -605,13 +583,9 @@ impl Lowerer<'_> {
                 match node.child_by_field_name("name") {
                     Some(name) => {
                         let name = self.text(name);
-                        parts.push(self.local(name, at, ty, None));
+                        parts.push(self.code.local(name, at, ty, None));
                     }
-                    None => {
-                        let mut tested = ir::Node::named(Kind::Other, at, "is");
-                        tested.ty = ty;
-                        parts.push(tested);
-                    }
+                    None => parts.push(tested(at, ty)),
                 }
                 if let Some(pattern) = node.child_by_field_name("pattern") {
                     self.pattern(pattern, &mut parts);
@@ -623,13 +597,12 @@ impl Lowerer<'_> {
                 let mut parts = Vec::new();
                 if let Some(parameters) = node.child_by_field_name("parameters") {
                     match parameters.kind() {
-                        "identifier" => {
-                            let name = self.text(parameters);
-                            self.code.declare(name);
-                            parts.push(ir::Node::named(Kind::Let, at, name));
-                        }
-                        "inferred_parameters" => {
-                            for name in children(parameters) {
+                        "identifier" | "inferred_parameters" => {
+                            let names = match parameters.kind() {
+                                "identifier" => vec![parameters],
+                                _ => children(parameters),
+                            };
+                            for name in names {
                                 let name = self.text(name);
                                 self.code.declare(name);
                                 parts.push(ir::Node::named(Kind::Let, at, name));
@@ -637,7 +610,7 @@ impl Lowerer<'_> {
                         }
                         _ => {
                             for param in self.parameters(parameters) {
-                                parts.push(self.local(&param.name, at, param.ty, None));
+                                parts.push(self.code.local(&param.name, at, param.ty, None));
                             }
                         }
                     }

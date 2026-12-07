@@ -20,8 +20,7 @@ use crate::Error;
 use crate::configuration::Configuration;
 use crate::treesitter::lang::Language;
 use crate::treesitter::lang::go::GoFrontend;
-use crate::treesitter::lang::jvm::java::JavaFrontend;
-use crate::treesitter::lang::jvm::kotlin::KotlinFrontend;
+use crate::treesitter::lang::jvm::JvmFrontend;
 use crate::treesitter::lang::python::PythonFrontend;
 use crate::treesitter::lang::rust::RustFrontend;
 use crate::treesitter::lang::typescript::TypeScriptFrontend;
@@ -79,8 +78,8 @@ fn load<T>(
     let typescript = TypeScriptFrontend::new();
     let go = GoFrontend;
     let python = PythonFrontend;
-    let java = JavaFrontend::default();
-    let kotlin = KotlinFrontend::default();
+    let java = JvmFrontend::new(Language::Java);
+    let kotlin = JvmFrontend::new(Language::Kotlin);
     let all: [&dyn LanguageFrontend; 6] = [&rust, &typescript, &go, &python, &java, &kotlin];
     let frontends: Vec<&dyn LanguageFrontend> = all
         .into_iter()

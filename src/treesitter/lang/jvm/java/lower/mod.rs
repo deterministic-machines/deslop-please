@@ -5,12 +5,12 @@
 //! type declared in another sits under it. A type declares a field for each
 //! name of a field declaration, static or not, or a constant when it is `static
 //! final` or an interface's; a function for each method and constructor; a
-//! variant for each enum constant; and a field for each record component.
-//! A record's accessors and the getters and setters Lombok writes are
-//! functions too. A constructor is named `<init>`. An instance method or constructor takes
-//! `this` as its receiver. A method marked `@Override` satisfies what its class
-//! extends and implements. What a type's body runs outside its members, an
-//! initializer block or an enum constant's arguments, is the type's body.
+//! variant for each enum constant; and a field for each record component. A
+//! record's accessors and the getters and setters Lombok writes are functions
+//! too. A constructor is named `<init>`. An instance method or constructor
+//! takes `this` as its receiver. A method marked `@Override` satisfies what its
+//! class extends and implements. What a type's body runs outside its members,
+//! an initializer block or an enum constant's arguments, is the type's body.
 //!
 //! `public` and `protected` export, and so does being an interface's member;
 //! `private` and no modifier do not.
@@ -641,8 +641,7 @@ impl<'s> Lowerer<'s> {
     /// method as a closure. Its members are reached through its own `this`.
     pub fn anonymous(&mut self, body: Node<'_>) -> ir::Node {
         let members = children(body);
-        let mut class = self.class(String::new(), &members, false);
-        class.path = self.code.class_path();
+        let class = self.class(self.code.class_path(), &members, false);
         self.code.enter_class(class);
         let mut parts = Vec::new();
         for member in members {

@@ -6,7 +6,9 @@
 use tree_sitter::Node;
 
 use crate::ir::{self, Kind};
-use crate::treesitter::lang::jvm::lower::{asking, children, has_token, line, named_type, tree};
+use crate::treesitter::lang::jvm::lower::{
+    asking, children, has_token, line, named_type, tested, tree,
+};
 
 use super::{Lowerer, TYPES};
 
@@ -136,10 +138,7 @@ impl Lowerer<'_> {
                     .iter()
                     .find(|part| TYPES.contains(&part.kind()))
                     .map(|ty| self.ty(*ty));
-                self.code.bind(name, ty.clone(), None);
-                let mut bound = ir::Node::named(Kind::Let, line(declaration), name);
-                bound.ty = ty;
-                out.push(bound);
+                out.push(self.code.local(name, line(declaration), ty, None));
             }
             _ => {}
         }
@@ -174,10 +173,7 @@ impl Lowerer<'_> {
             .iter()
             .find(|part| TYPES.contains(&part.kind()))
             .map(|ty| self.ty(*ty));
-        self.code.bind(name, ty.clone(), value.as_ref());
-        let mut lowered = tree(Kind::Let, at, name, value.into_iter().collect());
-        lowered.ty = ty;
-        lowered
+        self.code.local(name, at, ty, value)
     }
 
     /// `(val a, var b) = pair`, `[val a, val b] = list`: a `bind` of the value
@@ -284,7 +280,7 @@ impl Lowerer<'_> {
 
     /// A function written in code, or one given as `fun(x: Int) = x`: a
     /// closure of a `let` for each parameter, then its body.
-    fn function_literal(&mut self, node: Node<'_>) -> ir::Node {
+    pub(super) fn function_literal(&mut self, node: Node<'_>) -> ir::Node {
         let at = line(node);
         self.code.enter();
         let mut parts = Vec::new();
@@ -492,9 +488,7 @@ impl Lowerer<'_> {
                         .map(|left| self.expr(*left))
                         .into_iter()
                         .collect();
-                    let mut tested = ir::Node::named(Kind::Other, at, "is");
-                    tested.ty = pieces.get(1).map(|ty| self.ty(*ty));
-                    parts.push(tested);
+                    parts.push(tested(at, pieces.get(1).map(|ty| self.ty(*ty))));
                     return negated(tree(Kind::Op, at, "is", parts), &operator);
                 }
                 let parts = self.all(node);
@@ -558,10 +552,7 @@ impl Lowerer<'_> {
                                     .iter()
                                     .find(|piece| TYPES.contains(&piece.kind()))
                                     .map(|ty| self.ty(*ty));
-                                self.code.bind(name, ty.clone(), None);
-                                let mut bound = ir::Node::named(Kind::Let, line(part), name);
-                                bound.ty = ty;
-                                inner.push(bound);
+                                inner.push(self.code.local(name, line(part), ty, None));
                             }
                             inner.push(self.braced(part));
                             self.code.leave();
@@ -710,12 +701,11 @@ impl Lowerer<'_> {
         let at = line(condition);
         match condition.kind() {
             "type_test" => {
-                let mut tested = ir::Node::named(Kind::Other, at, "is");
-                tested.ty = children(condition)
+                let ty = children(condition)
                     .into_iter()
                     .find(|part| TYPES.contains(&part.kind()))
                     .map(|ty| self.ty(ty));
-                negated(tested, &self.operator(condition))
+                negated(tested(at, ty), &self.operator(condition))
             }
             "range_test" => {
                 let values = self.all(condition);

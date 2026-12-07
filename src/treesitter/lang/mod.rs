@@ -117,6 +117,23 @@ pub trait LanguageFrontend: Sync {
     ) -> Option<ResolvedImport>;
 }
 
+/// A path relative to `base`, `/`-separated, with `.` components removed.
+/// Empty when `path` is not under `base` or climbs out with `..`.
+pub(crate) fn relative_path(base: &std::path::Path, path: &std::path::Path) -> String {
+    let Ok(relative) = path.strip_prefix(base) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            std::path::Component::CurDir => {}
+            _ => return String::new(),
+        }
+    }
+    parts.join("/")
+}
+
 /// Whether `/`-separated `relative` matches any glob pattern (`*`, `?`, `**`).
 pub(crate) fn matches_any_glob(relative: &str, patterns: &[String]) -> bool {
     let parts: Vec<&str> = relative.split('/').filter(|p| !p.is_empty()).collect();

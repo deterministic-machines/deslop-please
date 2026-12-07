@@ -65,6 +65,14 @@ pub fn asking(kind: Kind, line: u32, name: &str, children: Vec<ir::Node>) -> ir:
     found
 }
 
+/// What a type test checks a value against: an `other` named `is` of the
+/// type `ty`.
+pub fn tested(line: u32, ty: Option<ir::Type>) -> ir::Node {
+    let mut tested = ir::Node::named(Kind::Other, line, "is");
+    tested.ty = ty;
+    tested
+}
+
 /// A type written as a name, asking what it names, and an object's
 /// reference unless it is a primitive.
 pub fn named_type(name: &str, line: u32, args: Vec<ir::Type>) -> ir::Type {
@@ -208,21 +216,6 @@ impl Class {
             ..Class::default()
         }
     }
-
-    /// What a method that overrides one of the supertypes satisfies: the only
-    /// supertype, a union of them all, or `fallback`, the root of every class,
-    /// when there is none.
-    pub fn overridden(&self, line: u32, fallback: &str) -> ir::Type {
-        match self.supertypes.as_slice() {
-            [] => named_type(fallback, line, Vec::new()),
-            [one] => unasked(one.clone()),
-            all => {
-                let mut union = ir::Type::new("|", line).formed(ir::Form::Union);
-                union.args = all.iter().cloned().map(unasked).collect();
-                union
-            }
-        }
-    }
 }
 
 /// What was in scope around the code of a function.
@@ -263,11 +256,19 @@ impl Context {
     }
 
     /// What a method of the innermost class satisfies when it overrides one:
-    /// see [`Class::overridden`].
+    /// its only supertype, a union of them all, or `fallback`, the root of
+    /// every class, when there is none.
     pub fn overridden(&self, line: u32, fallback: &str) -> Option<ir::Type> {
-        self.classes
-            .last()
-            .map(|class| class.overridden(line, fallback))
+        let class = self.classes.last()?;
+        Some(match class.supertypes.as_slice() {
+            [] => named_type(fallback, line, Vec::new()),
+            [one] => unasked(one.clone()),
+            all => {
+                let mut union = ir::Type::new("|", line).formed(ir::Form::Union);
+                union.args = all.iter().cloned().map(unasked).collect();
+                union
+            }
+        })
     }
 
     /// Declare the fields of the innermost class as locals, as a Java record's
@@ -312,6 +313,20 @@ impl Context {
             init: init.cloned().map(Init::Value),
         });
         self.declare(name);
+    }
+
+    /// A `let` of the local `name`, of the type `ty`, bound to `value`.
+    pub fn local(
+        &mut self,
+        name: &str,
+        at: u32,
+        ty: Option<ir::Type>,
+        value: Option<ir::Node>,
+    ) -> ir::Node {
+        self.bind(name, ty.clone(), value.as_ref());
+        let mut lowered = tree(Kind::Let, at, name, value.into_iter().collect());
+        lowered.ty = ty;
+        lowered
     }
 
     /// Start the code of a function: in a scope of its own, with

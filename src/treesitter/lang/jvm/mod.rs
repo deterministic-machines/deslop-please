@@ -12,14 +12,83 @@
 
 mod discovery;
 mod imports;
-pub mod java;
-pub mod kotlin;
+mod java;
+mod kotlin;
 mod lower;
 
 use std::path::Path;
 
+use crate::Error;
+use crate::configuration::Configuration;
+use crate::language::Language;
+use crate::tree::NodeId;
+use crate::treesitter::lang::{DiscoveredFile, LanguageFrontend, ResolvedImport, WorkspaceLayout};
+use crate::treesitter::lowered::{Import, Lowered};
+
 pub(super) use discovery::discover;
-pub(super) use imports::Imports;
+use imports::Imports;
+
+/// The frontend of Java or of Kotlin. The two read builds, packages and
+/// imports alike, and differ in their files and how they lower one.
+pub struct JvmFrontend {
+    language: Language,
+    imports: Imports,
+}
+
+impl JvmFrontend {
+    /// `language` is Java or Kotlin.
+    pub fn new(language: Language) -> JvmFrontend {
+        JvmFrontend {
+            language,
+            imports: Imports::default(),
+        }
+    }
+}
+
+impl LanguageFrontend for JvmFrontend {
+    fn language(&self) -> Language {
+        self.language
+    }
+
+    fn detect(&self, root: &Path) -> bool {
+        detect(root)
+    }
+
+    fn discover(
+        &self,
+        root: &Path,
+        _configuration: &Configuration,
+        layout: &mut WorkspaceLayout,
+    ) -> Result<(), Error> {
+        let extension = match self.language {
+            Language::Kotlin => ".kt",
+            _ => ".java",
+        };
+        discover(root, layout, self.language, extension)
+    }
+
+    fn lower_file(
+        &self,
+        file: &DiscoveredFile,
+        source: &str,
+        _configuration: &Configuration,
+    ) -> Lowered {
+        match self.language {
+            Language::Kotlin => kotlin::lower::lower(file, source),
+            _ => java::lower::lower(file, source),
+        }
+    }
+
+    fn bind_import(
+        &self,
+        layout: &WorkspaceLayout,
+        from_file: &DiscoveredFile,
+        _from_module: NodeId,
+        import: &Import,
+    ) -> Option<ResolvedImport> {
+        self.imports.bind(layout, from_file, import)
+    }
+}
 
 /// The files that make a directory a build of its own.
 const BUILD_FILES: [&str; 3] = ["pom.xml", "build.gradle", "build.gradle.kts"];
