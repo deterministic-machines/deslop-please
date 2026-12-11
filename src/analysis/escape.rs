@@ -17,9 +17,11 @@ use super::{ItemId, ItemKind, Language, Program, Wrapper};
 
 pub(super) fn mark(program: &mut Program, code: &Code<'_>) {
     let unresolved = code.unresolved(program);
-    let mut by_name: HashMap<&str, Vec<&Unresolved<'_>>> = HashMap::new();
+    // C++ member names are independent of identically named members in other frontends.
+    let mut by_name: HashMap<(bool, &str), Vec<&Unresolved<'_>>> = HashMap::new();
     for site in &unresolved {
-        by_name.entry(site.member).or_default().push(site);
+        let cpp = program.tree.node(site.from).language == Some(Language::Cpp);
+        by_name.entry((cpp, site.member)).or_default().push(site);
     }
     let field_wrappers = field_wrappers(program);
     for index in 0..program.items.len() {
@@ -35,15 +37,21 @@ pub(super) fn mark(program: &mut Program, code: &Code<'_>) {
             continue;
         };
         let language = program.tree.node(item.owner).language;
+        let cpp = language == Some(Language::Cpp);
         let def = code.index.def(field);
         let bare = bare(&item.name);
         let escapes = (matches!(
             language,
             Some(
-                Language::Rust | Language::Go | Language::Swift | Language::Java | Language::Kotlin,
+                Language::Cpp
+                    | Language::Rust
+                    | Language::Go
+                    | Language::Swift
+                    | Language::Java
+                    | Language::Kotlin,
             )
         ) && def.exported)
-            || by_name.get(bare).is_some_and(|sites| {
+            || by_name.get(&(cpp, bare)).is_some_and(|sites| {
                 sites.iter().any(|site| {
                     !site.is_call
                         && site.holder_type != Some(owner_type)
@@ -52,7 +60,7 @@ pub(super) fn mark(program: &mut Program, code: &Code<'_>) {
             })
             || field_wrappers.get(&field).is_some_and(|names| {
                 names.iter().any(|name| {
-                    by_name.get(name.as_str()).is_some_and(|sites| {
+                    by_name.get(&(cpp, name.as_str())).is_some_and(|sites| {
                         sites
                             .iter()
                             .any(|site| site.holder_type != Some(owner_type))
@@ -86,7 +94,7 @@ fn seen_from(
             (Some(field_file), Some(site_file)) => field_file == site_file,
             _ => tree.package_of(site.from) == tree.package_of(owner),
         },
-        Some(Language::TypeScript | Language::Python) | None => true,
+        Some(Language::Cpp | Language::TypeScript | Language::Python) | None => true,
     }
 }
 

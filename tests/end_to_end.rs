@@ -1307,9 +1307,9 @@ fn outside_a_workspace_or_with_a_missing_language_reports_error() {
     std::fs::remove_dir_all(&empty).unwrap();
     assert_eq!(outside.code, Some(2));
     assert!(
-        outside
-            .stderr
-            .contains("no Rust, TypeScript, Go, Python, Swift, Java or Kotlin workspace found"),
+        outside.stderr.contains(
+            "no Rust, TypeScript, Go, Python, Swift, Java, Kotlin or C++ workspace found"
+        ),
         "{}",
         outside.stderr
     );
@@ -1381,4 +1381,100 @@ fn xcode_project_fallback_lints_swift_directories_end_to_end() {
             "tangle Demo/Alpha/Alpha,Demo/Beta/Beta",
         ]
     );
+}
+
+#[test]
+fn cpp_calls_bind_to_their_out_of_line_method_definitions() {
+    let root = workspace("cpp", None, "cpp-methods");
+    let ir = root.join("program.jsonl");
+    let path = ir.to_str().unwrap();
+    let write = run_without_path(&root, &["--lang", "c++", "--write-ir", path]);
+    assert_eq!(write.code, Some(0), "{}", write.stderr);
+    let defs: Vec<_> = std::fs::read_to_string(ir.as_path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter_map(|mut record| record.get_mut("def").map(serde_json::Value::take))
+        .collect();
+    for (owner, caller, line) in [("Queue", "queued", 3), ("Batch", "batched", 4)] {
+        let name = format!("{owner}::size");
+        let methods: Vec<_> = defs.iter().filter(|d| d["name"] == name).collect();
+        assert_eq!(methods.len(), 1, "{name}");
+        let method = methods[0];
+        assert_eq!(method["file"], "queue/queue.cpp");
+        assert_eq!(method["line"], line);
+        let class = defs.iter().find(|d| d["name"] == owner).unwrap();
+        assert_eq!(method["of"], class["symbol"]);
+        let body = &defs.iter().find(|d| d["name"] == caller).unwrap()["body"];
+        let call = &body["children"][0]["children"][0];
+        assert_eq!(call["kind"], "call");
+        assert_eq!(call["children"][0]["symbol"], method["symbol"]);
+    }
+}
+
+#[test]
+fn cpp_module_cycles_require_item_references() {
+    let root = workspace("cpp", None, "cpp-cycle");
+    let api = root.join("app/api.hpp");
+    std::fs::write(
+        &api,
+        "#pragma once\n#include \"../queue/queue.hpp\"\nint capacity(int n);\n",
+    )
+    .unwrap();
+    let header = root.join("queue/queue.hpp");
+    let queue = std::fs::read_to_string(&header).unwrap();
+    std::fs::write(header, format!("{queue}\n#include \"../app/api.hpp\"\n")).unwrap();
+    std::fs::write(
+        root.join("app/capacity.cpp"),
+        "#include \"api.hpp\"\nint capacity(int n) { Queue q; return n > 0 ? q.size() : 0; }\n",
+    )
+    .unwrap();
+    let flags = ["--lang", "cpp"];
+    let cycles = || {
+        configured_keys(&root, &flags)
+            .into_iter()
+            .filter_map(|key| key.split_once(' ').map(|(lint, _)| lint.to_owned()))
+            .filter(|lint| matches!(lint.as_str(), "module-cycle" | "tangle"))
+            .collect::<Vec<_>>()
+    };
+    assert!(cycles().is_empty(), "mutual includes alone create no cycle");
+    let implementation = root.join("queue/queue.cpp");
+    let source = std::fs::read_to_string(&implementation).unwrap();
+    std::fs::write(
+        implementation,
+        source.replace("return 1;", "return capacity(0);"),
+    )
+    .unwrap();
+    assert_eq!(cycles(), ["module-cycle", "tangle"]);
+}
+
+#[test]
+fn cpp_time_in_test_recognizes_standard_clocks_in_test_files() {
+    let root = workspace("cpp", None, "cpp-clocks");
+    let source = r#"#include <chrono>
+#include <thread>
+void sample() { std::chrono::steady_clock::now(); }
+void sample_in_lambda() { [] { std::chrono::steady_clock::now(); }(); }
+void keep_callback() { auto clock = &std::chrono::steady_clock::now; }
+void wait() { std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+void yield_only() { std::this_thread::sleep_for(std::chrono::milliseconds(0)); }
+"#;
+    std::fs::write(root.join("app/sample.cpp"), source).unwrap();
+    let clock_keys = || {
+        configured_keys(&root, &["--lang", "cpp"])
+            .into_iter()
+            .filter(|key| key.starts_with("time-in-test "))
+            .collect::<Vec<_>>()
+    };
+    assert!(clock_keys().is_empty());
+    std::fs::rename(
+        root.join("app/sample.cpp"),
+        root.join("app/sample_test.cpp"),
+    )
+    .unwrap();
+    let keys = clock_keys();
+    assert_eq!(keys.len(), 3, "{keys:?}");
+    assert!(keys.iter().any(|key| key.ends_with("/sample")));
+    assert!(keys.iter().any(|key| key.ends_with("/sample_in_lambda")));
+    assert!(keys.iter().any(|key| key.ends_with("/wait")));
 }

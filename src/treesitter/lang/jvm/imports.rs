@@ -193,6 +193,7 @@ mod tests {
             .clone();
         let imports = Imports::default();
         let display = |resolved: Option<ResolvedImport>| match resolved {
+            Some(ResolvedImport::File { path, .. }) => path,
             Some(ResolvedImport::Module {
                 module, item_name, ..
             }) => format!(

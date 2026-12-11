@@ -1,5 +1,5 @@
 //! In-process workspace loader: a Cargo, TypeScript/JavaScript, Go, Python,
-//! Swift, or Maven/Gradle (Java, Kotlin) workspace is read with `toml`,
+//! Swift, C++, or Maven/Gradle (Java, Kotlin) workspace is read with `toml`,
 //! `serde_json`, and `tree-sitter` alone — no external compiler, language
 //! server, or toolchain subprocess — and lowered to the IR.
 //!
@@ -19,6 +19,7 @@ use rayon::prelude::*;
 use crate::Error;
 use crate::configuration::Configuration;
 use crate::treesitter::lang::Language;
+use crate::treesitter::lang::cpp::{self, CppFrontend};
 use crate::treesitter::lang::go::GoFrontend;
 use crate::treesitter::lang::jvm::JvmFrontend;
 use crate::treesitter::lang::python::PythonFrontend;
@@ -77,7 +78,8 @@ fn load<T>(
     languages: &[Language],
     then: impl FnOnce(WorkspaceLayout, &[&dyn LanguageFrontend]) -> T,
 ) -> Result<T, Error> {
-    let root = workspace_root(start);
+    let cpp_requested = languages.is_empty() || languages.contains(&Language::Cpp);
+    let root = workspace_root(start, languages);
     let rust = RustFrontend;
     let typescript = TypeScriptFrontend::new();
     let go = GoFrontend;
@@ -87,16 +89,27 @@ fn load<T>(
     let kotlin = JvmFrontend::new(Language::Kotlin);
     let all: [&dyn LanguageFrontend; 7] =
         [&rust, &typescript, &go, &python, &swift, &java, &kotlin];
-    let frontends: Vec<&dyn LanguageFrontend> = all
+    let mut frontends: Vec<&dyn LanguageFrontend> = all
         .into_iter()
         .filter(|frontend| {
             (languages.is_empty() || languages.contains(&frontend.language()))
                 && frontend.detect(&root)
         })
         .collect();
+    // A foreign workspace can contain C++ fixtures and vendored libraries.
+    // Only auto-select C++ alongside it when the root itself indicates C++.
+    if cpp_requested
+        && (languages.contains(&Language::Cpp)
+            || frontends.is_empty()
+            || root.join("CMakeLists.txt").is_file()
+            || cpp::has_root_source(&root))
+        && CppFrontend.detect(&root)
+    {
+        frontends.push(&CppFrontend);
+    }
     if frontends.is_empty() {
         let asked = if languages.is_empty() {
-            "Rust, TypeScript, Go, Python, Swift, Java or Kotlin".to_owned()
+            "Rust, TypeScript, Go, Python, Swift, Java, Kotlin or C++".to_owned()
         } else {
             languages
                 .iter()
@@ -132,8 +145,13 @@ fn frontend_of<'a>(
 /// in `Cargo.toml`, `pnpm-workspace.yaml` / `"workspaces"` in `package.json`,
 /// `go.work`, `[tool.uv.workspace]` in `pyproject.toml`, or a Gradle settings
 /// file or a `pom.xml` with `<modules>`, the outermost one).
-fn workspace_root(start: &Path) -> PathBuf {
+fn workspace_root(start: &Path, languages: &[Language]) -> PathBuf {
     for directory in start.ancestors() {
+        let cmake_project =
+            || directory.join("CMakeLists.txt").is_file() && CppFrontend.detect(directory);
+        if languages == [Language::Cpp] && cmake_project() {
+            return cpp::cmake_root(directory).to_path_buf();
+        }
         if directory.join("Cargo.toml").is_file() {
             return directory
                 .ancestors()
@@ -181,6 +199,12 @@ fn workspace_root(start: &Path) -> PathBuf {
                 .filter(|above| jvm::is_build_root(above))
                 .last()
                 .map_or_else(|| directory.to_path_buf(), Path::to_path_buf);
+        }
+        if languages != [Language::Cpp]
+            && (languages.is_empty() || languages.contains(&Language::Cpp))
+            && cmake_project()
+        {
+            return cpp::cmake_root(directory).to_path_buf();
         }
     }
     start.to_path_buf()

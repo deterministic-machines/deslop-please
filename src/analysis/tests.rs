@@ -130,6 +130,39 @@ pub fn workspace(files: &[(&str, &str)]) -> ir::Workspace {
 }
 
 #[test]
+fn cpp_field_escape_ignores_unresolved_typescript_members() {
+    let workspace = workspace(&[
+        ("package.json", r#"{"name":"mixed"}"#),
+        (
+            "app.ts",
+            "export function read(x: any) { return x.count + x.get_limit(); }",
+        ),
+        (
+            "queue.cpp",
+            r#"#include <ctime>
+class Queue {
+    int count, limit, tm_sec;
+public:
+    int get_limit() { return this->limit; }
+};
+int read(std::tm* x) { return x->tm_sec; }"#,
+        ),
+    ]);
+    let program = analyze(&workspace);
+    let escapes = |name| {
+        program
+            .items
+            .iter()
+            .find(|item| item.name == name)
+            .unwrap()
+            .may_escape
+    };
+    assert!(!escapes("Queue::count"));
+    assert!(!escapes("Queue::limit"));
+    assert!(escapes("Queue::tm_sec"));
+}
+
+#[test]
 fn accessor_signatures_determine_whether_fields_are_lent_or_copied() {
     let workspace = workspace(&[
         (

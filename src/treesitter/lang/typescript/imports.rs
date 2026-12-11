@@ -29,6 +29,7 @@ pub(super) fn bind_import(
         ImportKind::Named { name, .. } => (Some(name.clone()), false, false),
         ImportKind::Default { .. } => (None, true, false),
         ImportKind::Glob => (None, false, true),
+        ImportKind::Include { .. } => return None,
         ImportKind::Namespace { .. } | ImportKind::SideEffect => (None, false, false),
     };
     Some(ResolvedImport::Module {
@@ -129,6 +130,7 @@ mod tests {
 
         fn display(&self, resolved: &ResolvedImport) -> String {
             match resolved {
+                ResolvedImport::File { path, .. } => path.clone(),
                 ResolvedImport::Module { module, .. } | ResolvedImport::Member { module, .. } => {
                     self.layout.tree.display(*module)
                 }

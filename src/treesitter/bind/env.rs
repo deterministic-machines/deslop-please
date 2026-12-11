@@ -80,7 +80,7 @@ impl Reader<'_> {
         self.imports.iter().any(|import| match &import.kind {
             ImportKind::Named { name: named, alias } => alias.as_deref().unwrap_or(named) == name,
             ImportKind::Namespace { alias } | ImportKind::Default { alias } => alias == name,
-            ImportKind::Glob | ImportKind::SideEffect => false,
+            ImportKind::Glob | ImportKind::SideEffect | ImportKind::Include { .. } => false,
         })
     }
 

@@ -224,6 +224,7 @@ impl Lowerer<'_> {
             scope: Scope::File,
             parent,
             name: name.to_owned(),
+            signature: None,
             default_export: false,
             package_visible: false,
             trait_impl: false,

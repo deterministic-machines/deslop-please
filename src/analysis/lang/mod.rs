@@ -2,6 +2,7 @@
 //! behavior, and the IR supplies the facts about the code that uses them.
 
 mod body;
+mod cpp;
 mod go;
 mod jvm;
 mod python;
@@ -39,7 +40,7 @@ pub(super) fn methods(language: Option<Language>) -> &'static super::access::Met
         Some(Language::TypeScript) => &typescript::METHODS,
         Some(Language::Swift) => &swift::METHODS,
         Some(Language::Java | Language::Kotlin) => &jvm::METHODS,
-        None => &super::access::Methods::EMPTY,
+        Some(Language::Cpp) | None => &super::access::Methods::EMPTY,
     }
 }
 
@@ -52,6 +53,7 @@ pub(super) fn types(language: Option<Language>) -> &'static Types {
         Some(Language::TypeScript) => &typescript::TYPES,
         Some(Language::Swift) => &swift::TYPES,
         Some(Language::Java | Language::Kotlin) => &jvm::TYPES,
+        Some(Language::Cpp) => &cpp::TYPES,
         None => &Types::EMPTY,
     }
 }

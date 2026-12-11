@@ -11,6 +11,7 @@ pub enum Language {
     Swift,
     Java,
     Kotlin,
+    Cpp,
 }
 
 impl Language {
@@ -25,6 +26,7 @@ impl Language {
             "swift" => Some(Language::Swift),
             "java" => Some(Language::Java),
             "kotlin" | "kt" => Some(Language::Kotlin),
+            "cpp" | "c++" => Some(Language::Cpp),
             _ => None,
         }
     }
@@ -38,6 +40,7 @@ impl Language {
             Language::Swift => "swift",
             Language::Java => "java",
             Language::Kotlin => "kotlin",
+            Language::Cpp => "cpp",
         }
     }
 
@@ -46,7 +49,7 @@ impl Language {
     pub fn separator(self) -> &'static str {
         match self {
             Language::Rust => "::",
-            Language::TypeScript | Language::Go | Language::Swift => "/",
+            Language::TypeScript | Language::Go | Language::Swift | Language::Cpp => "/",
             Language::Python | Language::Java | Language::Kotlin => ".",
         }
     }

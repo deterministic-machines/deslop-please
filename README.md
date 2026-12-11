@@ -27,7 +27,7 @@ Nix:
 nix run github:deterministic-machines/deslop-please
 ```
 
-Supports Rust, TypeScript, JavaScript, Go, Python, Swift, Java and Kotlin. More languages are welcome as long as they have a [`tree-sitter`](https://tree-sitter.github.io/tree-sitter/) grammar.
+Supports Rust, TypeScript, JavaScript, Go, Python, Swift, Java, Kotlin and C++. More languages are welcome as long as they have a [`tree-sitter`](https://tree-sitter.github.io/tree-sitter/) grammar.
 
 ```bash
 > deslop-please
@@ -47,11 +47,28 @@ error[field-leak]: `RunQueue::items` is known outside `RunQueue`: 4 places in 2 
 deslop-please: 65535 errors, well done!
 ```
 
-Pass `--lang` to check one language (`rust`, `typescript`/`ts`/`js`, `go`, `python`/`py`, `swift`, `java`, `kotlin`/`kt`):
+Pass `--lang` to check one language (`rust`, `typescript`/`ts`/`js`, `go`, `python`/`py`, `swift`, `java`, `kotlin`/`kt`, `cpp`/`c++`):
 
 ```bash
 deslop-please --lang ts
 ```
+
+For C++, run `deslop-please --lang cpp` from the source root or inside a
+CMake project. A nested CMake directory with its own `project(...)` starts
+a separate scan. Directories form the module tree. The frontend reads `.cc`,
+`.cpp`, `.cxx`, `.hh`, `.hpp`, and `.hxx`, and follows quoted includes
+relative to the including file to find project-local `.h` headers. In a
+mixed-language root, automatic C++ discovery requires a root
+`CMakeLists.txt` or a C++ source or header with one of those six extensions
+directly in the root.
+
+Cross-file calls and field accesses contribute to architecture findings when
+their targets can be resolved. The frontend joins matching header declarations
+and out-of-line definitions. Overloaded calls, templates, macro expansion,
+build-selected preprocessor branches, and configured include paths are outside
+this initial coverage. Clock checks recognize qualified calls to standard
+chrono clocks and thread sleeps in `test/`, `tests/`, and files whose names
+begin with `test_` or whose stems end with `_test` or `_tests`.
 
 ### It's not my fault 
 
