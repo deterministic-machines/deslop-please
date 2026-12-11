@@ -3,6 +3,8 @@
 //! and globs), and the packages of the workspace. Re-exports are followed to
 //! a fixpoint, so a chain of `pub use` names the def it starts from.
 
+use std::collections::HashMap;
+
 use crate::ir::DefKind;
 use crate::language::Language;
 use crate::tree::NodeId;
@@ -49,6 +51,7 @@ impl Binder {
         frontends: &[&dyn LanguageFrontend],
     ) {
         let mut edges = Vec::new();
+        let mut includes = Vec::new();
         for (index, file) in files.iter().enumerate() {
             let Some(discovered) = self.files[index].discovered else {
                 continue;
@@ -63,6 +66,10 @@ impl Binder {
             for import in &file.imports {
                 let from = self.scope_of(index, import.scope);
                 let resolved = frontend.bind_import(&self.layout, found, from, import);
+                if let Some(ResolvedImport::File { path, position }) = resolved {
+                    includes.push((index, position, path));
+                    continue;
+                }
                 if let Some(ResolvedImport::Member {
                     module,
                     class,
@@ -103,7 +110,9 @@ impl Binder {
                         ImportKind::Named { name, alias } => {
                             alias.clone().unwrap_or_else(|| name.clone())
                         }
-                        ImportKind::Glob | ImportKind::SideEffect => continue,
+                        ImportKind::Glob | ImportKind::SideEffect | ImportKind::Include { .. } => {
+                            continue;
+                        }
                     };
                     Binding::Default { alias }
                 } else {
@@ -128,7 +137,7 @@ impl Binder {
                             alias: alias.clone(),
                         },
                         (ImportKind::Glob, _) => Binding::Glob,
-                        (ImportKind::SideEffect, _) => continue,
+                        (ImportKind::SideEffect | ImportKind::Include { .. }, _) => continue,
                     }
                 };
                 edges.push(Edge {
@@ -142,6 +151,39 @@ impl Binder {
         }
         self.follow_reexports(&edges);
         self.bind_imports(&edges);
+        self.bind_includes(files, includes);
+    }
+
+    fn bind_includes(&mut self, files: &[Lowered], edges: Vec<(usize, usize, String)>) {
+        let paths: HashMap<_, _> = files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.language == Language::Cpp)
+            .map(|(i, file)| (file.path.as_str(), i))
+            .collect();
+        let mut includes = HashMap::<usize, Vec<_>>::new();
+        for (from, position, path) in edges {
+            if let Some(&target) = paths.get(path.as_str()) {
+                includes.entry(from).or_default().push((position, target));
+            }
+        }
+        for &i in paths.values() {
+            // Visit direct includes in source order. The first path to a header
+            // determines when that header and its transitive includes are visible.
+            let mut visible = HashMap::from([(i, 0)]);
+            for &(position, header) in includes.get(&i).into_iter().flatten() {
+                let mut pending = vec![header];
+                while let Some(file) = pending.pop() {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = visible.entry(file) {
+                        slot.insert(position);
+                        if let Some(headers) = includes.get(&file) {
+                            pending.extend(headers.iter().map(|&(_, header)| header));
+                        }
+                    }
+                }
+            }
+            self.cpp_visible.insert(i, visible);
+        }
     }
 
     /// Re-export names to the def they start from, a bounded number of

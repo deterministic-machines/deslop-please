@@ -11,6 +11,7 @@
 //! declared as or bound to. Only what this finds is written: a name it
 //! cannot place keeps no symbol.
 
+mod cpp;
 mod emit;
 mod env;
 mod scope;
@@ -43,11 +44,13 @@ pub fn bind(
     binder.resolve_imports(&files, frontends);
     binder.bind_types(&files);
     binder.bind_jvm(&files);
-    binder.name_symbols(&files);
+    binder.index_cpp(&mut files);
+    let definitions = binder.definitions();
+    binder.name_symbols(&definitions, &files);
     for (index, file) in files.iter_mut().enumerate() {
         binder.bind_file(index, file);
     }
-    binder.emit(files)
+    binder.emit(definitions, files)
 }
 
 /// A def of the workspace: a package, a module, or a declaration of a file.
@@ -141,6 +144,12 @@ struct Binder {
     /// Imports of members of classes, until types know their members.
     member_imports: Vec<scope::MemberImport>,
     package_names: HashMap<String, NodeId>,
+    /// C++ lookup uses declarations in the file and its transitive headers.
+    cpp_visible: HashMap<usize, HashMap<usize, usize>>,
+    cpp_names: HashMap<String, Vec<usize>>,
+    /// Declarations represented in the IR by another entry's definition.
+    redeclarations: HashMap<usize, usize>,
+    cpp_value_types: HashMap<usize, cpp::ValueType>,
     /// Every symbol of the workspace.
     symbols: HashSet<String>,
 }
@@ -174,8 +183,19 @@ impl Binder {
             module_extensions: HashMap::new(),
             supertypes: HashMap::new(),
             member_imports: Vec::new(),
+            cpp_visible: HashMap::new(),
+            cpp_names: HashMap::new(),
+            redeclarations: HashMap::new(),
+            cpp_value_types: HashMap::new(),
             symbols: HashSet::new(),
         }
+    }
+
+    /// Entries in emission order, with coalesced declarations omitted.
+    fn definitions(&self) -> Vec<usize> {
+        (0..self.entries.len())
+            .filter(|entry| !self.redeclarations.contains_key(entry))
+            .collect()
     }
 
     /// The module `scope` of file `file` is.

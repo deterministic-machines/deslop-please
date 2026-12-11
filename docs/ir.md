@@ -429,6 +429,24 @@ only holds its parts.
   `optional`. A class's instances and every type that is not a primitive
   (`int`, Kotlin's `Int`) are objects.
 
+### C++
+
+- A package records `cpp` as its language. Directories own the files and
+  form the module tree. Namespace and class names qualify declarations with
+  `::`.
+- Matching a method declaration to an out-of-line definition produces one
+  function. Its `file` and `line` point to the definition, and its `of`
+  names the class. An instance method has a receiver named `this`.
+- A literal quoted include makes declarations in the reachable header files
+  available for lookup. A reference carries a workspace symbol when lookup
+  finds one target. Ambiguous calls keep their syntax without a target.
+- A lambda is a `closure` with bindings for its explicit captures and
+  named parameters, followed by its body. Capture initializers resolve in
+  the enclosing scope. Both prefix and postfix `++` and `--` write their
+  operand.
+- A function pointer has form `pointer`. Its pointee is `fn` with two
+  arguments, the tuple of parameter types and the return type.
+
 ## Encoding
 
 A file of the IR is JSON Lines. The first line is the header, then one line

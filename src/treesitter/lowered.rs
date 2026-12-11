@@ -99,6 +99,8 @@ pub struct Import {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportKind {
+    /// A textual include, visible starting at this index in the file's declarations.
+    Include { position: usize },
     /// `use a::b::Foo as Bar`, `import { Foo as Bar } from './b'`.
     Named { name: String, alias: Option<String> },
     /// `import Foo from './b'`.
@@ -120,6 +122,8 @@ pub struct Decl {
     pub parent: Option<usize>,
     /// Its name as written, bare: `Queue`, `push`, `items`.
     pub name: String,
+    /// Parameter types and method qualifiers that identify a redeclaration.
+    pub signature: Option<String>,
     /// Exported as the module's default (TypeScript).
     pub default_export: bool,
     /// Visible across its enclosing package without an explicit import (Swift `internal`/`package`/`public`/`open`).

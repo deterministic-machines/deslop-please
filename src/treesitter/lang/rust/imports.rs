@@ -39,7 +39,7 @@ pub(crate) fn bind_import(
             Some(module(found, Some(item.first()?.clone())))
         }
         // No Rust `use` writes these.
-        ImportKind::Default { .. } | ImportKind::SideEffect => None,
+        ImportKind::Default { .. } | ImportKind::SideEffect | ImportKind::Include { .. } => None,
     }
 }
 

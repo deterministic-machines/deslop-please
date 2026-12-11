@@ -31,6 +31,7 @@ rayon = "1.10"
 streaming-iterator = "0.1"
 toml = "0.8"
 tree-sitter = "0.25"
+tree-sitter-cpp = "0.23.4"
 tree-sitter-go = "0.25"
 tree-sitter-java = "0.23"
 # The grammar of fwcd/tree-sitter-kotlin, which reads current Kotlin. Its own

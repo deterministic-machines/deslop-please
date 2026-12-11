@@ -688,3 +688,195 @@ fn outsider_other(unknown: Thing) {
     assert!(!escapes("limit"), "named so only in another module");
     assert!(escapes("owners"), "lent by a getter an unplaced call names");
 }
+
+#[test]
+fn cpp_binds_only_unique_names_visible_through_the_files_own_includes() {
+    let program = program_with(
+        &[
+            (
+                "api.hpp",
+                "namespace api { int count(); int read(int); int read(double); }",
+            ),
+            ("public.hpp", "#include \"api.hpp\"\n"),
+            (
+                "impl.cpp",
+                "#include \"api.hpp\"\nnamespace api { int count() { return 1; } }",
+            ),
+            (
+                "client.cpp",
+                "#include \"public.hpp\"\nint run() { return api::count() + api::read(1); }",
+            ),
+            (
+                "helper.cpp",
+                "static int count() { return 3; }\nint here() { return count(); }",
+            ),
+            (
+                "other.cpp",
+                "static int count() { return 2; }\nint local() { return count(); }",
+            ),
+        ],
+        &[&crate::treesitter::lang::cpp::CppFrontend],
+    );
+    let count = item(&program, "api::count");
+    assert_eq!(
+        program
+            .items
+            .iter()
+            .filter(|i| i.name == "api::count")
+            .count(),
+        1
+    );
+    assert_eq!(
+        program.files[program.items[count.index()].file.unwrap().index()].path,
+        "impl.cpp"
+    );
+    let calls: Vec<_> = written_in(&program, "client.cpp")
+        .into_iter()
+        .filter(|r| program.items[r.item.index()].kind == ItemKind::Function)
+        .map(|r| r.item)
+        .collect();
+    assert_eq!(calls, [count]);
+    for path in ["helper.cpp", "other.cpp"] {
+        let calls = written_in(&program, path);
+        assert_eq!(calls.len(), 1);
+        let target = &program.items[calls[0].item.index()];
+        assert_eq!(target.name, "count");
+        assert_eq!(program.files[target.file.unwrap().index()].path, path);
+    }
+}
+
+#[test]
+fn cpp_call_returns_the_function_result_and_never_the_callable_object() {
+    let program = program_with(
+        &[(
+            "shop.cpp",
+            r#"
+struct Result { int size(); };
+struct Factory { Result operator()(); int size(); };
+Result make();
+int known() { return make().size(); }
+int uncertain(Factory f) { return f().size(); }
+"#,
+        )],
+        &[&crate::treesitter::lang::cpp::CppFrontend],
+    );
+    let size = member(&program, "Result", "size");
+    let known = item(&program, "known");
+    assert!(
+        to(&program, &[size])
+            .iter()
+            .any(|r| r.holder == Some(known))
+    );
+    assert!(to(&program, &[member(&program, "Factory", "size")]).is_empty());
+}
+
+#[test]
+fn cpp_arrow_resolves_raw_pointers_and_leaves_overloaded_arrows_unbound() {
+    let program = program_with(
+        &[(
+            "queue.cpp",
+            r#"
+struct Queue { int size(); int count() { return this->size(); } };
+struct Handle { Queue* operator->(); int size(); };
+int raw(Queue* q) { return q->size(); }
+int reference(Queue& q) { return q.size(); }
+int object(Handle h) { return h.size(); }
+int overloaded(Handle h) { return h->size(); }
+"#,
+        )],
+        &[&crate::treesitter::lang::cpp::CppFrontend],
+    );
+    for (owner, callers) in [
+        ("Queue", vec!["Queue::count", "raw", "reference"]),
+        ("Handle", vec!["object"]),
+    ] {
+        let refs = to(&program, &[member(&program, owner, "size")]);
+        assert_eq!(refs.len(), callers.len());
+        for caller in callers {
+            assert!(
+                refs.iter()
+                    .any(|r| r.holder == Some(item(&program, caller))),
+                "{caller}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cpp_lambda_bindings_shadow_only_inside_their_lexical_scope() {
+    let program = program_with(
+        &[(
+            "calls.cpp",
+            r#"struct Left { void hit(); };
+struct Right { void hit(); };
+void run(Left item, Right right) {
+    auto task = [item = right, keep = item](Right arg) {
+        item.hit();
+        keep.hit();
+        { Left arg; arg.hit(); }
+        [&] { arg.hit(); }();
+    };
+    item.hit();
+}
+"#,
+        )],
+        &[&crate::treesitter::lang::cpp::CppFrontend],
+    );
+    for (class, lines) in [("Left", vec![6, 7, 10]), ("Right", vec![5, 8])] {
+        let mut found: Vec<_> = to(&program, &[member(&program, class, "hit")])
+            .into_iter()
+            .map(|r| r.line)
+            .collect();
+        found.sort();
+        assert_eq!(found, lines, "{class}::hit");
+    }
+}
+
+#[test]
+fn cpp_namespace_lookup_observes_declaration_and_include_order() {
+    let program = program_with(
+        &[
+            ("api.hpp", "namespace n { void included(); }"),
+            ("public.hpp", "#include \"api.hpp\""),
+            (
+                "main.cpp",
+                r#"void target(); void included();
+namespace n { void early() { target(); included(); } void target() {} }
+#include "public.hpp"
+namespace n { void late() { target(); included(); } }"#,
+            ),
+        ],
+        &[&crate::treesitter::lang::cpp::CppFrontend],
+    );
+    for (caller, targets) in [
+        ("n::early", ["target", "included"]),
+        ("n::late", ["n::target", "n::included"]),
+    ] {
+        let holder = Some(item(&program, caller));
+        for target in targets {
+            assert!(
+                to(&program, &[item(&program, target)])
+                    .iter()
+                    .any(|r| r.holder == holder),
+                "{caller} -> {target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cpp_constructor_does_not_hide_receiver_type_or_later_fields() {
+    let program = program_with(
+        &[(
+            "box.cpp",
+            "struct Box { Box(); int get() { return this->value; } int value; };",
+        )],
+        &[&crate::treesitter::lang::cpp::CppFrontend],
+    );
+    let field = member(&program, "Box", "value");
+    assert!(
+        to(&program, &[field])
+            .iter()
+            .any(|r| r.holder == Some(member(&program, "Box", "get")))
+    );
+}

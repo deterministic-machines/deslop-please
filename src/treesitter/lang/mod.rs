@@ -1,5 +1,6 @@
 //! Language frontend abstraction and workspace layout discovery types.
 
+pub mod cpp;
 pub mod go;
 pub(crate) mod jvm;
 pub mod python;
@@ -61,6 +62,8 @@ impl WorkspaceLayout {
 /// Result of resolving a language-specific import statement to a workspace target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedImport {
+    /// Includes a workspace-relative file before the declaration at `position`.
+    File { path: String, position: usize },
     /// Resolves to a target module; optionally names a specific exported item inside it.
     Module {
         module: NodeId,
@@ -84,7 +87,7 @@ pub enum ResolvedImport {
 }
 
 /// Language frontend trait implemented by the Rust, TypeScript, Go, Python,
-/// Swift, Java and Kotlin frontends.
+/// Swift, Java, Kotlin and C++ frontends.
 pub trait LanguageFrontend: Sync {
     fn language(&self) -> Language;
 

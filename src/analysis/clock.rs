@@ -147,8 +147,17 @@ const SWIFT: &[(&str, Clock)] = &[
     ("Foundation.Timer.scheduledTimer", Real),
 ];
 
+const CPP: &[(&str, Clock)] = &[
+    ("std::this_thread::sleep_for", Real),
+    ("std::this_thread::sleep_until", Real),
+    ("std::chrono::steady_clock::now", Real),
+    ("std::chrono::system_clock::now", Real),
+    ("std::chrono::high_resolution_clock::now", Real),
+];
+
 fn keeping_time(language: Language) -> &'static [(&'static str, Clock)] {
     match language {
+        Language::Cpp => CPP,
         Language::Rust => RUST,
         Language::Go => GO,
         Language::Python => PYTHON,
@@ -248,6 +257,9 @@ fn calls<'w>(code: &Code<'w>, place: &Place<'w>) -> Vec<Found<'w>> {
             let call_args = is_callee(node, above)
                 .then(|| above.last().and_then(|call| call.children.get(1..)))
                 .flatten();
+            if language == Language::Cpp && call_args.is_none() {
+                return;
+            }
             // `Instant.now(clock)` / `LocalDate.now(clock)` inject a `Clock`
             // rather than reading the system clock. Only 0-arg `now()` or
             // `now(ZoneId/ZoneOffset)` reads the real clock.
@@ -361,13 +373,22 @@ fn written_zero(node: &Node) -> bool {
     match node.kind {
         Kind::Lit => {
             let text = node.name().trim();
-            // A number's digits end where its suffix starts: `0u64`, `0.0f32`, `0n`.
-            let digits = text
-                .split(|c: char| c.is_ascii_alphabetic())
-                .next()
-                .unwrap_or_default()
-                .replace('_', "");
-            digits.contains('0') && digits.chars().all(|c| c == '0' || c == '.')
+            if !text.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+                return false;
+            }
+            let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"));
+            let number = hex.unwrap_or_else(|| {
+                ["0b", "0B", "0o", "0O"]
+                    .iter()
+                    .find_map(|prefix| text.strip_prefix(prefix))
+                    .unwrap_or(text)
+            });
+            let digits = number
+                .split_once(|c: char| {
+                    c.is_ascii_alphabetic() && !(hex.is_some() && c.is_ascii_hexdigit())
+                })
+                .map_or(number, |(digits, _)| digits);
+            digits.contains('0') && digits.chars().all(|c| matches!(c, '0' | '.' | '_' | '\''))
         }
         Kind::Name | Kind::Field => {
             let name = node.name();
@@ -413,6 +434,8 @@ mod tests {
             lit("0.0"),
             lit("0u64"),
             lit("0_000"),
+            lit("0x0'0u"),
+            lit("0b0"),
             lit(".0"),
             Node::named(Kind::Name, 1, "Duration::ZERO"),
             Node::named(Kind::Name, 1, "std::time::Duration::ZERO"),
@@ -428,6 +451,9 @@ mod tests {
         }
         let more = [
             lit("10"),
+            call("std::chrono::milliseconds", lit("0x10")),
+            lit("0X0A"),
+            lit("0b0010"),
             lit("0.5"),
             lit("1e-3"),
             Node::named(Kind::Local, 1, "period"),

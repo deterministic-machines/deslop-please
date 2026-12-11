@@ -9,9 +9,26 @@
 use crate::ir::{self, DefKind, Type};
 use crate::language::Language;
 use crate::tree::NodeId;
-use crate::treesitter::lowered::Lowered;
+use crate::treesitter::lowered::{Lowered, asks};
 
 use super::Binder;
+
+pub(super) fn resolve_type(ty: &mut Type, symbol: &impl Fn(&Type) -> Option<ir::Symbol>) {
+    if asks(ty.symbol.as_ref()) {
+        ty.symbol = symbol(ty);
+    }
+    ty.form = match ty.symbol.as_deref() {
+        Some("std::option::Option" | "core::option::Option" | "typing.Optional") => {
+            Some(ir::Form::Optional)
+        }
+        Some("typing.Union") => Some(ir::Form::Union),
+        Some("typing.Tuple") => Some(ir::Form::Tuple),
+        _ => ty.form,
+    };
+    for arg in &mut ty.args {
+        resolve_type(arg, symbol);
+    }
+}
 
 /// A declared type as its language writes it: the path of what it names,
 /// and what that is applied to.
@@ -38,6 +55,8 @@ pub(super) fn written(language: Language, ty: &ir::Type) -> Option<Written> {
         Language::Python => python_written(ty),
         Language::TypeScript => typescript_written(ty),
         Language::Rust => rust_written(ty),
+        // C++ looks up types in the including file and its lexical namespace.
+        Language::Cpp => None,
         Language::Swift => swift_written(ty),
         Language::Java | Language::Kotlin => jvm_written(ty),
     }
@@ -469,7 +488,7 @@ impl Binder {
                         // nested types, constants) is named under it too.
                         let member_scoped = matches!(
                             file.language,
-                            Language::Swift | Language::Java | Language::Kotlin
+                            Language::Swift | Language::Java | Language::Kotlin | Language::Cpp
                         );
                         if matches!(decl.def.kind, DefKind::Field | DefKind::Variant)
                             || member_scoped
