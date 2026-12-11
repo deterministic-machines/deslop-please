@@ -6,8 +6,9 @@
 use crate::ir::DefKind;
 use crate::language::Language;
 use crate::tree::NodeId;
+use crate::treesitter::lang::rust::bind_import_through_aliases;
 use crate::treesitter::lang::{LanguageFrontend, ResolvedImport};
-use crate::treesitter::lowered::{ImportKind, Lowered};
+use crate::treesitter::lowered::{Import, ImportKind, Lowered};
 
 use super::{Binder, Target};
 
@@ -40,6 +41,61 @@ enum Binding {
     Glob,
 }
 
+impl Edge {
+    fn for_import(from: NodeId, import: &Import, resolved: ResolvedImport) -> Option<Self> {
+        let ResolvedImport::Module {
+            module,
+            item_name,
+            is_default,
+            is_glob,
+        } = resolved
+        else {
+            return None;
+        };
+        let binding = if is_glob {
+            Binding::Glob
+        } else if is_default {
+            let alias = match &import.kind {
+                ImportKind::Default { alias } | ImportKind::Namespace { alias } => alias.clone(),
+                ImportKind::Named { name, alias } => alias.clone().unwrap_or_else(|| name.clone()),
+                ImportKind::Glob | ImportKind::SideEffect => return None,
+            };
+            Binding::Default { alias }
+        } else {
+            match (&import.kind, item_name) {
+                (ImportKind::Named { name, alias }, Some(resolved)) => Binding::Named {
+                    alias: alias
+                        .clone()
+                        .or_else(|| (*name != resolved).then(|| name.clone())),
+                    name: resolved,
+                },
+                (ImportKind::Named { name, alias }, None) => Binding::Namespace {
+                    alias: alias.clone().unwrap_or_else(|| name.clone()),
+                },
+                (ImportKind::Default { alias }, _) => Binding::Default {
+                    alias: alias.clone(),
+                },
+                (ImportKind::Namespace { alias }, Some(resolved)) => Binding::Named {
+                    alias: (*alias != resolved).then(|| alias.clone()),
+                    name: resolved,
+                },
+                (ImportKind::Namespace { alias }, None) => Binding::Namespace {
+                    alias: alias.clone(),
+                },
+                (ImportKind::Glob, _) => Binding::Glob,
+                (ImportKind::SideEffect, _) => return None,
+            }
+        };
+        Some(Self {
+            from,
+            target: module,
+            binding,
+            reexport: import.reexport,
+            default: is_default,
+        })
+    }
+}
+
 impl Binder {
     /// Follow every import through its file's frontend, then re-exports to a
     /// fixpoint, then bind what each module imports.
@@ -49,6 +105,7 @@ impl Binder {
         frontends: &[&dyn LanguageFrontend],
     ) {
         let mut edges = Vec::new();
+        let mut pending_rust = Vec::new();
         for (index, file) in files.iter().enumerate() {
             let Some(discovered) = self.files[index].discovered else {
                 continue;
@@ -62,13 +119,18 @@ impl Binder {
             };
             for import in &file.imports {
                 let from = self.scope_of(index, import.scope);
-                let resolved = frontend.bind_import(&self.layout, found, from, import);
-                if let Some(ResolvedImport::Member {
+                let Some(resolved) = frontend.bind_import(&self.layout, found, from, import) else {
+                    if found.language == Language::Rust {
+                        pending_rust.push((discovered, from, import));
+                    }
+                    continue;
+                };
+                if let ResolvedImport::Member {
                     module,
                     class,
                     path,
                     is_glob,
-                }) = resolved
+                } = resolved
                 {
                     let alias = match &import.kind {
                         ImportKind::Named { alias, .. } => alias.clone(),
@@ -84,64 +146,39 @@ impl Binder {
                     });
                     continue;
                 }
-                let Some(ResolvedImport::Module {
-                    module,
-                    item_name,
-                    is_default,
-                    is_glob,
-                }) = resolved
-                else {
-                    continue;
-                };
-                let binding = if is_glob {
-                    Binding::Glob
-                } else if is_default {
-                    let alias = match &import.kind {
-                        ImportKind::Default { alias } | ImportKind::Namespace { alias } => {
-                            alias.clone()
-                        }
-                        ImportKind::Named { name, alias } => {
-                            alias.clone().unwrap_or_else(|| name.clone())
-                        }
-                        ImportKind::Glob | ImportKind::SideEffect => continue,
-                    };
-                    Binding::Default { alias }
-                } else {
-                    match (&import.kind, item_name) {
-                        (ImportKind::Named { name, alias }, Some(resolved)) => Binding::Named {
-                            alias: alias
-                                .clone()
-                                .or_else(|| (*name != resolved).then(|| name.clone())),
-                            name: resolved,
-                        },
-                        (ImportKind::Named { name, alias }, None) => Binding::Namespace {
-                            alias: alias.clone().unwrap_or_else(|| name.clone()),
-                        },
-                        (ImportKind::Default { alias }, _) => Binding::Default {
-                            alias: alias.clone(),
-                        },
-                        (ImportKind::Namespace { alias }, Some(resolved)) => Binding::Named {
-                            alias: (*alias != resolved).then(|| alias.clone()),
-                            name: resolved,
-                        },
-                        (ImportKind::Namespace { alias }, None) => Binding::Namespace {
-                            alias: alias.clone(),
-                        },
-                        (ImportKind::Glob, _) => Binding::Glob,
-                        (ImportKind::SideEffect, _) => continue,
-                    }
-                };
-                edges.push(Edge {
-                    from,
-                    target: module,
-                    binding,
-                    reexport: import.reexport,
-                    default: is_default,
-                });
+                edges.extend(Edge::for_import(from, import, resolved));
             }
         }
         self.follow_reexports(&edges);
         self.bind_imports(&edges);
+
+        // A Rust path may cross a module that another import re-exports.
+        for _ in 0..16 {
+            let before = edges.len();
+            pending_rust.retain(|&(file, from, import)| {
+                let resolved = bind_import_through_aliases(
+                    &self.layout,
+                    &self.layout.files[file],
+                    from,
+                    import,
+                    |module, name| {
+                        self.exported(module, name, false)
+                            .and_then(|entry| self.entries[entry].module)
+                    },
+                );
+                if let Some(edge) = resolved.and_then(|r| Edge::for_import(from, import, r)) {
+                    edges.push(edge);
+                    false
+                } else {
+                    true
+                }
+            });
+            if edges.len() == before {
+                break;
+            }
+            self.follow_reexports(&edges);
+            self.bind_imports(&edges);
+        }
     }
 
     /// Re-export names to the def they start from, a bounded number of

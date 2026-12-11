@@ -19,6 +19,8 @@ use crate::treesitter::lang::{
 };
 use crate::treesitter::lowered::{Import, Lowered};
 
+pub(crate) use imports::bind_import_through_aliases;
+
 /// The Rust language frontend.
 pub struct RustFrontend;
 

@@ -196,6 +196,68 @@ fn namespace_imports_reach_the_exported_item() {
 }
 
 #[test]
+fn rust_import_paths_follow_reexported_modules_and_crate_aliases() {
+    let program = program_with(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"app\", \"facade\", \"store\"]\n",
+            ),
+            (
+                "store/Cargo.toml",
+                "[package]\nname = \"store\"\nversion = \"0.1.0\"\n",
+            ),
+            ("store/src/lib.rs", "pub mod containers;\n"),
+            (
+                "store/src/containers.rs",
+                "pub struct Bag { pub size: usize }\n",
+            ),
+            (
+                "facade/Cargo.toml",
+                "[package]\nname = \"facade\"\nversion = \"0.1.0\"\n[dependencies]\nstore = { path = \"../store\" }\n",
+            ),
+            (
+                "facade/src/lib.rs",
+                "pub use store as engine;\npub use store::containers as items;\npub use crate::engine::containers as published;\n",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nfacade = { path = \"../facade\" }\n",
+            ),
+            (
+                "app/src/lib.rs",
+                "mod via_crate;\nmod via_module;\nmod via_chain;\n",
+            ),
+            (
+                "app/src/via_crate.rs",
+                "use facade::engine::containers::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/via_module.rs",
+                "use facade::items::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/via_chain.rs",
+                "use facade::published::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+        ],
+        &[&RustFrontend],
+    );
+    let size = member(&program, "Bag", "size");
+    for path in [
+        "app/src/via_crate.rs",
+        "app/src/via_module.rs",
+        "app/src/via_chain.rs",
+    ] {
+        let references = written_in(&program, path);
+        assert!(
+            references.iter().any(|reference| reference.item == size),
+            "{path} should bind the field defined in store::containers"
+        );
+    }
+}
+
+#[test]
 fn impl_blocks_bind_methods_to_their_target_type() {
     let program = rust(&[(
         "src/lib.rs",

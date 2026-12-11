@@ -12,6 +12,16 @@ pub(crate) fn bind_import(
     from_module: NodeId,
     import: &Import,
 ) -> Option<ResolvedImport> {
+    bind_import_through_aliases(layout, from_file, from_module, import, |_, _| None)
+}
+
+pub(crate) fn bind_import_through_aliases(
+    layout: &WorkspaceLayout,
+    from_file: &DiscoveredFile,
+    from_module: NodeId,
+    import: &Import,
+    alias: impl Fn(NodeId, &str) -> Option<NodeId>,
+) -> Option<ResolvedImport> {
     let segments = &import.path;
     if segments.is_empty() {
         return None;
@@ -22,20 +32,21 @@ pub(crate) fn bind_import(
         is_default: false,
         is_glob: false,
     };
+    let resolve = |segments| resolve_path(layout, from_file, from_module, segments, &alias);
     match &import.kind {
         ImportKind::Glob => Some(ResolvedImport::Module {
-            module: resolve_path(layout, from_file, from_module, segments)?,
+            module: resolve(segments.as_slice())?,
             item_name: None,
             is_default: false,
             is_glob: true,
         }),
         // `use a::b as c` may name a module; `use a::b::C` names an item.
         ImportKind::Named { .. } | ImportKind::Namespace { .. } => {
-            if let Some(found) = resolve_path(layout, from_file, from_module, segments) {
+            if let Some(found) = resolve(segments.as_slice()) {
                 return Some(module(found, None));
             }
             let (module_segments, item) = segments.split_at(segments.len() - 1);
-            let found = resolve_path(layout, from_file, from_module, module_segments)?;
+            let found = resolve(module_segments)?;
             Some(module(found, Some(item.first()?.clone())))
         }
         // No Rust `use` writes these.
@@ -45,13 +56,18 @@ pub(crate) fn bind_import(
 
 /// `crate::a::b`, `super::a`, `self::a`, a sibling package, or a child
 /// module, as a node of the workspace's tree.
-pub(crate) fn resolve_path(
+fn resolve_path(
     layout: &WorkspaceLayout,
     from_file: &DiscoveredFile,
     from_module: NodeId,
     segments: &[String],
+    alias: &impl Fn(NodeId, &str) -> Option<NodeId>,
 ) -> Option<NodeId> {
     let tree = &layout.tree;
+    let child = |node, name: &str| {
+        tree.find_child_by_name(node, name)
+            .or_else(|| alias(node, name))
+    };
     let parent = |node| {
         tree.parent(node)
             .filter(|&parent| tree.node(parent).kind != NodeKind::Workspace)
@@ -64,8 +80,7 @@ pub(crate) fn resolve_path(
         "super" => parent(from_module)?,
         name => match layout.package_names.get(name) {
             Some(&package) => package,
-            None => tree
-                .find_child_by_name(from_module, name)
+            None => child(from_module, name)
                 .or_else(|| tree.find_child_by_name(from_file.module_id, name))
                 .or_else(|| tree.find_child_by_name(from_file.package_id, name))?,
         },
@@ -75,7 +90,7 @@ pub(crate) fn resolve_path(
             "self" => {}
             "crate" => current = from_file.package_id,
             "super" => current = parent(current)?,
-            name => current = tree.find_child_by_name(current, name)?,
+            name => current = child(current, name)?,
         }
     }
     Some(current)
