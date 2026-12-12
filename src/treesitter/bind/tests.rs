@@ -7,6 +7,10 @@ use std::path::Path;
 
 use crate::analysis::{ItemId, ItemKind, Program, Reference, Wrapper};
 use crate::configuration::Configuration;
+use crate::language::Language;
+use crate::tree::NodeId;
+use crate::treesitter::lang::go::GoFrontend;
+use crate::treesitter::lang::jvm::JvmFrontend;
 use crate::treesitter::lang::rust::RustFrontend;
 use crate::treesitter::lang::typescript::TypeScriptFrontend;
 use crate::treesitter::lang::{LanguageFrontend, TempWorkspace, WorkspaceLayout};
@@ -141,6 +145,73 @@ fn inline_modules_are_registered_and_test_modules_marked() {
         program.items[item(&program, "helper").index()].owner,
         helpers
     );
+}
+
+/// The module of the file at `path`, and whether it is test code.
+fn module_of(program: &Program, path: &str) -> (NodeId, bool) {
+    let file = program
+        .files
+        .iter()
+        .find(|file| file.path == path)
+        .expect("the file is read");
+    (file.module, program.tree.is_test(file.module))
+}
+
+#[test]
+fn a_package_of_test_files_leaves_the_main_packages_beneath_it_main() {
+    let kotlin = JvmFrontend::new(Language::Kotlin);
+    let program = program_with(
+        &[
+            ("settings.gradle.kts", "rootProject.name = \"refund\"\n"),
+            (
+                "src/main/kotlin/p/refund/command/RefundCommand.kt",
+                "package p.refund.command\n\nclass RefundCommand\n",
+            ),
+            (
+                "src/test/kotlin/p/refund/RefundTest.kt",
+                "package p.refund\n\nclass RefundTest\n",
+            ),
+            (
+                "src/test/kotlin/p/refund/fake/FakeKeys.kt",
+                "package p.refund.fake\n\nclass FakeKeys\n",
+            ),
+        ],
+        &[&kotlin],
+    );
+    let (_, command) = module_of(
+        &program,
+        "src/main/kotlin/p/refund/command/RefundCommand.kt",
+    );
+    assert!(
+        !command,
+        "main code is not test code for its parent's tests"
+    );
+    let (_, fake) = module_of(&program, "src/test/kotlin/p/refund/fake/FakeKeys.kt");
+    assert!(fake, "a package of test files is test code");
+
+    let program = program_with(
+        &[
+            ("go.mod", "module example.com/q\n\ngo 1.22\n"),
+            ("queue/queue_test.go", "package queue\n"),
+            ("queue/ring/ring.go", "package ring\n"),
+        ],
+        &[&GoFrontend],
+    );
+    let (_, ring) = module_of(&program, "queue/ring/ring.go");
+    assert!(!ring, "a Go package is not part of the directory above it");
+}
+
+#[test]
+fn a_rust_module_of_test_code_holds_its_child_modules_as_test_code() {
+    let program = rust(&[
+        ("src/lib.rs", "mod support;\n"),
+        ("src/support.rs", "#![cfg(test)]\npub mod clock;\n"),
+        ("src/support/clock.rs", "pub fn now() {}\n"),
+    ]);
+    let (support, test) = module_of(&program, "src/support.rs");
+    assert!(test && program.tree.node(support).test);
+    let (_, clock) = module_of(&program, "src/support/clock.rs");
+    assert!(clock, "a child module builds only with its parent");
 }
 
 #[test]
