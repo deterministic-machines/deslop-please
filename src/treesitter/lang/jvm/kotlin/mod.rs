@@ -275,8 +275,9 @@ internal class Hidden(val tag: String)
         let hi = item(&program, "Queue::Inner::hi", ItemKind::Function);
         item(&program, "Queue::size", ItemKind::Function);
         assert_eq!(references(&program, go, hi), 1, "`Inner` is `Queue.Inner`");
-        assert!(
-            references(&program, queue, base) >= 1,
+        assert_eq!(
+            references(&program, queue, base),
+            1,
             "`: Base(1)` calls `Base`"
         );
         let tag = item(&program, "Hidden::tag", ItemKind::Field);
@@ -548,5 +549,45 @@ class SleepTest {
             "expected extension field leak for Store::items, got: {:?}",
             leaks.iter().map(|d| &d.message).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_type_uses_the_supertypes_it_names_without_a_call() {
+        let temp = TempWorkspace::new("kotlin-supertypes");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/k/a/Api.kt",
+            "package k.a\n\ninterface Api {\n    fun call()\n}\n",
+        );
+        write(
+            root,
+            "src/main/kotlin/k/b/Sub.kt",
+            r#"
+package k.b
+
+import k.a.Api
+
+class Sub : Api {
+    override fun call() {}
+}
+
+class Delegating : Api by Sub()
+
+fun anonymous(): Any = object : Api {
+    override fun call() {}
+}
+"#,
+        );
+        let program = build(root);
+        let api = item(&program, "Api", ItemKind::Type);
+        let sub = item(&program, "Sub", ItemKind::Type);
+        let delegating = item(&program, "Delegating", ItemKind::Type);
+        assert_eq!(references(&program, sub, api), 1, "`: Api`");
+        assert_eq!(references(&program, delegating, api), 1, "`: Api by`");
+        assert_eq!(references(&program, delegating, sub), 1, "`by Sub()`");
+        let anonymous = item(&program, "anonymous", ItemKind::Function);
+        assert_eq!(references(&program, anonymous, api), 1, "`object : Api`");
     }
 }

@@ -134,7 +134,7 @@ constant.
 | `type` | a field's or constant's type; a function's return type; the type an `impl` block is for; what a type alias stands for |
 | `params` | a function's parameters in order, each with a `name`, its written `type`, and a `default` node for a value a call can leave out. A receiver is first and has `receiver` set. `passing` gives how the parameter receives its value when known |
 | `instances` | how instances of a type are represented, using the values of a type's `sharing` |
-| `bounds` | the types its generic parameters, its bounds and its `where` clause name, and the supertypes a type is written to extend |
+| `bounds` | the types its generic parameters, its bounds and its `where` clause name, the supertypes a type is written to extend, and the exceptions a function is written to throw |
 | `annotations` | the attributes or decorators written on it, each a node |
 | `body` | what is written in it and in no def inside it, as a node |
 
@@ -410,6 +410,9 @@ only holds its parts.
   A context parameter, which no call writes, is a local of the body. A
   method marked `@Override` or `override` implements what its class
   extends and implements.
+- What a type extends and implements, and what a Java method's `throws`
+  names, are its bounds. A Kotlin superclass written with a constructor
+  call is named by the call, and its bound asks for nothing.
 - A member written without `this.` is a `field` of `local this`, or of the
   `name` of its class when it is static or the class is one around the
   code's own. A name the class does not declare is resolved by binding

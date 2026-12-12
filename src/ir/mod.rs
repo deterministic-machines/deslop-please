@@ -126,7 +126,8 @@ pub struct Def {
     /// A function's parameters in order; a receiver is the first.
     pub params: Vec<Param>,
     /// The types its generic parameters, its bounds and its `where` clause
-    /// name, and the supertypes a type is written to extend.
+    /// name, the supertypes a type is written to extend, and the exceptions
+    /// a function is written to throw.
     pub bounds: Vec<Type>,
     /// The attributes or decorators written on it.
     pub annotations: Vec<Node>,
