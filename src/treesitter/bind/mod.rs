@@ -13,6 +13,7 @@
 
 mod emit;
 mod env;
+mod overload;
 mod scope;
 mod types;
 
@@ -43,6 +44,7 @@ pub fn bind(
     binder.resolve_imports(&files, frontends);
     binder.bind_types(&files);
     binder.bind_jvm(&files);
+    binder.add_overloads(&files);
     binder.name_symbols(&files);
     for (index, file) in files.iter_mut().enumerate() {
         binder.bind_file(index, file);
@@ -138,6 +140,9 @@ struct Binder {
     /// The workspace types a Java or Kotlin type extends and implements,
     /// whose members it has too.
     supertypes: HashMap<usize, Vec<usize>>,
+    /// The overloads of each Java and Kotlin function that has any, in the
+    /// order they are written.
+    overloads: HashMap<usize, Vec<overload::Overload>>,
     /// Imports of members of classes, until types know their members.
     member_imports: Vec<scope::MemberImport>,
     package_names: HashMap<String, NodeId>,
@@ -173,6 +178,7 @@ impl Binder {
             extensions: HashMap::new(),
             module_extensions: HashMap::new(),
             supertypes: HashMap::new(),
+            overloads: HashMap::new(),
             member_imports: Vec::new(),
             symbols: HashSet::new(),
         }

@@ -366,6 +366,87 @@ class User {
     }
 
     #[test]
+    fn a_call_names_the_overload_that_takes_as_many_arguments() {
+        let temp = TempWorkspace::new("java-overloads");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/p/a/Key.java",
+            r#"
+package p.a;
+
+public class Key {
+    public static Key of(int x) { return of(x, 0); }
+    public static Key of(int x, int z) { return new Key(); }
+    public static Key of(String s) { return new Key(); }
+    public static Key of(int x, int z, int y, int... more) { return new Key(); }
+    public int near() { return 0; }
+    public int near(int dx) { return dx; }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/p/b/User.java",
+            r#"
+package p.b;
+
+import p.a.Key;
+
+class User {
+    int use(Key key) {
+        Key.of(1, 2);
+        Key.of("s");
+        Key.of(1, 2, 3);
+        Key.of(1, 2, 3, 4, 5);
+        key.near(1);
+        return key.near();
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let overloads = |name: &str| -> Vec<ItemId> {
+            (0..program.items.len())
+                .map(ItemId::new)
+                .filter(|&id| {
+                    let item = &program.items[id.index()];
+                    item.name == name && item.kind == ItemKind::Function
+                })
+                .collect()
+        };
+        let of = overloads("Key::of");
+        let near = overloads("Key::near");
+        let named = |holder: ItemId| -> Vec<(u32, ItemId)> {
+            program
+                .references
+                .iter()
+                .filter(|reference| {
+                    reference.holder == Some(holder)
+                        && (of.contains(&reference.item) || near.contains(&reference.item))
+                })
+                .map(|reference| (reference.line, reference.item))
+                .collect()
+        };
+        let used = item(&program, "User::use", ItemKind::Function);
+        assert_eq!(
+            named(used),
+            [
+                (8, of[1]),
+                (9, of[2]),
+                (10, of[3]),
+                (11, of[3]),
+                (12, near[1]),
+                (13, near[0]),
+            ],
+            "`of(\"s\")` could be `of(int)` or `of(String)` by count, and is the \
+             later one, as when the count does not choose"
+        );
+        assert_eq!(named(of[0]), [(5, of[1])], "`of(x, 0)` is `Key.of(x, 0)`");
+    }
+
+    #[test]
     fn a_static_import_names_the_member_of_the_class() {
         let temp = TempWorkspace::new("java-static-import");
         let root = temp.path();

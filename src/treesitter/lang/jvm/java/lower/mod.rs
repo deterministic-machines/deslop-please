@@ -546,8 +546,12 @@ impl<'s> Lowerer<'s> {
         let bounds = self.type_parameters(node);
         let mut params = if is_static { Vec::new() } else { vec![this()] };
         let saved = self.code.begin(is_static);
+        let mut variadic = false;
         if let Some(list) = node.child_by_field_name("parameters") {
             params.extend(self.parameters(list));
+            variadic = children(list)
+                .iter()
+                .any(|parameter| parameter.kind() == "spread_parameter");
         }
         // A compact constructor's parameters are its record's components.
         if node.kind() == "compact_constructor_declaration" {
@@ -569,6 +573,7 @@ impl<'s> Lowerer<'s> {
         decl.def.implements = implements;
         decl.def.body = body;
         decl.bindings = bindings;
+        decl.variadic = variadic;
     }
 
     /// The parameters of a list, each declared a local of the code after it.

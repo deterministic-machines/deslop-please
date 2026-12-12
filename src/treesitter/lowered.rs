@@ -134,6 +134,9 @@ pub struct Decl {
     /// The types a Java or Kotlin type extends and implements, whose
     /// members it has as its own when it does not declare them.
     pub supertypes: Vec<ir::Type>,
+    /// A Java or Kotlin function one of whose parameters takes any number
+    /// of arguments: `Item... items`, `vararg items: Item`.
+    pub variadic: bool,
 }
 
 /// A local of a function, and what gives it its value.
