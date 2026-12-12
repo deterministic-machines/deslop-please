@@ -86,6 +86,7 @@ pub(crate) fn lower(file: &DiscoveredFile, source: &str) -> Lowered {
         source,
         code: Context::default(),
         out: lowered,
+        extended: Vec::new(),
     };
     for node in children(tree.root_node()) {
         lowerer.top_level(node);
@@ -97,6 +98,9 @@ pub(super) struct Lowerer<'s> {
     pub source: &'s str,
     pub code: Context,
     pub out: Lowered,
+    /// The extension functions around the code, innermost last: each one's
+    /// name and the type it extends, what `this@name` is.
+    extended: Vec<(String, ir::Type)>,
 }
 
 impl<'s> Lowerer<'s> {
@@ -580,7 +584,10 @@ impl<'s> Lowerer<'s> {
         let is_static = matches!(place, Place::Top | Place::Static);
         let saved = self.code.begin(is_static);
         let mut params = Vec::new();
+        let extension = extended.is_some();
         if let Some(extended) = extended {
+            self.extended
+                .push((name.to_owned(), unasked(extended.clone())));
             params.push(extended_this(extended));
         } else if !is_static {
             params.push(this());
@@ -593,6 +600,9 @@ impl<'s> Lowerer<'s> {
             .iter()
             .find(|part| part.kind() == "function_body")
             .map(|body| self.function_body(*body));
+        if extension {
+            self.extended.pop();
+        }
         let bindings = self.code.end(saved);
         let decl = &mut self.out.decls[index];
         decl.def.params = params;
@@ -821,7 +831,8 @@ impl<'s> Lowerer<'s> {
 
     /// The body of an object written in code, or an enum entry's: an
     /// `other` named `class` holding what its members run, each function
-    /// as a closure. Its members are reached through its own `this`.
+    /// as a closure. Its members are reached through its own `this`, in a
+    /// lambda around it too.
     pub fn anonymous(&mut self, body: Node<'_>) -> ir::Node {
         let members = children(body);
         let class = self.class(self.code.class_path(), &members, false);

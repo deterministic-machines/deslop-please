@@ -8,7 +8,9 @@
 //! of the class. A nested type named alone is named by its class's path:
 //! `Inner` written in `Queue` is `Queue.Inner`, so binding finds it where it
 //! is, inside its class. A member of a class around the one it is written
-//! in is found when it is static, and an instance one is left a name.
+//! in is found when it is static, and an instance one is left a name. So is
+//! an instance member written in a Kotlin lambda, which may have a receiver
+//! of its own: binding finds which receiver has it.
 
 use std::collections::HashSet;
 
@@ -208,6 +210,8 @@ pub struct Class {
     /// What it extends and implements: what a method that overrides one
     /// satisfies.
     pub supertypes: Vec<ir::Type>,
+    /// How many lambdas the code around it is in.
+    lambdas_around: usize,
 }
 
 impl Class {
@@ -235,17 +239,33 @@ pub struct Context {
     locals: Vec<HashSet<String>>,
     /// Code no instance runs: a static member's, or a top-level function's.
     pub static_code: bool,
+    /// How many Kotlin lambdas the code is in, within its class.
+    lambdas: usize,
     pub bindings: Vec<Binding>,
 }
 
 impl Context {
-    /// Enter the code of `class`.
-    pub fn enter_class(&mut self, class: Class) {
+    /// Enter the code of `class`, in no lambda of its own.
+    pub fn enter_class(&mut self, mut class: Class) {
+        class.lambdas_around = std::mem::take(&mut self.lambdas);
         self.classes.push(class);
     }
 
     pub fn leave_class(&mut self) {
-        self.classes.pop();
+        if let Some(class) = self.classes.pop() {
+            self.lambdas = class.lambdas_around;
+        }
+    }
+
+    /// Enter the code of a Kotlin lambda.
+    pub fn enter_lambda(&mut self) {
+        self.enter();
+        self.lambdas += 1;
+    }
+
+    pub fn leave_lambda(&mut self) {
+        self.lambdas = self.lambdas.saturating_sub(1);
+        self.leave();
     }
 
     /// The path of the innermost class, empty outside any class.
@@ -254,6 +274,16 @@ impl Context {
             .last()
             .map(|class| class.path.clone())
             .unwrap_or_default()
+    }
+
+    /// The path of the class around the code named `name`, the innermost
+    /// first.
+    pub fn class_around(&self, name: &str) -> Option<&str> {
+        self.classes
+            .iter()
+            .rev()
+            .map(|class| class.path.as_str())
+            .find(|path| path.rsplit('.').next() == Some(name))
     }
 
     /// What a method of the innermost class satisfies when it overrides one:
@@ -365,7 +395,8 @@ impl Context {
 
     /// What a member written alone is reached through: `this`, or the class
     /// that declares it, when it is static or a class around this one
-    /// declares it, as `Outer.this.items` is written in Java.
+    /// declares it, as `Outer.this.items` is written in Java. In a lambda an
+    /// instance member is reached through no `this` that lowering knows.
     fn member_base(&self, name: &str, line: u32, call: bool) -> Option<ir::Node> {
         for (depth, class) in self.classes.iter().rev().enumerate() {
             let (instance, statics) = if call {
@@ -377,7 +408,8 @@ impl Context {
                 return Some(asking(Kind::Name, line, &class.path, Vec::new()));
             }
             if instance.contains(name) {
-                return (!self.static_code).then(|| ir::Node::named(Kind::Local, line, "this"));
+                return (!self.static_code && self.lambdas == 0)
+                    .then(|| ir::Node::named(Kind::Local, line, "this"));
             }
         }
         None
@@ -455,6 +487,13 @@ mod tests {
             "name items()"
         );
         context.static_code = false;
+        context.enter_lambda();
+        assert_eq!(
+            shape(&context.identifier("items", 1, false)),
+            "name items()",
+            "a lambda may have a receiver with `items` of its own"
+        );
+        context.leave_lambda();
         context.enter_class(Class::new("Queue.Inner".to_owned()));
         assert_eq!(
             shape(&context.identifier("items", 1, false)),

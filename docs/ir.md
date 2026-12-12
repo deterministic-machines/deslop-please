@@ -420,6 +420,21 @@ only holds its parts.
   written in code, an anonymous one or an object literal, is an `other`
   named `class` holding a closure for each method. A lambda with no
   parameters binds `it`.
+- A Kotlin lambda is a scope of its own. One passed to `apply`, `run` or
+  `with(x)`, or to a function of the workspace whose parameter is
+  `T.() -> R`, has a receiver, which is its `this`. Lowering leaves an
+  instance member written alone in a lambda a name, and binding reads it
+  first as a member of that receiver, then of each receiver around it out
+  to the class, a receiver of unknown type passed over; one it may not see
+  names nothing when a receiver around has the name too. A member of a
+  receiver around the innermost is a `field` of a `local this` carrying
+  that receiver's type, as `this@Queue` carries `Queue` and `this@f`, of an
+  extension `f`, the type `f` extends. `let`, `also`, `takeIf` and
+  `takeUnless` pass what they are called on as the lambda's parameter, and
+  a function of the workspace what the type of its parameter says; a
+  parameter of any other lambda is of no known type. A function type is
+  `fn` of its parameters' types, then the type it returns; `A.(B) -> C`
+  has a type named `this` of `A` first.
 - A cast and Kotlin's `as` and `!!` are views. `instanceof` and `is` are
   operations; a pattern binds a `let`. `switch` and `when` are branches of
   `other`s named `case` and `default`. `try`, `throw`, `yield`, `assert`
