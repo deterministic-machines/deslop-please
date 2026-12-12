@@ -296,7 +296,17 @@ impl Lowerer<'_> {
                 let ty = node
                     .child_by_field_name("return_type")
                     .map(|ty| self.ty(ty));
-                let body = node.child_by_field_name("body").map(|body| self.expr(body));
+                let taken = self.parameter_patterns(node);
+                let mut body = node.child_by_field_name("body").map(|body| self.expr(body));
+                if let Some(inner) = body.take() {
+                    body = Some(if taken.is_empty() {
+                        inner
+                    } else {
+                        let line = inner.line;
+                        ir::Node::new(ir::Kind::Block, line)
+                            .with(taken.into_iter().chain([inner]).collect())
+                    });
+                }
                 let decl = &mut self.out.decls[index];
                 decl.def.params = params;
                 decl.def.ty = ty;
