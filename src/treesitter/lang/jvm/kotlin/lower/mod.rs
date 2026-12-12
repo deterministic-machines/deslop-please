@@ -521,10 +521,14 @@ impl<'s> Lowerer<'s> {
         let annotations = self.annotations(node);
         let saved = self.code.begin(false);
         let mut params = vec![this()];
+        let mut variadic = false;
         let mut body = Vec::new();
         for part in children(node) {
             match part.kind() {
-                "function_value_parameters" => params.extend(self.parameters(part)),
+                "function_value_parameters" => {
+                    params.extend(self.parameters(part));
+                    variadic = self.variadic(part);
+                }
                 "constructor_delegation_call" => {
                     let delegate = if has_token(part, self.source, "super") {
                         "super"
@@ -547,6 +551,7 @@ impl<'s> Lowerer<'s> {
         decl.def.annotations = annotations;
         decl.def.body = Some(ir::Node::ungroup(at, body));
         decl.bindings = bindings;
+        decl.variadic = variadic;
     }
 
     /// What an `override` satisfies, when `node` is marked one.
@@ -586,8 +591,10 @@ impl<'s> Lowerer<'s> {
             params.push(this());
         }
         self.context_parameters(node);
+        let mut variadic = false;
         if let Some(start) = parameters {
             params.extend(self.parameters(parts[start]));
+            variadic = self.variadic(parts[start]);
         }
         let body = parts
             .iter()
@@ -602,6 +609,7 @@ impl<'s> Lowerer<'s> {
         decl.def.implements = implements;
         decl.def.body = body;
         decl.bindings = bindings;
+        decl.variadic = variadic;
     }
 
     /// `context(store: Store)`: locals of the function's body, of their types.
@@ -637,6 +645,15 @@ impl<'s> Lowerer<'s> {
             }
             _ => self.block(body),
         }
+    }
+
+    /// Whether a parameter of a list is a `vararg`.
+    fn variadic(&self, list: Node<'_>) -> bool {
+        children(list)
+            .into_iter()
+            .filter(|part| part.kind() == "parameter_modifiers")
+            .flat_map(children)
+            .any(|modifier| self.text(modifier) == "vararg")
     }
 
     /// The parameters of a list, each declared a local of the code after

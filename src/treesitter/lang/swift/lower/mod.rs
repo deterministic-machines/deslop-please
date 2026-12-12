@@ -213,6 +213,7 @@ impl Lowerer<'_> {
             def,
             bindings: Vec::new(),
             supertypes: Vec::new(),
+            variadic: false,
         });
         self.out.decls.len() - 1
     }
