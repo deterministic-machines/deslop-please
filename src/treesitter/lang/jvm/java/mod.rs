@@ -695,4 +695,118 @@ class ClockTest {
             program.clock_uses
         );
     }
+    #[test]
+    fn a_name_written_with_its_package_names_the_class_of_any_build() {
+        let temp = TempWorkspace::new("java-qualified");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(root, "core/build.gradle", "");
+        write(
+            root,
+            "core/src/main/java/p/q/Queue.java",
+            r#"
+package p.q;
+
+public class Queue {
+    public static final int LIMIT = 8;
+    public static int twice(int x) { return 2 * x; }
+    public static Queue create() { return new Queue(); }
+    public void run() {}
+    public static class Inner { public static int SIZE = 1; }
+}
+"#,
+        );
+        write(root, "app/build.gradle", "");
+        write(
+            root,
+            "app/src/main/java/p/app/Main.java",
+            r#"
+package p.app;
+
+class Main {
+    p.q.Queue held;
+
+    int run(p.q.Queue.Inner inner) {
+        p.q.Queue made = new p.q.Queue();
+        made.run();
+        new p.q.Queue().run();
+        p.q.Queue.create().run();
+        Object cast = (p.q.Queue) null;
+        java.util.List<p.q.Queue> all = null;
+        return p.q.Queue.twice(p.q.Queue.LIMIT) + p.q.Queue.Inner.SIZE;
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let run = item(&program, "Main::run", ItemKind::Function);
+        for (name, kind, count) in [
+            ("Queue::run", ItemKind::Function, 3),
+            ("Queue::create", ItemKind::Function, 1),
+            ("Queue::twice", ItemKind::Function, 1),
+            ("Queue::LIMIT", ItemKind::Constant, 1),
+            ("Queue::Inner::SIZE", ItemKind::Field, 1),
+        ] {
+            let target = item(&program, name, kind);
+            assert_eq!(references(&program, run, target), count, "{name}");
+        }
+        let queue = item(&program, "Queue", ItemKind::Type);
+        assert!(
+            references(&program, run, queue) >= 5,
+            "constructors, casts and generics"
+        );
+        let inner = item(&program, "Queue::Inner", ItemKind::Type);
+        assert!(references(&program, run, inner) >= 1);
+        let held = item(&program, "Main::held", ItemKind::Field);
+        assert_eq!(references(&program, held, queue), 1);
+    }
+
+    #[test]
+    fn a_local_or_a_field_named_like_a_package_hides_the_package() {
+        let temp = TempWorkspace::new("java-obscured");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/q/Queue.java",
+            "package q;\n\npublic class Queue {\n    public static final int LIMIT = 8;\n}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Box.java",
+            "package app;\n\nclass Box {\n    int LIMIT;\n}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Holder.java",
+            "package app;\n\nclass Holder {\n    Box Queue;\n}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Shadow.java",
+            r#"
+package app;
+
+class Shadow {
+    Holder q;
+
+    int local(Holder q) {
+        return q.Queue.LIMIT;
+    }
+
+    int field() {
+        return q.Queue.LIMIT;
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let package_limit = item(&program, "Queue::LIMIT", ItemKind::Constant);
+        let box_limit = item(&program, "Box::LIMIT", ItemKind::Field);
+        for name in ["Shadow::local", "Shadow::field"] {
+            let holder = item(&program, name, ItemKind::Function);
+            assert_eq!(references(&program, holder, package_limit), 0, "{name}");
+            assert_eq!(references(&program, holder, box_limit), 1, "{name}");
+        }
+    }
 }

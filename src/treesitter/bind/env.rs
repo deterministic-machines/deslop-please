@@ -783,12 +783,14 @@ impl Binder {
                     }
                 }
                 let Some(entry) = self.resolve_path(module, segments) else {
-                    if let [name] = segments.as_slice() {
-                        return self
-                            .implicit_self_member_type(language, env, name)
-                            .map(Found::Type);
+                    if let [name] = segments.as_slice()
+                        && let Some(ty) = self.implicit_self_member_type(language, env, name)
+                    {
+                        return Some(Found::Type(ty));
                     }
-                    return None;
+                    return self
+                        .qualified_start(module, expression, &[])
+                        .map(|(found, _)| found);
                 };
                 let found = &self.entries[entry];
                 match found.kind {
@@ -797,55 +799,93 @@ impl Binder {
                     _ => None,
                 }
             }
-            Recv::Chain { base, fields } => {
-                let mut current = self.eval_receiver(module, env, language, base)?;
-                let getter_properties = matches!(language, Language::Swift | Language::Kotlin);
-                for field in fields {
-                    current = match current {
-                        Found::Type(ty) => {
-                            let next = self
-                                .inherited(ty, |ty| {
-                                    let field = self.type_fields.get(&ty)?.get(field)?;
-                                    self.field_types.get(field).copied()
-                                })
-                                .or_else(|| {
-                                    let member = self.inherited(ty, |ty| {
-                                        self.type_methods.get(&ty)?.get(field).copied()
-                                    })?;
-                                    match self.entries[member].kind {
-                                        DefKind::Type => Some(self.resolve_alias(member)),
-                                        _ if getter_properties => {
-                                            self.return_types.get(&member).copied()
-                                        }
-                                        _ => None,
-                                    }
-                                })
-                                .or_else(|| {
-                                    (language == Language::Kotlin)
-                                        .then(|| self.extension_for(module, ty, field))
-                                        .flatten()
-                                        .and_then(|ext| self.return_types.get(&ext).copied())
-                                })?;
-                            Found::Type(next)
-                        }
-                        Found::Module(node) => {
-                            let entry = self.module_member(node, field)?;
-                            let found = &self.entries[entry];
-                            match found.kind {
-                                DefKind::Type => Found::Type(entry),
-                                DefKind::Package | DefKind::Module => Found::Module(found.module?),
-                                _ => return None,
-                            }
-                        }
-                    };
-                }
-                Some(current)
-            }
+            Recv::Chain { base, fields } => self
+                .eval_receiver(module, env, language, base)
+                .and_then(|found| self.eval_fields(module, language, found, fields))
+                .or_else(|| {
+                    let (found, fields) = self.qualified_start(module, base, fields)?;
+                    self.eval_fields(module, language, found, fields)
+                }),
             Recv::Call(callee) => self
                 .callee_return(module, env, language, callee)
                 .map(Found::Type),
             Recv::Unknown => None,
         }
+    }
+
+    /// What the fields `fields` of `current` are, one after another.
+    fn eval_fields(
+        &self,
+        module: NodeId,
+        language: Language,
+        mut current: Found,
+        fields: &[String],
+    ) -> Option<Found> {
+        let getter_properties = matches!(language, Language::Swift | Language::Kotlin);
+        for field in fields {
+            current = match current {
+                Found::Type(ty) => {
+                    let next = self
+                        .inherited(ty, |ty| {
+                            let field = self.type_fields.get(&ty)?.get(field)?;
+                            self.field_types.get(field).copied()
+                        })
+                        .or_else(|| {
+                            let member = self.inherited(ty, |ty| {
+                                self.type_methods.get(&ty)?.get(field).copied()
+                            })?;
+                            match self.entries[member].kind {
+                                DefKind::Type => Some(self.resolve_alias(member)),
+                                _ if getter_properties => self.return_types.get(&member).copied(),
+                                _ => None,
+                            }
+                        })
+                        .or_else(|| {
+                            (language == Language::Kotlin)
+                                .then(|| self.extension_for(module, ty, field))
+                                .flatten()
+                                .and_then(|ext| self.return_types.get(&ext).copied())
+                        })?;
+                    Found::Type(next)
+                }
+                Found::Module(node) => {
+                    let entry = self.module_member(node, field)?;
+                    let found = &self.entries[entry];
+                    match found.kind {
+                        DefKind::Type => Found::Type(entry),
+                        DefKind::Package | DefKind::Module => Found::Module(found.module?),
+                        _ => return None,
+                    }
+                }
+            };
+        }
+        Some(current)
+    }
+
+    /// Where a Java or Kotlin chain of fields on a name starts when the
+    /// name is a package's, as `p.a.Queue.LIMIT`: the type or package the
+    /// longest start of the chain names, and the fields after it. The
+    /// longest start, not the name alone, picks among the builds that
+    /// hold its first packages.
+    fn qualified_start<'f>(
+        &self,
+        module: NodeId,
+        base: &Recv,
+        fields: &'f [String],
+    ) -> Option<(Found, &'f [String])> {
+        let Recv::Path(start) = base else {
+            return None;
+        };
+        let path: Vec<String> = start.iter().chain(fields).cloned().collect();
+        (start.len()..=path.len()).rev().find_map(|end| {
+            let entry = self.resolve_qualified(module, &path[..end])?;
+            let found = match self.entries[entry].kind {
+                DefKind::Type => Found::Type(self.resolve_alias(entry)),
+                DefKind::Package | DefKind::Module => Found::Module(self.entries[entry].module?),
+                _ => return None,
+            };
+            Some((found, &fields[end - start.len()..]))
+        })
     }
 
     /// The workspace type of an unqualified member of `self` (Swift) or `this`
