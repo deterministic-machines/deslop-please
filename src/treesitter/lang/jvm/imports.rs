@@ -1,7 +1,8 @@
 //! What a Java or Kotlin import names: the module of the workspace whose
 //! segments are the import's package, and a class, function or property
-//! there. When two builds hold the package, the one with a file of the
-//! name a named import takes wins, then the importing file's own build.
+//! there. When two builds hold the package, the importing file's own build
+//! wins if it has a file of the name a named import takes, then another
+//! build that has one, then the importing file's own build.
 //!
 //! An import of a member of a class (`import static a.Queue.LIMIT`,
 //! `import a.Queue.Inner`) names the longest start of its path that is a
@@ -65,7 +66,8 @@ impl Imports {
     }
 
     /// Which of the modules `candidates` an import of `name` means: the one
-    /// with a file of that name, else the one of the importing file's build.
+    /// of the importing file's build if it has a file of that name, else
+    /// another with one, else the one of the importing file's build.
     fn choose(
         &self,
         layout: &WorkspaceLayout,
@@ -83,7 +85,8 @@ impl Imports {
         let own = |module: &&NodeId| layout.tree.package_of(**module) == Some(from.package_id);
         *candidates
             .iter()
-            .find(declares)
+            .find(|module| declares(module) && own(module))
+            .or_else(|| candidates.iter().find(declares))
             .or_else(|| candidates.iter().find(own))
             .unwrap_or(&candidates[0])
     }
@@ -238,6 +241,54 @@ mod tests {
         assert_eq!(
             display(imports.bind(&layout, &main, &import("a.shared.Ring", ImportKind::Glob))),
             "core.a.shared Ring.*"
+        );
+    }
+
+    #[test]
+    fn a_class_two_builds_declare_is_taken_from_the_importing_build() {
+        let temp = TempWorkspace::new("jvm-imports-twice");
+        let root = temp.path();
+        write(root, "settings.gradle", "");
+        for build in ["backend", "frontend"] {
+            write(root, &format!("{build}/build.gradle"), "");
+            write(
+                root,
+                &format!("{build}/src/main/java/a/service/Application.java"),
+                "package a.service;\n",
+            );
+        }
+        write(
+            root,
+            "frontend/src/main/java/a/engine/Engine.java",
+            "package a.engine;\n",
+        );
+        let mut layout = WorkspaceLayout::new(root.to_path_buf());
+        discover(root, &mut layout, Language::Java, ".java").unwrap();
+        let engine = layout
+            .files
+            .iter()
+            .find(|file| file.rel_path.ends_with("Engine.java"))
+            .unwrap()
+            .clone();
+        let imports = Imports::default();
+        let module = |resolved: Option<ResolvedImport>| match resolved {
+            Some(ResolvedImport::Module { module, .. } | ResolvedImport::Member { module, .. }) => {
+                layout.tree.display(module)
+            }
+            None => "none".to_owned(),
+        };
+        assert_eq!(
+            module(imports.bind(&layout, &engine, &import("a.service", named("Application")))),
+            "frontend.a.service"
+        );
+        assert_eq!(
+            module(imports.bind(
+                &layout,
+                &engine,
+                &import("a.service.Application", named("start"))
+            )),
+            "frontend.a.service",
+            "a member is reached through the importing build's class"
         );
     }
 }
