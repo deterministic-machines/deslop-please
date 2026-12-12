@@ -54,12 +54,13 @@ pub(super) const METHODS: Methods = Methods {
 pub(super) const TYPES: Types = Types {
     holders: &["Optional", "AtomicReference"],
     handed_out: &HANDED_OUT,
-    plain: &PLAIN,
     scalars: &SCALARS,
     ..Types::EMPTY
 };
 
-const SCALARS: [&str; 24] = [
+/// Values a method call cannot change: primitives and their boxes, and the
+/// JVM's immutable value types, whose methods give back new values.
+const SCALARS: [&str; 33] = [
     "boolean",
     "byte",
     "char",
@@ -84,9 +85,6 @@ const SCALARS: [&str; 24] = [
     "UShort",
     "UByte",
     "Unit",
-];
-
-const PLAIN: [&str; 9] = [
     "BigDecimal",
     "BigInteger",
     "UUID",
