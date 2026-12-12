@@ -251,6 +251,13 @@ impl<'w> Code<'w> {
                 })
             };
             found.extend(place.types.iter().flat_map(|&ty| queried(ty)));
+            let declared = self.declared_types(place);
+            let external = |receiver: &Receiver<'_>| match receiver {
+                Receiver::Local(name) => declared.get(name).is_some_and(|types| {
+                    types.iter().all(|&ty| self.is_external(place.language, ty))
+                }),
+                _ => false,
+            };
             for root in &place.nodes {
                 lang::walk(root, &mut |node, above| {
                     found.extend(node.ty.iter().flat_map(Type::walk).flat_map(queried));
@@ -265,7 +272,10 @@ impl<'w> Code<'w> {
                     };
                     let is_call = lang::is_callee(node, above);
                     let receiver = lang::receiver(place.def, value);
-                    if receiver != Receiver::SelfValue && (is_call || receiver != Receiver::Path) {
+                    if receiver != Receiver::SelfValue
+                        && (is_call || receiver != Receiver::Path)
+                        && !external(&receiver)
+                    {
                         found.push(Unresolved {
                             from: place.from,
                             file: place.file,
@@ -278,6 +288,58 @@ impl<'w> Code<'w> {
             }
         }
         found
+    }
+}
+
+impl<'w> Code<'w> {
+    /// The types a place writes for each local name: its parameters' and
+    /// those of its `let`s. A name with none is absent.
+    fn declared_types(&self, place: &Place<'w>) -> HashMap<&'w str, Vec<&'w Type>> {
+        let mut declared: HashMap<&str, Vec<&Type>> = HashMap::new();
+        for param in place.def.iter().flat_map(|def| &def.params) {
+            declared
+                .entry(param.name.as_str())
+                .or_default()
+                .extend(&param.ty);
+        }
+        for root in &place.nodes {
+            lang::walk(root, &mut |node, _| {
+                if node.kind == Kind::Let {
+                    declared.entry(node.name()).or_default().extend(&node.ty);
+                }
+            });
+        }
+        declared.retain(|_, types| !types.is_empty());
+        declared
+    }
+
+    /// Whether a value of type `ty` is one only a dependency outside the
+    /// workspace can name, so that no def of the workspace is a member of
+    /// it. A holder, an optional and a reference stand for what they hold;
+    /// a name no import gives, a generic parameter among them, is unknown.
+    fn is_external(&self, language: Option<Language>, ty: &Type) -> bool {
+        let holders = lang::types(language).holders;
+        let mut ty = ty;
+        loop {
+            let held = lang::last(&ty.name);
+            let inner = match ty.form {
+                Some(ir::Form::Reference | ir::Form::MutableReference | ir::Form::Pointer) => true,
+                Some(ir::Form::Optional) => true,
+                Some(_) => return false,
+                None => holders.contains(&held),
+            };
+            if !inner {
+                return ty.symbol.is_some() && self.index.item(ty.symbol.as_deref()).is_none();
+            }
+            let mut args = ty
+                .args
+                .iter()
+                .filter(|arg| arg.form != Some(ir::Form::Lifetime));
+            match (args.next(), args.next()) {
+                (Some(arg), None) => ty = arg,
+                _ => return false,
+            }
+        }
     }
 }
 
