@@ -1,8 +1,10 @@
 //! `field-leak`: code that works on a field of a type it is not part of. A
 //! struct guards its fields when it keeps at least one of them to itself and
 //! has a method of its own with a `self` parameter, not a wrapper, that uses
-//! them. A marker field, a `PhantomData`, holds nothing to keep and plays no
-//! part. Then each of its fields that an outsider writes, borrows, indexes or
+//! them. A constructor that takes the value it makes as `self` is no such
+//! method: like `fn new() -> Self`, it only gives the fields their values.
+//! A marker field, a `PhantomData`, holds nothing to keep and plays no part.
+//! Then each of its fields that an outsider writes, borrows, indexes or
 //! calls a method on, directly or through a getter or setter, is known
 //! outside it. Reading a value is no leak, with or without a getter: a copy
 //! of a field, or a borrow of plain data. Whoever reads a value depends on
@@ -112,12 +114,14 @@ pub fn check(program: &Program, graph: &Graph, scope: Option<NodeId>) -> Vec<Dia
 }
 
 /// Whether `usage` is by a method with a `self` parameter: one that works on
-/// its type's fields.
+/// its type's fields. A constructor's `self` is the value it makes.
 fn works(program: &Program, usage: &Use) -> bool {
     program.references[usage.reference]
         .holder
         .map(|holder| &program.items[holder.index()])
-        .is_some_and(|holder| holder.kind == ItemKind::Function && holder.takes_self)
+        .is_some_and(|holder| {
+            holder.kind == ItemKind::Function && holder.takes_self && !holder.constructor
+        })
 }
 
 /// What a picture of a leak of `field` says of the other `fields` of its

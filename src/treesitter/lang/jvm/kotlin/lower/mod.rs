@@ -544,6 +544,7 @@ impl<'s> Lowerer<'s> {
         let bindings = self.code.end(saved);
         let decl = &mut self.out.decls[index];
         decl.def.params = params;
+        decl.def.constructor = true;
         decl.def.annotations = annotations;
         decl.def.body = Some(ir::Node::ungroup(at, body));
         decl.bindings = bindings;

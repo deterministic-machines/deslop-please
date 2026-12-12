@@ -95,6 +95,23 @@ fn a_type_query_and_its_qualifier_read_back() {
 }
 
 #[test]
+fn a_constructor_reads_back() {
+    let mut workspace = run_queue();
+    let mut make = Def::new(
+        "q::ring::RunQueue::<init>",
+        DefKind::Function,
+        "RunQueue::<init>",
+    );
+    make.inside = Some("q::ring".into());
+    make.of = Some("q::ring::RunQueue".into());
+    make.constructor = true;
+    workspace.defs.push(make);
+    let text = write(&workspace);
+    assert!(text.contains(r#""constructor":true"#), "{text}");
+    assert_eq!(read(&text), Ok(workspace));
+}
+
+#[test]
 fn code_nested_deeper_than_json_readers_allow_reads_back() {
     let mut workspace = run_queue();
     let mut body = Node::new(Kind::Lit, 1);

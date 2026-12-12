@@ -695,4 +695,91 @@ class ClockTest {
             program.clock_uses
         );
     }
+
+    #[test]
+    fn a_constructor_is_no_method_that_makes_a_class_guard_its_fields() {
+        let temp = TempWorkspace::new("java-constructor-guard");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/q/Event.java",
+            r#"
+package q;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class Event {
+    private final List<String> tags;
+    private final String name;
+    private int unused;
+
+    public Event(String name) {
+        this.name = name.toLowerCase();
+        this.tags = new ArrayList<>();
+    }
+
+    public List<String> getTags() { return tags; }
+    public String getName() { return name; }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/q/Batch.java",
+            r#"
+package q;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class Batch {
+    private final List<String> tags;
+    private int limit;
+
+    public Batch(int limit) {
+        this.limit = limit;
+        this.tags = new ArrayList<>();
+    }
+
+    public List<String> getTags() { return tags; }
+    public boolean full() { return tags.size() >= limit; }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/app/Caller.java",
+            r#"
+package app;
+
+import q.Batch;
+import q.Event;
+
+public class Caller {
+    void touch(Event event, Batch batch) {
+        event.getTags().add("a");
+        batch.getTags().add("b");
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        // A constructor and getters are no method that works on the fields.
+        assert!(
+            !leaks.iter().any(|key| key.contains("Event")),
+            "a class with only a constructor and getters guards nothing: {leaks:?}"
+        );
+        // A method of its own that uses them is.
+        assert!(
+            leaks.iter().any(|key| key.ends_with("Batch::tags")),
+            "a class with a working method guards its fields: {leaks:?}"
+        );
+    }
 }

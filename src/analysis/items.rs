@@ -157,6 +157,7 @@ fn item(def: &ir::Def, index: &Index<'_>, tree: &Tree) -> Item {
         parent: index.item(def.of.as_deref()),
         trait_impl: def.implements.is_some(),
         takes_self: def.params.first().is_some_and(|param| param.receiver),
+        constructor: def.constructor,
         holds_nothing: kind == ItemKind::Field
             && def
                 .ty

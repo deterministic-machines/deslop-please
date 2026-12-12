@@ -549,4 +549,82 @@ class SleepTest {
             leaks.iter().map(|d| &d.message).collect::<Vec<_>>()
         );
     }
+
+    #[test]
+    fn constructors_and_initializers_are_no_method_that_makes_a_class_guard_its_fields() {
+        let temp = TempWorkspace::new("kotlin-constructor-guard");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/q/Event.kt",
+            r#"
+package q
+
+class Event(private val name: String) {
+    private val tags: MutableList<String> = mutableListOf(name.lowercase())
+    private var size: Int = 0
+
+    init {
+        tags.add(name.uppercase())
+    }
+
+    constructor(name: String, size: Int) : this(name) {
+        this.size = size + tags.size
+    }
+
+    fun tags(): MutableList<String> = tags
+    fun name(): String = name
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/q/Batch.kt",
+            r#"
+package q
+
+class Batch(private val limit: Int) {
+    private val tags: MutableList<String> = mutableListOf()
+
+    fun tags(): MutableList<String> = tags
+    fun full(): Boolean = tags.size >= limit
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/app/Caller.kt",
+            r#"
+package app
+
+import q.Batch
+import q.Event
+
+class Caller {
+    fun touch(event: Event, batch: Batch) {
+        event.tags().add("a")
+        batch.tags().add("b")
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        // Its property initializers, `init` block and secondary constructor
+        // are no method that works on the fields.
+        assert!(
+            !leaks.iter().any(|key| key.contains("Event")),
+            "a class with only constructors and getters guards nothing: {leaks:?}"
+        );
+        // A method of its own that uses them is.
+        assert!(
+            leaks.iter().any(|key| key.ends_with("Batch::tags")),
+            "a class with a working method guards its fields: {leaks:?}"
+        );
+    }
 }

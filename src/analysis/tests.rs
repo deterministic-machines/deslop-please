@@ -64,6 +64,7 @@ impl Sample {
             parent: None,
             trait_impl: false,
             takes_self: false,
+            constructor: false,
             holds_nothing: false,
             may_escape: false,
         });
