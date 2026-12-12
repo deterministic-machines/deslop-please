@@ -290,7 +290,11 @@ impl<'s> Lowerer<'s> {
         let def = &mut self.out.decls[index].def;
         def.annotations = annotations;
         def.bounds = bounds;
-        def.instances = Some(ir::Sharing::Object);
+        def.instances = Some(if node.kind() == "enum_declaration" {
+            ir::Sharing::Constant
+        } else {
+            ir::Sharing::Object
+        });
         def.body = Some(ir::Node::new(Kind::Block, line(node)).with(parts));
         Some(index)
     }

@@ -179,8 +179,11 @@ constructor. The constructor has one spelling even when the type's
 A type's `sharing` describes what a copy of its value shares with the
 original. A `handle` carries access to storage, as a pointer or slice
 descriptor does. An `object` value holds a reference to an object with
-its own identity. A type that queries the type of an expression may have
-a `query` node holding that expression.
+its own identity. A `constant` is one of the values its type makes once,
+which every holder shares and none keeps. A def's `instances` of
+`constant` hold however a type that names the def is written. A type
+that queries the type of an expression may have a `query` node holding
+that expression.
 
 `form`, `sharing` and `query` are optional. A type with a name and no
 other information is valid. The name and symbol still follow the same
@@ -427,7 +430,7 @@ only holds its parts.
   an assignment writes.
 - An array is an object of form `array`; a nullable Kotlin type has form
   `optional`. A class's instances and every type that is not a primitive
-  (`int`, Kotlin's `Int`) are objects.
+  (`int`, Kotlin's `Int`) are objects. An enum's instances are constants.
 
 ## Encoding
 
