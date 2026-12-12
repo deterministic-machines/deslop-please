@@ -19,6 +19,7 @@ use crate::tree::NodeKind;
 use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout};
 
 use super::cfg::{self, CfgContext};
+use super::features;
 
 /// Discover the Rust packages, modules, and files below `root`.
 pub(crate) fn discover(
@@ -76,13 +77,18 @@ pub(crate) fn discover(
     }
     let mut seen_directories = HashSet::new();
     directories.retain(|directory| seen_directories.insert(directory.clone()));
+    let mut members = Vec::with_capacity(directories.len());
     for directory in directories {
         let manifest = if directory == root {
             root_manifest.clone()
         } else {
             read_manifest(&directory)?
         };
-        let Some(spec) = package_spec(&directory, &manifest) else {
+        members.push((directory, manifest));
+    }
+    features::unify(root, &root_manifest, &members, configuration);
+    for (directory, manifest) in &members {
+        let Some(spec) = package_spec(directory, manifest) else {
             continue;
         };
         package_modules(layout, root, &spec, configuration);
@@ -106,6 +112,7 @@ struct PackageSpec {
     /// normalized package name.
     crate_name: String,
     manifest: Value,
+    directory: PathBuf,
     roots: Vec<Root>,
 }
 
@@ -225,6 +232,7 @@ fn package_spec(directory: &Path, manifest: &Value) -> Option<PackageSpec> {
         name,
         crate_name,
         manifest: manifest.clone(),
+        directory: directory.to_path_buf(),
         roots,
     })
 }
@@ -455,7 +463,11 @@ fn package_modules(
     layout
         .package_names
         .insert(spec.crate_name.clone(), package);
-    let features = cfg::enabled_features(&spec.manifest, configuration);
+    let features = cfg::enabled_features_with(
+        &spec.manifest,
+        configuration,
+        &features::requested_for(&spec.directory),
+    );
     let context = CfgContext::new(configuration, features);
     let mut walker = Walker {
         layout,
