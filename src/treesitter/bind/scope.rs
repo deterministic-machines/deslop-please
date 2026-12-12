@@ -321,8 +321,19 @@ impl Binder {
     }
 
     /// The def a path written in `module` names. A path that ends at a
-    /// module names the module.
+    /// module names the module. A Java or Kotlin path its scope does not
+    /// name may start with a package, written instead of an import; a name
+    /// alone is no package.
     pub(super) fn resolve_path(&self, module: NodeId, segments: &[String]) -> Option<usize> {
+        self.resolve_scoped(module, segments).or_else(|| {
+            (segments.len() > 1)
+                .then(|| self.resolve_qualified(module, segments))
+                .flatten()
+        })
+    }
+
+    /// The def a path names whose first segment is in the scope of `module`.
+    fn resolve_scoped(&self, module: NodeId, segments: &[String]) -> Option<usize> {
         let (first, rest) = segments.split_first()?;
         let mut target = self.lookup_name(module, first)?;
         let mut entry = match target {
@@ -363,6 +374,52 @@ impl Binder {
                 Target::Entry(_) => None,
             },
         }
+    }
+
+    /// The def a Java or Kotlin path written with its package names, as
+    /// `p.a.Queue.LIMIT` does: the longest start of the path that is a
+    /// package of a Java or Kotlin build, what that package declares next,
+    /// and that def's members. A path of package names alone names the
+    /// package. Of the builds that hold the package, one that declares the
+    /// next segment wins, the build `module` is in first, as an import
+    /// chooses.
+    pub(super) fn resolve_qualified(&self, module: NodeId, segments: &[String]) -> Option<usize> {
+        if !matches!(
+            self.tree.node(module).language,
+            Some(Language::Java | Language::Kotlin)
+        ) {
+            return None;
+        }
+        let own = self.package_root(module);
+        let builds = self.package_names.values().copied().filter(|&build| {
+            matches!(
+                self.tree.node(build).language,
+                Some(Language::Java | Language::Kotlin)
+            )
+        });
+        for split in (1..=segments.len()).rev() {
+            let (package, rest) = segments.split_at(split);
+            let found = builds
+                .clone()
+                .filter_map(|build| {
+                    let package = package.iter().try_fold(build, |module, segment| {
+                        self.tree.find_child_by_name(module, segment)
+                    })?;
+                    let entry = match rest.first() {
+                        Some(name) => *self.module_decls.get(&package)?.get(name)?,
+                        None => *self.module_entries.get(&package)?,
+                    };
+                    Some(((build != own, build), entry))
+                })
+                .min_by_key(|&(order, _)| order);
+            if let Some((_, entry)) = found {
+                return rest
+                    .iter()
+                    .skip(1)
+                    .try_fold(entry, |entry, member| self.member_any(entry, member));
+            }
+        }
+        None
     }
 
     /// A single name as code in `module` sees it: what the module declares,

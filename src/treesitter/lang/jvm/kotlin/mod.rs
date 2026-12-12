@@ -549,4 +549,80 @@ class SleepTest {
             leaks.iter().map(|d| &d.message).collect::<Vec<_>>()
         );
     }
+    #[test]
+    fn a_name_written_with_its_package_names_the_declaration() {
+        let temp = TempWorkspace::new("kotlin-qualified");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/q/Queue.kt",
+            r#"
+package q
+
+const val LIMIT = 8
+
+fun twice(x: Int): Int = 2 * x
+
+object Registry {
+    fun size(): Int = 0
+}
+
+class Queue {
+    fun run() {}
+    class Inner
+    companion object {
+        fun create(): Queue = Queue()
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/app/Main.kt",
+            r#"
+package app
+
+class Main(val held: q.Queue) {
+    fun run(inner: q.Queue.Inner): Int {
+        q.Queue().run()
+        q.Queue.create().run()
+        val all: List<q.Queue> = emptyList()
+        return q.twice(q.LIMIT) + q.Registry.size()
+    }
+
+    fun local(q: Holder): Int = q.Queue.LIMIT
+}
+
+class Box(val LIMIT: Int)
+
+class Holder(val Queue: Box)
+"#,
+        );
+        let program = build(root);
+        let run = item(&program, "Main::run", ItemKind::Function);
+        for (name, kind, count) in [
+            ("Queue::run", ItemKind::Function, 2),
+            ("Queue::create", ItemKind::Function, 1),
+            ("twice", ItemKind::Function, 1),
+            ("LIMIT", ItemKind::Constant, 1),
+            ("Registry::size", ItemKind::Function, 1),
+        ] {
+            let target = item(&program, name, kind);
+            assert_eq!(references(&program, run, target), count, "{name}");
+        }
+        let queue = item(&program, "Queue", ItemKind::Type);
+        assert!(references(&program, run, queue) >= 2);
+        let inner = item(&program, "Queue::Inner", ItemKind::Type);
+        assert!(references(&program, run, inner) >= 1);
+        let local = item(&program, "Main::local", ItemKind::Function);
+        let box_limit = item(&program, "Box::LIMIT", ItemKind::Field);
+        let package_limit = item(&program, "LIMIT", ItemKind::Constant);
+        assert_eq!(
+            references(&program, local, package_limit),
+            0,
+            "a parameter named like a package hides it"
+        );
+        assert_eq!(references(&program, local, box_limit), 1);
+    }
 }
