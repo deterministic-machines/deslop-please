@@ -549,4 +549,58 @@ class SleepTest {
             leaks.iter().map(|d| &d.message).collect::<Vec<_>>()
         );
     }
+
+    #[test]
+    fn a_method_called_on_an_immutable_value_only_reads_it() {
+        let temp = TempWorkspace::new("kotlin-immutable-values");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"shop\"\n");
+        write(
+            root,
+            "src/main/kotlin/p/Run.kt",
+            r#"
+package p
+
+import java.time.Duration
+import java.time.Instant
+import java.util.Date
+
+class Run {
+    private var hits = 0
+    val from: Instant = Instant.EPOCH
+    val timeout: Duration = Duration.ZERO
+    var limit: Duration = Duration.ZERO
+    val seen: Date = Date()
+
+    fun hit() { hits++ }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/q/Report.kt",
+            r#"
+package q
+
+import java.time.Duration
+import p.Run
+
+class Report {
+    fun since(run: Run): Long = run.from.toEpochMilli()
+    fun longer(run: Run): Duration = run.timeout.plus(Duration.ofSeconds(1))
+    fun reset(run: Run) { run.limit = Duration.ZERO }
+    fun touch(run: Run) { run.seen.setTime(0L) }
+}
+"#,
+        );
+        let program = build(root);
+        let mut leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        leaks.sort_unstable();
+        // Writing a property and calling a method on a mutable `Date` stay leaks.
+        assert_eq!(leaks, ["shop.p.Run::limit", "shop.p.Run::seen"]);
+    }
 }
