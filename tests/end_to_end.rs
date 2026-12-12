@@ -807,6 +807,26 @@ fn a_target_features_or_rustflags_bring_in_the_code_behind_their_cfg() {
 }
 
 #[test]
+fn a_field_reached_through_a_slice_or_an_array_leaks_like_one_reached_through_the_element() {
+    let workspace = workspace("slice_receivers", None, "slice-receivers");
+    assert_eq!(
+        keys(&workspace),
+        [
+            "field-leak fx::q::Q::count",
+            "field-leak fx::q::Q::inner",
+            "field-leak fx::q::Q::items",
+            "field-leak fx::q::Q::tag",
+        ]
+    );
+}
+
+#[test]
+fn a_getter_that_hands_out_a_slice_of_a_field_is_an_accessor_not_a_user_of_it() {
+    let workspace = workspace("slice_getters", None, "slice-getters");
+    assert_eq!(keys(&workspace), ["field-leak fx::q::Q::tag"]);
+}
+
+#[test]
 fn a_typescript_workspace_reports_its_cycles_tangles_and_leaks() {
     let workspace = workspace("typescript", None, "typescript");
     let result = run(&workspace, &[]);
