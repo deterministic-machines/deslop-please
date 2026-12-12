@@ -1382,3 +1382,12 @@ fn xcode_project_fallback_lints_swift_directories_end_to_end() {
         ]
     );
 }
+
+#[test]
+fn features_that_a_dependent_requests_enable_the_code_behind_them() {
+    let workspace = workspace("requested_features", None, "requested_features");
+    assert_eq!(
+        keys(&workspace),
+        ["module-cycle a::p,a::q", "module-cycle a::x,a::y",]
+    );
+}
