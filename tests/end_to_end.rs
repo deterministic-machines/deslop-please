@@ -1029,6 +1029,60 @@ fn a_java_and_kotlin_build_is_one_workspace_whose_languages_use_each_other() {
 }
 
 #[test]
+fn a_supertype_or_a_thrown_type_is_a_use_of_its_module() {
+    // `Alpha` calls `Beta()`; each `Beta` names its module only in its header.
+    let cycle = "module-cycle demo.com.example.a,demo.com.example.b";
+    let a = "src/main/java/com/example/a";
+    let java = "src/main/java/com/example/b/Beta.java";
+    let header = "package com.example.b;\n\nimport com.example.a.*;\n\n";
+    let variants = [
+        (
+            "extends",
+            java,
+            format!("{header}public class Beta extends Alpha {{}}\n"),
+        ),
+        (
+            "implements",
+            java,
+            format!(
+                "{header}public class Beta implements Api {{\n    public void call() {{}}\n}}\n"
+            ),
+        ),
+        (
+            "throws",
+            java,
+            format!("{header}public class Beta {{\n    void check() throws Fault {{}}\n}}\n"),
+        ),
+        (
+            "kotlin",
+            "src/main/kotlin/com/example/b/Beta.kt",
+            "package com.example.b\n\nimport com.example.a.Api\n\n\
+             class Beta : Api {\n    override fun call() {}\n}\n"
+                .to_owned(),
+        ),
+    ];
+    for (name, path, source) in variants {
+        let workspace = workspace("jvm", None, &format!("jvm_supertype_{name}"));
+        std::fs::remove_file(workspace.join(java)).unwrap();
+        std::fs::create_dir_all(workspace.join(a)).unwrap();
+        std::fs::write(
+            workspace.join(a).join("Api.java"),
+            "package com.example.a;\n\npublic interface Api {\n    void call();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join(a).join("Fault.java"),
+            "package com.example.a;\n\npublic class Fault extends Exception {}\n",
+        )
+        .unwrap();
+        let file = workspace.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, source).unwrap();
+        assert!(keys(&workspace).iter().any(|key| key == cycle), "{name}");
+    }
+}
+
+#[test]
 fn an_expression_nested_thousands_deep_is_read_to_its_end() {
     let workspace = workspace("jvm", None, "jvm_deep");
     // A thread's own stack ends about a thousand levels down.

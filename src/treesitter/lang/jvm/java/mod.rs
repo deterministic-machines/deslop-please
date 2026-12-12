@@ -695,4 +695,64 @@ class ClockTest {
             program.clock_uses
         );
     }
+
+    #[test]
+    fn a_type_uses_what_it_extends_and_implements_and_a_method_what_it_throws() {
+        let temp = TempWorkspace::new("java-supertypes");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/java/com/example/a/Base.java",
+            "package com.example.a;\npublic class Base {}\n",
+        );
+        write(
+            root,
+            "src/main/java/com/example/a/Api.java",
+            "package com.example.a;\npublic interface Api { void call(); }\n",
+        );
+        write(
+            root,
+            "src/main/java/com/example/a/Fault.java",
+            "package com.example.a;\npublic class Fault extends Exception {}\n",
+        );
+        write(
+            root,
+            "src/main/java/com/example/b/Sub.java",
+            r#"
+package com.example.b;
+
+import com.example.a.Api;
+import com.example.a.Base;
+import com.example.a.Fault;
+
+public class Sub extends Base implements Api {
+    public void call() {}
+
+    void check() throws Fault {}
+
+    Object anonymous() {
+        return new Api() {
+            public void call() {}
+        };
+    }
+}
+
+interface Wide extends Api {}
+"#,
+        );
+        let program = build(root);
+        let sub = item(&program, "Sub", ItemKind::Type);
+        let wide = item(&program, "Wide", ItemKind::Type);
+        let base = item(&program, "Base", ItemKind::Type);
+        let api = item(&program, "Api", ItemKind::Type);
+        let fault = item(&program, "Fault", ItemKind::Type);
+        let check = item(&program, "Sub::check", ItemKind::Function);
+        let anonymous = item(&program, "Sub::anonymous", ItemKind::Function);
+        assert_eq!(references(&program, sub, base), 1, "`extends Base`");
+        assert_eq!(references(&program, sub, api), 1, "`implements Api`");
+        assert_eq!(references(&program, wide, api), 1, "`extends Api`");
+        assert_eq!(references(&program, check, fault), 1, "`throws Fault`");
+        assert_eq!(references(&program, anonymous, api), 1, "`new Api() {{}}`");
+    }
 }

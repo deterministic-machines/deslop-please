@@ -281,7 +281,7 @@ impl<'s> Lowerer<'s> {
 
         // What it extends and implements, and the arguments it passes on.
         let (supertypes, code) = self.heritage(node);
-        bounds.extend(supertypes.iter().cloned().map(unasked));
+        bounds.extend(supertypes.iter().cloned());
         self.out.decls[index].supertypes = supertypes.iter().cloned().map(unasked).collect();
         class.supertypes = supertypes;
         self.code.enter_class(class);
@@ -345,12 +345,13 @@ impl<'s> Lowerer<'s> {
         for specifier in specifiers {
             for part in children(specifier) {
                 match part.kind() {
+                    // `Base(1)` names `Base` as the call it is.
                     "constructor_invocation" => {
                         types.extend(
                             children(part)
                                 .into_iter()
                                 .filter(|inner| TYPES.contains(&inner.kind()))
-                                .map(|inner| self.ty(inner)),
+                                .map(|inner| unasked(self.ty(inner))),
                         );
                         code.push(part);
                     }
