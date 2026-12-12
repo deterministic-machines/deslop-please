@@ -807,6 +807,19 @@ fn a_target_features_or_rustflags_bring_in_the_code_behind_their_cfg() {
 }
 
 #[test]
+fn a_path_dependency_inside_the_workspace_is_a_member_unless_it_is_excluded() {
+    let workspace = workspace("implicit_members", None, "implicit-members");
+    assert_eq!(
+        keys(&workspace),
+        [
+            "module-cycle deep::left,deep::right",
+            "module-cycle inner::left,inner::right",
+            "module-cycle shared::left,shared::right",
+        ]
+    );
+}
+
+#[test]
 fn a_typescript_workspace_reports_its_cycles_tangles_and_leaks() {
     let workspace = workspace("typescript", None, "typescript");
     let result = run(&workspace, &[]);

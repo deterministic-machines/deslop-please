@@ -6,7 +6,7 @@
 //! becomes a module of its own, resolved with Rust's file layout rules,
 //! `#[path]`, and `#[cfg(..)]`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use toml::Value;
@@ -29,6 +29,7 @@ pub(crate) fn discover(
 ) -> Result<(), Error> {
     let root_manifest = read_manifest(root)?;
     let mut directories = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
     let has_package = root_manifest.get("package").is_some();
     if has_package {
         directories.push(root.to_path_buf());
@@ -45,7 +46,7 @@ pub(crate) fn discover(
                     .collect()
             })
             .unwrap_or_default();
-        let excludes: Vec<String> = workspace
+        excludes = workspace
             .get("exclude")
             .and_then(Value::as_array)
             .map(|members| {
@@ -78,12 +79,35 @@ pub(crate) fn discover(
     let mut seen_directories = HashSet::new();
     directories.retain(|directory| seen_directories.insert(directory.clone()));
     let mut members = Vec::with_capacity(directories.len());
-    for directory in directories {
+    let mut queued: HashSet<PathBuf> = directories
+        .iter()
+        .map(|directory| features::lexical(directory))
+        .collect();
+    let mut queue: VecDeque<PathBuf> = directories.into();
+    let normal_root = features::lexical(root);
+    let is_workspace = root_manifest.get("workspace").is_some();
+    while let Some(directory) = queue.pop_front() {
         let manifest = if directory == root {
             root_manifest.clone()
         } else {
             read_manifest(&directory)?
         };
+        if is_workspace {
+            for path in features::path_dependencies(root, &root_manifest, &directory, &manifest) {
+                let normal = features::lexical(&path);
+                let Ok(relative) = normal.strip_prefix(&normal_root) else {
+                    continue;
+                };
+                if relative.as_os_str().is_empty()
+                    || matches_any(&slash_path(relative), &excludes)
+                    || !normal.join("Cargo.toml").is_file()
+                    || !queued.insert(normal.clone())
+                {
+                    continue;
+                }
+                queue.push_back(root.join(relative));
+            }
+        }
         members.push((directory, manifest));
     }
     features::unify(root, &root_manifest, &members, configuration);

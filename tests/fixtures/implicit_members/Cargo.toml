@@ -1,0 +1,7 @@
+[workspace]
+members = ["app"]
+exclude = ["libs/skipped"]
+resolver = "3"
+
+[workspace.dependencies]
+shared = { path = "libs/shared" }

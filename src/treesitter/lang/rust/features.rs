@@ -32,6 +32,27 @@ struct Spec<'a> {
     features: Vec<&'a str>,
 }
 
+/// The directories of the packages that `manifest` reaches by `path`,
+/// whether it writes the path itself or inherits it from the workspace.
+pub(crate) fn path_dependencies(
+    root: &Path,
+    root_manifest: &Value,
+    directory: &Path,
+    manifest: &Value,
+) -> Vec<PathBuf> {
+    let shared = root_manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(Value::as_table);
+    dependency_entries(manifest)
+        .into_iter()
+        .filter_map(|(dependency, entry)| {
+            let (base, spec) = resolve_spec(root, directory, shared, dependency, entry);
+            Some(base.join(spec.path?))
+        })
+        .collect()
+}
+
 /// The features that dependents request of the package in `directory`.
 pub(crate) fn requested_for(directory: &Path) -> BTreeSet<String> {
     let key = key(directory);
@@ -209,7 +230,7 @@ fn key(directory: &Path) -> PathBuf {
     std::fs::canonicalize(directory).unwrap_or_else(|_| lexical(directory))
 }
 
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
