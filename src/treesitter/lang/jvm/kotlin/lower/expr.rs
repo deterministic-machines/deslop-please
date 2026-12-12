@@ -7,7 +7,7 @@ use tree_sitter::Node;
 
 use crate::ir::{self, Kind};
 use crate::treesitter::lang::jvm::lower::{
-    asking, children, has_token, line, named_type, tested, tree,
+    asking, children, has_token, line, named_type, tested, tree, unasked,
 };
 
 use super::{Lowerer, TYPES};
@@ -309,10 +309,24 @@ impl Lowerer<'_> {
         ir::Node::new(Kind::Closure, at).with(parts)
     }
 
+    /// The type `this@label` is: the class around the code named `label`,
+    /// or what the extension function named so extends. A lambda's label
+    /// gives none.
+    fn labeled(&self, label: &str, at: u32) -> Option<ir::Type> {
+        if let Some(path) = self.code.class_around(label) {
+            return Some(unasked(named_type(path, at, Vec::new())));
+        }
+        self.extended
+            .iter()
+            .rev()
+            .find(|(name, _)| name == label)
+            .map(|(_, extended)| extended.clone())
+    }
+
     /// `{ a, b -> ... }`, or `{ ... }`, which takes `it`.
     fn lambda(&mut self, node: Node<'_>) -> ir::Node {
         let at = line(node);
-        self.code.enter();
+        self.code.enter_lambda();
         let mut parts = Vec::new();
         let parameters = children(node)
             .into_iter()
@@ -336,7 +350,7 @@ impl Lowerer<'_> {
         {
             self.statement(statement, &mut body);
         }
-        self.code.leave();
+        self.code.leave_lambda();
         parts.push(ir::Node::new(Kind::Block, at).with(body));
         ir::Node::new(Kind::Closure, at).with(parts)
     }
@@ -405,7 +419,13 @@ impl Lowerer<'_> {
             "simple_identifier" | "interpolated_identifier" => {
                 self.code.identifier(self.text(node), at, false)
             }
-            "this_expression" => ir::Node::named(Kind::Local, at, "this"),
+            "this_expression" => {
+                let mut this = ir::Node::named(Kind::Local, at, "this");
+                this.ty = children(node)
+                    .first()
+                    .and_then(|label| self.labeled(self.text(*label), at));
+                this
+            }
             "super_expression" => ir::Node::named(Kind::Local, at, "super"),
             "statements" | "control_structure_body" => self.single(node),
             "parenthesized_expression"
@@ -860,7 +880,8 @@ impl Lowerer<'_> {
                 .into_iter()
                 .find(|part| TYPES.contains(&part.kind()))
                 .map_or_else(|| ir::Type::new("", at), |inner| self.ty(inner)),
-            // `A.(B) -> C`: a function of `A`, `B` to `C`.
+            // `A.(B) -> C`: a function of `B` to `C`, and of `A` as its
+            // receiver, a type named `this` before them.
             "function_type" => {
                 let mut function = ir::Type::new("fn", at);
                 for part in children(node) {
@@ -869,7 +890,11 @@ impl Lowerer<'_> {
                             children(part)
                                 .into_iter()
                                 .find(|inner| TYPES.contains(&inner.kind()))
-                                .map(|inner| self.ty(inner)),
+                                .map(|inner| {
+                                    let mut receiver = ir::Type::new("this", at);
+                                    receiver.args.push(self.ty(inner));
+                                    receiver
+                                }),
                         ),
                         "function_type_parameters" => {
                             for parameter in children(part) {
