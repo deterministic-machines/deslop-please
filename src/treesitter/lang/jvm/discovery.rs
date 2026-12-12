@@ -221,7 +221,7 @@ fn artifact_id(pom: &str) -> Option<String> {
 
 /// `rootProject.name = "shop"` in a settings file.
 fn root_project_name(settings: &str) -> Option<String> {
-    settings.lines().find_map(|line| {
+    without_byte_order_mark(settings).lines().find_map(|line| {
         let rest = line.trim().strip_prefix("rootProject.name")?;
         let value = rest.trim_start().strip_prefix('=')?.trim();
         let value = value.trim_end_matches(';').trim();
@@ -233,6 +233,7 @@ fn root_project_name(settings: &str) -> Option<String> {
 /// The segments of the `package` a Java or Kotlin file declares, before
 /// any import or declaration; none when it declares none.
 pub(super) fn declared_package(source: &str) -> Vec<String> {
+    let source = without_byte_order_mark(source);
     let bytes = source.as_bytes();
     let mut pos = 0;
     loop {
@@ -276,6 +277,12 @@ pub(super) fn declared_package(source: &str) -> Vec<String> {
         .map(|segment| segment.trim().trim_matches('`').to_owned())
         .filter(|segment| !segment.is_empty())
         .collect()
+}
+
+/// `text` past the byte-order mark an editor may start a UTF-8 file with:
+/// U+FEFF is not whitespace, so it would hide what follows it.
+fn without_byte_order_mark(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
 /// Advance past whitespace, `//` line comments, and `/* ... */` block comments.
@@ -622,6 +629,11 @@ mod tests {
             declared_package("@Deprecated(since = \"1.0\") package com.example;\n"),
             ["com", "example"]
         );
+        assert_eq!(declared_package("\u{feff}package p.a;\n"), ["p", "a"]);
+        assert_eq!(
+            declared_package("\u{feff}@file:JvmName(\"A\")\npackage p.a\n"),
+            ["p", "a"]
+        );
         assert!(declared_package("import a.b;\npackage c;\n").is_empty());
         assert!(declared_package("class packaged {}\n").is_empty());
     }
@@ -685,6 +697,10 @@ mod tests {
         );
         assert_eq!(
             root_project_name("rootProject.name = 'shop'\n"),
+            Some("shop".to_owned())
+        );
+        assert_eq!(
+            root_project_name("\u{feff}rootProject.name = \"shop\"\n"),
             Some("shop".to_owned())
         );
         assert_eq!(root_project_name("rootProject.name = name\n"), None);
