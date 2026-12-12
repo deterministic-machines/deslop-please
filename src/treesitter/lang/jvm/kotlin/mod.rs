@@ -387,6 +387,104 @@ fun Store.second(): Int = kind("") + items.size
     }
 
     #[test]
+    fn a_simple_name_is_read_through_the_imports_of_its_own_file() {
+        let temp = TempWorkspace::new("kotlin-file-imports");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        for (path, text) in [
+            (
+                "p/h/Config.kt",
+                "package p.h\n\nobject Config { fun v() = 1 }\n",
+            ),
+            (
+                "p/i/Config.kt",
+                "package p.i\n\nobject Config { fun v() = 2 }\n",
+            ),
+            (
+                "p/k/Profile.kt",
+                "package p.k\n\nclass Profile { fun go() {} }\n",
+            ),
+            (
+                "p/g/Profile.kt",
+                "package p.g\n\nclass Profile { fun go() {} }\n",
+            ),
+            (
+                "p/g/H.kt",
+                "package p.g\n\nimport p.h.Config\n\nfun h() = Config.v()\n",
+            ),
+            (
+                "p/g/I.kt",
+                "package p.g\n\nimport p.i.Config\n\nfun i() = Config.v()\n",
+            ),
+            (
+                "p/g/Single.kt",
+                "package p.g\n\nimport p.k.Profile\n\nfun single() { Profile().go() }\n",
+            ),
+            (
+                "p/g/Star.kt",
+                "package p.g\n\nimport p.k.*\n\nfun star() { Profile().go() }\n",
+            ),
+            (
+                "p/g/Library.kt",
+                "package p.g\n\nimport com.lib.Profile\nimport p.k.*\n\nfun library() { Profile().go() }\n",
+            ),
+            (
+                "p/g/Aliased.kt",
+                "package p.g\n\nimport p.k.Profile as Remote\n\nfun aliased() { Remote().go() }\nfun unaliased() { Profile().go() }\n",
+            ),
+        ] {
+            write(root, &format!("src/main/kotlin/{path}"), text);
+        }
+        let program = build(root);
+        let declared_in = |path: &str, name: &str, kind: ItemKind| {
+            let at = program
+                .items
+                .iter()
+                .position(|item| {
+                    item.name == name
+                        && item.kind == kind
+                        && item.file.is_some_and(|file| {
+                            program.files[file.index()].path == format!("src/main/kotlin/{path}")
+                        })
+                })
+                .unwrap_or_else(|| panic!("no {kind:?} `{name}` in {path}"));
+            ItemId::new(at)
+        };
+        let h_v = declared_in("p/h/Config.kt", "Config::v", ItemKind::Function);
+        let i_v = declared_in("p/i/Config.kt", "Config::v", ItemKind::Function);
+        let k_go = declared_in("p/k/Profile.kt", "Profile::go", ItemKind::Function);
+        let g_go = declared_in("p/g/Profile.kt", "Profile::go", ItemKind::Function);
+        let h = item(&program, "h", ItemKind::Function);
+        let i = item(&program, "i", ItemKind::Function);
+        assert_eq!(
+            (references(&program, h, h_v), references(&program, h, i_v)),
+            (1, 0),
+            "another file of the package imports another Config"
+        );
+        assert_eq!(
+            (references(&program, i, i_v), references(&program, i, h_v)),
+            (1, 0)
+        );
+        for (holder, remote, local) in [
+            ("single", 1, 0),
+            ("star", 0, 1),
+            ("aliased", 1, 0),
+            ("unaliased", 0, 1),
+            ("library", 0, 0),
+        ] {
+            let holder_id = item(&program, holder, ItemKind::Function);
+            assert_eq!(
+                (
+                    references(&program, holder_id, k_go),
+                    references(&program, holder_id, g_go)
+                ),
+                (remote, local),
+                "an explicit import shadows the package's class, found in the workspace or not, and that class shadows a star import: {holder}"
+            );
+        }
+    }
+
+    #[test]
     fn extensions_respect_receiver_types_and_inheritance_chaining_and_ir_validates() {
         let temp = TempWorkspace::new("kotlin-regressions");
         let root = temp.path();

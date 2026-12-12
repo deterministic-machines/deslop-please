@@ -8,10 +8,11 @@
 
 use crate::ir::{self, DefKind, Type};
 use crate::language::Language;
-use crate::tree::NodeId;
+
 use crate::treesitter::lowered::Lowered;
 
 use super::Binder;
+use super::scope::Place;
 
 /// A declared type as its language writes it: the path of what it names,
 /// and what that is applied to.
@@ -374,8 +375,8 @@ impl Binder {
                     continue;
                 };
                 let entry = self.files[index].decls[at];
-                let module = self.scope_of(index, decl.scope);
-                if let Some(target) = self.resolve_written_raw(module, &ty, None)
+                let place = self.place(index, decl.scope);
+                if let Some(target) = self.resolve_written_raw(place, &ty, None)
                     && target != entry
                 {
                     self.type_aliases.insert(entry, target);
@@ -390,7 +391,7 @@ impl Binder {
                     continue;
                 }
                 let entry = self.files[index].decls[at];
-                let module = self.scope_of(index, decl.scope);
+                let place = self.place(index, decl.scope);
                 let package = self.tree.package_of(self.entries[entry].owner);
                 let resolved = decl
                     .def
@@ -412,7 +413,7 @@ impl Binder {
                                 ))
                     })
                     .and_then(|ty| self.written(index, ty))
-                    .and_then(|ty| self.resolve_written_direct(module, &ty, None));
+                    .and_then(|ty| self.resolve_written_direct(place, &ty, None));
                 if let Some(target) = resolved {
                     self.self_types.insert(entry, target);
                 }
@@ -491,25 +492,25 @@ impl Binder {
         for (index, file) in files.iter().enumerate() {
             for (at, decl) in file.decls.iter().enumerate() {
                 let entry = self.files[index].decls[at];
-                let module = self.scope_of(index, decl.scope);
+                let place = self.place(index, decl.scope);
                 let self_type = self.self_type(entry);
                 let Some(ty) = decl.def.ty.as_ref().and_then(|ty| self.written(index, ty)) else {
                     continue;
                 };
                 match decl.def.kind {
                     DefKind::Field => {
-                        if let Some(target) = self.resolve_written(module, &ty, self_type) {
+                        if let Some(target) = self.resolve_written(place, &ty, self_type) {
                             self.field_types.insert(entry, target);
                         }
                     }
                     DefKind::Function => {
-                        if let Some(target) = self.resolve_written(module, &ty, self_type) {
+                        if let Some(target) = self.resolve_written(place, &ty, self_type) {
                             self.return_types.insert(entry, target);
                         } else if ty.path.is_empty() && !ty.args.is_empty() {
                             let elements: Vec<Option<usize>> = ty
                                 .args
                                 .iter()
-                                .map(|arg| self.resolve_written(module, arg, self_type))
+                                .map(|arg| self.resolve_written(place, arg, self_type))
                                 .collect();
                             if elements.iter().any(Option::is_some) {
                                 self.return_tuple_types.insert(entry, elements);
@@ -544,15 +545,15 @@ impl Binder {
             .insert(name.to_owned(), entry);
     }
 
-    /// The workspace type a declared type holds, written in `module`, with
+    /// The workspace type a declared type holds, written at `place`, with
     /// `Self` as `self_type`, aliases followed.
     pub(super) fn resolve_written(
         &self,
-        module: NodeId,
+        place: Place,
         ty: &Written,
         self_type: Option<usize>,
     ) -> Option<usize> {
-        self.resolve_written_raw(module, ty, self_type)
+        self.resolve_written_raw(place, ty, self_type)
             .map(|entry| self.resolve_alias(entry))
     }
 
@@ -572,26 +573,26 @@ impl Binder {
     /// does not attach to `Item`.
     pub(super) fn resolve_written_direct(
         &self,
-        module: NodeId,
+        place: Place,
         ty: &Written,
         self_type: Option<usize>,
     ) -> Option<usize> {
-        self.resolve_written_entry(module, ty, self_type)
+        self.resolve_written_entry(place, ty, self_type)
             .map(|entry| self.resolve_alias(entry))
     }
 
     fn resolve_written_raw(
         &self,
-        module: NodeId,
+        place: Place,
         ty: &Written,
         self_type: Option<usize>,
     ) -> Option<usize> {
-        self.resolve_written_entry(module, peel_holder(ty), self_type)
+        self.resolve_written_entry(place, peel_holder(ty), self_type)
     }
 
     fn resolve_written_entry(
         &self,
-        module: NodeId,
+        place: Place,
         ty: &Written,
         self_type: Option<usize>,
     ) -> Option<usize> {
@@ -601,13 +602,13 @@ impl Binder {
         if ty.path.last().map(String::as_str) == Some("Self") {
             return self_type;
         }
-        let entry = if self.tree.node(module).language == Some(Language::Swift)
+        let entry = if self.tree.node(place.module).language == Some(Language::Swift)
             && let Some(st) = self_type
             && let Some(nested) = self.resolve_nested_from(st, &ty.path)
         {
             nested
         } else {
-            self.resolve_path(module, &ty.path)?
+            self.resolve_path(place, &ty.path)?
         };
         (self.entries[entry].kind == DefKind::Type).then_some(entry)
     }

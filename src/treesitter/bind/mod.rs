@@ -27,6 +27,7 @@ use crate::tree::{NodeId, NodeKind, Tree};
 use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout};
 use crate::treesitter::lowered::{Lowered, Scope};
 
+use self::scope::{FileImports, Place};
 use self::types::Written;
 
 /// The IR of the workspace `layout` discovered, whose files are `files`.
@@ -84,6 +85,8 @@ struct FileCtx {
     scopes: HashMap<Scope, NodeId>,
     /// The entry of each of its declarations.
     decls: Vec<usize>,
+    /// What it imports, in Java and Kotlin, whose imports are the file's.
+    imports: FileImports,
 }
 
 /// What a path segment names before it is turned into a def.
@@ -188,6 +191,14 @@ impl Binder {
             .unwrap_or(context.module)
     }
 
+    /// Where code in `scope` of file `file` is written.
+    fn place(&self, file: usize, scope: Scope) -> Place {
+        Place {
+            module: self.scope_of(file, scope),
+            file,
+        }
+    }
+
     /// Register every file and its inline modules, and take the tree they
     /// make.
     fn add_files(&mut self, files: &[Lowered]) {
@@ -218,6 +229,7 @@ impl Binder {
                 discovered: found,
                 scopes,
                 decls: Vec::new(),
+                imports: FileImports::default(),
             });
         }
         // Names are looked up in the tree the inline modules are part of.

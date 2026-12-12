@@ -16,10 +16,11 @@ use crate::treesitter::lowered::{ASK, Import, ImportKind, InlineModule, Lowered,
 
 use super::Binder;
 use super::env::{Env, Found, Reader, Recv};
+use super::scope::Place;
 
 /// Where the code being bound is written.
 struct Site<'a> {
-    module: NodeId,
+    place: Place,
     env: &'a Env,
     scope: Scope,
     reader: Reader<'a>,
@@ -154,7 +155,7 @@ impl Binder {
                 && (decl.def.params.first().is_some_and(|p| p.name == "this")
                     || matches!(decl.def.kind, DefKind::Type | DefKind::Field));
             let site = Site {
-                module: self.scope_of(index, decl.scope),
+                place: self.place(index, decl.scope),
                 env,
                 scope: decl.scope,
                 reader: reader(language, receiver.as_deref(), imports),
@@ -189,7 +190,7 @@ impl Binder {
         let empty = Env::new();
         for (scope, body) in bodies.iter_mut() {
             let site = Site {
-                module: self.scope_of(index, *scope),
+                place: self.place(index, *scope),
                 env: &empty,
                 scope: *scope,
                 reader: reader(language, None, imports),
@@ -304,7 +305,7 @@ impl Binder {
                         .as_ref()
                         .and_then(|value| {
                             self.member_ref(
-                                site.module,
+                                site.place,
                                 site.env,
                                 site.reader.language,
                                 value,
@@ -327,7 +328,7 @@ impl Binder {
                 Kind::Init => {
                     let value = Recv::Path(site.reader.segments(new.unwrap_or_default()));
                     self.member_ref(
-                        site.module,
+                        site.place,
                         site.env,
                         site.reader.language,
                         &value,
@@ -377,7 +378,7 @@ impl Binder {
             return None;
         };
         let &this_ty = site.env.get("this")?;
-        self.extension_for(site.module, this_ty, name)
+        self.extension_for(site.place, this_ty, name)
     }
 
     /// The Kotlin extension in scope at `site` whose receiver type matches
@@ -387,17 +388,17 @@ impl Binder {
             return None;
         }
         let Found::Type(recv_ty) =
-            self.eval_receiver(site.module, site.env, site.reader.language, receiver?)?
+            self.eval_receiver(site.place, site.env, site.reader.language, receiver?)?
         else {
             return None;
         };
-        self.extension_for(site.module, recv_ty, name)
+        self.extension_for(site.place, recv_ty, name)
     }
 
     /// The symbol of the def a path names, or the path it stands for outside
     /// the workspace.
     fn path_symbol(&self, site: &Site<'_>, path: &[String], callee: bool) -> Option<ir::Symbol> {
-        match self.path_ref(site.module, site.env, path) {
+        match self.path_ref(site.place, site.env, path) {
             Some(entry) => Some(self.entries[entry].symbol.clone()),
             None => self.external(site, path, callee),
         }
@@ -434,7 +435,7 @@ impl Binder {
                 None if rest.is_empty() => return None,
                 // A class of the workspace with no member of the name.
                 None if self
-                    .path_ref(site.module, site.env, std::slice::from_ref(first))
+                    .path_ref(site.place, site.env, std::slice::from_ref(first))
                     .is_some() =>
                 {
                     return None;
@@ -469,7 +470,7 @@ impl Binder {
                 || first.starts_with('.')
                 || self.package_names.contains_key(first)
                 || self
-                    .path_ref(site.module, site.env, std::slice::from_ref(first))
+                    .path_ref(site.place, site.env, std::slice::from_ref(first))
                     .is_some()
             {
                 return None;
