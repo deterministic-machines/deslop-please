@@ -7,7 +7,7 @@
 use super::code::{Code, Place};
 use super::lang::{self, is_callee};
 use super::{ClockUse, FileId, ItemId, Language, Program};
-use crate::ir::{Kind, Node};
+use crate::ir::{Kind, Node, Type};
 
 /// What a call does with time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,7 +256,10 @@ fn calls<'w>(code: &Code<'w>, place: &Place<'w>) -> Vec<Found<'w>> {
                 && call.ends_with(".now")
                 && let Some(args) = call_args
                 && !args.is_empty()
-                && (call == "java.time.Instant.now" || !args.iter().any(zone_argument))
+                && (call == "java.time.Instant.now"
+                    || !args
+                        .iter()
+                        .any(|arg| holds_zone(code, Some(place), arg, BINDINGS)))
             {
                 return;
             }
@@ -328,6 +331,68 @@ fn starts_paused(annotation: &Node) -> bool {
         && arguments.iter().any(|argument| {
             argument.name().split_whitespace().collect::<String>() == "start_paused=true"
         })
+}
+
+/// How many names a `java.time.*.now(arg)` argument is followed through to
+/// the value it is bound to.
+const BINDINGS: u8 = 8;
+
+/// Whether a JVM `java.time.*.now(arg)` argument holds a `ZoneId` or
+/// `ZoneOffset`, which still reads the real clock, rather than an injected
+/// `Clock`. A local, or a workspace constant or field, is known by the type
+/// written on it, or failing one by the value it is bound to; a call of a
+/// workspace function by the type it returns. What cannot be told is taken
+/// for a `Clock`. `place` holds the locals, and is `None` in the value of a
+/// workspace item.
+fn holds_zone(code: &Code<'_>, place: Option<&Place<'_>>, node: &Node, depth: u8) -> bool {
+    let Some(depth) = depth.checked_sub(1) else {
+        return false;
+    };
+    if node.kind == Kind::Local {
+        return match place.and_then(|place| binding(place, node)) {
+            Some((Some(ty), _)) => zone_type(ty),
+            Some((None, Some(value))) => holds_zone(code, place, value, depth),
+            _ => false,
+        };
+    }
+    let target = match node.kind {
+        Kind::Call => node.children.first(),
+        _ => Some(node),
+    };
+    if let Some(item) = target.and_then(|target| code.index.item(target.symbol.as_deref())) {
+        let def = code.index.def(item);
+        return match (&def.ty, &def.body) {
+            (Some(ty), _) => zone_type(ty),
+            (None, Some(value)) if node.kind != Kind::Call => holds_zone(code, None, value, depth),
+            _ => false,
+        };
+    }
+    zone_argument(node)
+}
+
+/// What the local `node` names was declared with in `place`: the type written
+/// on it and the value it is bound to, from the last `let` of its name above
+/// it, or else from the parameter of its name.
+fn binding<'w>(place: &Place<'w>, local: &Node) -> Option<(Option<&'w Type>, Option<&'w Node>)> {
+    let name = local.name();
+    let mut found = None;
+    for root in &place.nodes {
+        lang::walk(root, &mut |node, _| {
+            if node.kind == Kind::Let && node.name() == name && node.line <= local.line {
+                found = Some((node.ty.as_ref(), node.children.first()));
+            }
+        });
+    }
+    found.or_else(|| {
+        let param = place.def?.params.iter().find(|param| param.name == name)?;
+        Some((param.ty.as_ref(), None))
+    })
+}
+
+/// Whether a type is `ZoneId` or `ZoneOffset`.
+fn zone_type(ty: &Type) -> bool {
+    let name = ty.symbol.as_deref().unwrap_or(&ty.name);
+    matches!(parts(name).last(), Some("ZoneId" | "ZoneOffset"))
 }
 
 /// Whether a JVM `java.time.*.now(arg)` argument is obviously a `ZoneId` or

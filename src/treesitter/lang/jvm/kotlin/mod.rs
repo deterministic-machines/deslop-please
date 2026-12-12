@@ -366,6 +366,74 @@ fun Store.second(): Int = kind("") + items.size
     }
 
     #[test]
+    fn a_zone_held_in_a_name_reads_the_real_clock_and_a_clock_is_injected() {
+        let temp = TempWorkspace::new("kotlin-clock-zone");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/com/example/time/Zones.kt",
+            r#"
+package com.example.time
+
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
+
+val MOSCOW: ZoneId = ZoneId.of("Europe/Moscow")
+val UTC = ZoneOffset.UTC
+val FIXED = Clock.fixed(Instant.EPOCH, ZoneOffset.UTC)
+
+fun zone(): ZoneId = MOSCOW
+"#,
+        );
+        let test = r#"
+package com.example.time
+
+import java.time.Clock
+import java.time.Instant
+import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.ZoneId
+
+class ZonesTest {
+    fun zones(param: ZoneId) {
+        val local = ZoneId.of("UTC")
+        OffsetDateTime.now(MOSCOW) // real
+        LocalDate.now(UTC) // real
+        LocalDate.now(zone()) // real
+        LocalDate.now(local) // real
+        LocalDate.now(param) // real
+    }
+
+    fun clocks(clock: Clock) {
+        val fixed: Clock = Clock.fixed(Instant.EPOCH, MOSCOW)
+        Instant.now(clock)
+        LocalDate.now(clock)
+        LocalDate.now(fixed)
+        LocalDate.now(FIXED)
+    }
+
+    fun unknown(source: Source) {
+        val given = source.next()
+        LocalDate.now(given)
+        LocalDate.now(source.next())
+    }
+}
+"#;
+        write(root, "src/test/kotlin/com/example/time/ZonesTest.kt", test);
+        let program = build(root);
+        let real: Vec<u32> = (1..)
+            .zip(test.lines())
+            .filter(|(_, line)| line.ends_with("// real"))
+            .map(|(at, _)| at)
+            .collect();
+        let lines: Vec<u32> = program.clock_uses.iter().map(|used| used.line).collect();
+        assert_eq!(lines, real, "{:?}", program.clock_uses);
+    }
+
+    #[test]
     fn a_member_of_a_named_companion_is_imported_through_its_class() {
         let temp = TempWorkspace::new("kotlin-companion");
         let root = temp.path();
