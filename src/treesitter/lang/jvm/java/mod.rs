@@ -405,6 +405,103 @@ class Main {
     }
 
     #[test]
+    fn a_simple_name_is_read_through_the_imports_of_its_own_file() {
+        let temp = TempWorkspace::new("java-file-imports");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        for (path, text) in [
+            (
+                "p/h/Config.java",
+                "package p.h;\npublic class Config { public static int v() { return 1; } }\n",
+            ),
+            (
+                "p/i/Config.java",
+                "package p.i;\npublic class Config { public static int v() { return 2; } }\n",
+            ),
+            (
+                "p/k/Profile.java",
+                "package p.k;\npublic class Profile { public void go() {} }\n",
+            ),
+            (
+                "p/g/Profile.java",
+                "package p.g;\nclass Profile { void go() {} }\n",
+            ),
+            (
+                "p/g/H.java",
+                "package p.g;\nimport p.h.Config;\nclass H { int f() { return Config.v(); } }\n",
+            ),
+            (
+                "p/g/I.java",
+                "package p.g;\nimport p.i.Config;\nclass I { int f() { return Config.v(); } }\n",
+            ),
+            (
+                "p/g/Single.java",
+                "package p.g;\nimport p.k.Profile;\nclass Single { void f() { new Profile().go(); } }\n",
+            ),
+            (
+                "p/g/OnDemand.java",
+                "package p.g;\nimport p.k.*;\nclass OnDemand { void f() { new Profile().go(); } }\n",
+            ),
+            (
+                "p/g/Library.java",
+                "package p.g;\nimport com.lib.Profile;\nimport p.k.*;\nclass Library { void f() { new Profile().go(); } }\n",
+            ),
+            (
+                "p/g/Plain.java",
+                "package p.g;\nclass Plain { void f() { new Profile().go(); } }\n",
+            ),
+        ] {
+            write(root, &format!("src/main/java/{path}"), text);
+        }
+        let program = build(root);
+        let declared_in = |path: &str, name: &str, kind: ItemKind| {
+            let at = program
+                .items
+                .iter()
+                .position(|item| {
+                    item.name == name
+                        && item.kind == kind
+                        && item.file.is_some_and(|file| {
+                            program.files[file.index()].path == format!("src/main/java/{path}")
+                        })
+                })
+                .unwrap_or_else(|| panic!("no {kind:?} `{name}` in {path}"));
+            ItemId::new(at)
+        };
+        let h_v = declared_in("p/h/Config.java", "Config::v", ItemKind::Function);
+        let i_v = declared_in("p/i/Config.java", "Config::v", ItemKind::Function);
+        let k_go = declared_in("p/k/Profile.java", "Profile::go", ItemKind::Function);
+        let g_go = declared_in("p/g/Profile.java", "Profile::go", ItemKind::Function);
+        let h = item(&program, "H::f", ItemKind::Function);
+        let i = item(&program, "I::f", ItemKind::Function);
+        assert_eq!(
+            (references(&program, h, h_v), references(&program, h, i_v)),
+            (1, 0),
+            "another file of the package imports another Config"
+        );
+        assert_eq!(
+            (references(&program, i, i_v), references(&program, i, h_v)),
+            (1, 0)
+        );
+        for (holder, remote, local) in [
+            ("Single::f", 1, 0),
+            ("OnDemand::f", 0, 1),
+            ("Plain::f", 0, 1),
+            ("Library::f", 0, 0),
+        ] {
+            let holder_id = item(&program, holder, ItemKind::Function);
+            assert_eq!(
+                (
+                    references(&program, holder_id, k_go),
+                    references(&program, holder_id, g_go)
+                ),
+                (remote, local),
+                "a single-type import shadows the package's class, found in the workspace or not, and that class shadows an on-demand import: {holder}"
+            );
+        }
+    }
+
+    #[test]
     fn records_and_lombok_have_the_accessors_no_code_writes() {
         let temp = TempWorkspace::new("java-accessors");
         let root = temp.path();

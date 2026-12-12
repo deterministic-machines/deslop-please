@@ -2,6 +2,13 @@
 //! layers: what it declares, what it imports (names, modules imported whole,
 //! and globs), and the packages of the workspace. Re-exports are followed to
 //! a fixpoint, so a chain of `pub use` names the def it starts from.
+//!
+//! A Java or Kotlin file's imports are its own, not its package's, and they
+//! come in the language's order: a name imported alone shadows a class of
+//! the file's package, even when it names something outside the workspace,
+//! and that class shadows one a star import brings in.
+
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::DefKind;
 use crate::language::Language;
@@ -11,9 +18,33 @@ use crate::treesitter::lowered::{ImportKind, Lowered};
 
 use super::{Binder, Target};
 
+/// Where a name is written: the module, and the file whose own imports it
+/// sees.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Place {
+    pub module: NodeId,
+    pub file: usize,
+}
+
+/// What one Java or Kotlin file imports.
+#[derive(Debug, Default)]
+pub(super) struct FileImports {
+    /// Names imported alone, by the name code uses for them.
+    named: HashMap<String, usize>,
+    /// Every name code uses for what it imports alone, whether the
+    /// workspace has it or not.
+    alone: HashSet<String>,
+    /// Members of classes a star import brings in.
+    starred: HashMap<String, usize>,
+    /// Modules whose exports a star import brings in.
+    globs: Vec<NodeId>,
+}
+
 /// One import, kept between passes so re-exports can reach a fixpoint.
 struct Edge {
     from: NodeId,
+    /// The file it binds names in alone, in Java and Kotlin.
+    file: Option<usize>,
     target: NodeId,
     binding: Binding,
     reexport: bool,
@@ -26,6 +57,7 @@ struct Edge {
 /// once types know their members.
 pub(super) struct MemberImport {
     from: NodeId,
+    file: Option<usize>,
     target: NodeId,
     class: String,
     path: Vec<String>,
@@ -60,7 +92,14 @@ impl Binder {
             else {
                 continue;
             };
+            let own = matches!(file.language, Language::Java | Language::Kotlin).then_some(index);
             for import in &file.imports {
+                if own.is_some()
+                    && let ImportKind::Named { name, alias } = &import.kind
+                {
+                    let key = alias.as_ref().unwrap_or(name).clone();
+                    self.files[index].imports.alone.insert(key);
+                }
                 let from = self.scope_of(index, import.scope);
                 let resolved = frontend.bind_import(&self.layout, found, from, import);
                 if let Some(ResolvedImport::Member {
@@ -76,6 +115,7 @@ impl Binder {
                     };
                     self.member_imports.push(MemberImport {
                         from,
+                        file: own,
                         target: module,
                         class,
                         path,
@@ -133,6 +173,7 @@ impl Binder {
                 };
                 edges.push(Edge {
                     from,
+                    file: own,
                     target: module,
                     binding,
                     reexport: import.reexport,
@@ -222,7 +263,10 @@ impl Binder {
                         .insert(alias.clone(), edge.target);
                 }
                 Binding::Glob => {
-                    let globs = self.module_globs.entry(edge.from).or_default();
+                    let globs = match edge.file {
+                        Some(file) => &mut self.files[file].imports.globs,
+                        None => self.module_globs.entry(edge.from).or_default(),
+                    };
                     if !globs.contains(&edge.target) {
                         globs.push(edge.target);
                     }
@@ -240,7 +284,7 @@ impl Binder {
                     continue;
                 };
                 let key = alias.clone().unwrap_or_else(|| name.clone());
-                let imports = self.module_imports.entry(edge.from).or_default();
+                let imports = self.named_imports(edge.from, edge.file);
                 if imports.get(&key) != Some(&entry) {
                     imports.insert(key, entry);
                     changed = true;
@@ -274,21 +318,61 @@ impl Binder {
             if !found {
                 continue;
             }
-            let imports = self.module_imports.entry(import.from).or_default();
             if !import.glob {
                 let key = import
                     .alias
                     .or_else(|| import.path.last().cloned())
                     .unwrap_or(import.class);
-                imports.insert(key, entry);
+                self.named_imports(import.from, import.file)
+                    .insert(key, entry);
                 continue;
             }
+            let imports = match import.file {
+                Some(file) => &mut self.files[file].imports.starred,
+                None => self.module_imports.entry(import.from).or_default(),
+            };
             for members in [&self.type_fields, &self.type_methods, &self.type_variants] {
                 for (name, &member) in members.get(&entry).into_iter().flatten() {
                     imports.entry(name.clone()).or_insert(member);
                 }
             }
         }
+    }
+
+    /// The names imported alone into the file `file`, in Java and Kotlin,
+    /// or else into the module `from`.
+    fn named_imports(&mut self, from: NodeId, file: Option<usize>) -> &mut HashMap<String, usize> {
+        match file {
+            Some(file) => &mut self.files[file].imports.named,
+            None => self.module_imports.entry(from).or_default(),
+        }
+    }
+
+    /// What `name` is imported as at `place`: by an import of its own file,
+    /// or else of its module, a name imported alone before a star import's.
+    pub(super) fn imported(&self, place: Place, name: &str) -> Option<usize> {
+        let file = &self.files[place.file].imports;
+        file.named
+            .get(name)
+            .or_else(|| {
+                self.module_imports
+                    .get(&place.module)
+                    .and_then(|imports| imports.get(name))
+            })
+            .or_else(|| file.starred.get(name))
+            .copied()
+    }
+
+    /// The modules star imports put in scope at `place`: its file's, then
+    /// its module's.
+    pub(super) fn globs(&self, place: Place) -> impl Iterator<Item = NodeId> + '_ {
+        let module = self.module_globs.get(&place.module).into_iter().flatten();
+        self.files[place.file]
+            .imports
+            .globs
+            .iter()
+            .chain(module)
+            .copied()
     }
 
     /// A def of `target` that code in `from` can name: an exported one, or
@@ -320,11 +404,11 @@ impl Binder {
             .copied()
     }
 
-    /// The def a path written in `module` names. A path that ends at a
+    /// The def a path written at `place` names. A path that ends at a
     /// module names the module.
-    pub(super) fn resolve_path(&self, module: NodeId, segments: &[String]) -> Option<usize> {
+    pub(super) fn resolve_path(&self, place: Place, segments: &[String]) -> Option<usize> {
         let (first, rest) = segments.split_first()?;
-        let mut target = self.lookup_name(module, first)?;
+        let mut target = self.lookup_name(place, first)?;
         let mut entry = match target {
             Target::Module(_) => None,
             Target::Entry(entry) => Some(entry),
@@ -365,17 +449,37 @@ impl Binder {
         }
     }
 
-    /// A single name as code in `module` sees it: what the module declares,
-    /// imports, holds and globs, or a package of the workspace.
-    fn lookup_name(&self, module: NodeId, name: &str) -> Option<Target> {
+    /// A single name as code at `place` sees it: what its file imports
+    /// alone, which is nothing of the workspace when the import names
+    /// something outside it, what its module declares, imports, holds and globs, what its
+    /// file's star imports bring in, or a package of the workspace.
+    fn lookup_name(&self, place: Place, name: &str) -> Option<Target> {
+        let module = place.module;
         match name {
             "crate" => return Some(Target::Module(self.package_root(module))),
             "self" => return Some(Target::Module(module)),
             "super" => return self.tree.parent(module).map(Target::Module),
             _ => {}
         }
+        let file = &self.files[place.file].imports;
+        if let Some(&entry) = file.named.get(name) {
+            return Some(Target::Entry(entry));
+        }
+        // What the file imports alone from outside the workspace is nothing
+        // of it, though its package or a star import has the name.
+        if file.alone.contains(name) {
+            return None;
+        }
         if let Some(target) = self.lookup_direct(module, name) {
             return Some(target);
+        }
+        let starred = file.starred.get(name).copied().or_else(|| {
+            file.globs
+                .iter()
+                .find_map(|glob| self.module_exports.get(glob)?.get(name).copied())
+        });
+        if let Some(entry) = starred {
+            return Some(Target::Entry(entry));
         }
         if self.tree.node(module).language == Some(Language::Swift)
             && let Some(&entry) = self
