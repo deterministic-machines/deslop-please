@@ -15,7 +15,7 @@ use crate::tree::NodeId;
 use crate::treesitter::lowered::{ASK, Import, ImportKind, InlineModule, Lowered, Scope, asks};
 
 use super::Binder;
-use super::env::{Env, Found, Reader, Recv};
+use super::env::{Env, Extended, Found, Reader, Recv};
 
 /// Where the code being bound is written.
 struct Site<'a> {
@@ -377,21 +377,33 @@ impl Binder {
             return None;
         };
         let &this_ty = site.env.get("this")?;
-        self.extension_for(site.module, this_ty, name)
+        self.extension_for(site.module, Extended::Type(this_ty), name)
     }
 
-    /// The Kotlin extension in scope at `site` whose receiver type matches
-    /// `receiver` (or one of its supertypes).
+    /// The Kotlin extension in scope at `site` that a call on `receiver`
+    /// calls. A name that is no local and nothing of the workspace, written
+    /// with a capital, is a class or an object outside it.
     fn extension(&self, site: &Site<'_>, receiver: Option<&Recv>, name: &str) -> Option<usize> {
         if site.reader.language != Language::Kotlin {
             return None;
         }
-        let Found::Type(recv_ty) =
-            self.eval_receiver(site.module, site.env, site.reader.language, receiver?)?
-        else {
-            return None;
-        };
-        self.extension_for(site.module, recv_ty, name)
+        let receiver = receiver?;
+        let extended =
+            match self.eval_receiver(site.module, site.env, site.reader.language, receiver) {
+                Some(Found::Type(ty)) => Extended::Type(ty),
+                Some(Found::Module(_)) => return None,
+                None => match receiver {
+                    Recv::Path(path)
+                        if self.path_ref(site.module, site.env, path).is_none()
+                            && let Some(last) = path.last()
+                            && last.chars().next().is_some_and(char::is_uppercase) =>
+                    {
+                        Extended::Named(last)
+                    }
+                    _ => Extended::Unknown,
+                },
+            };
+        self.extension_for(site.module, extended, name)
     }
 
     /// The symbol of the def a path names, or the path it stands for outside
