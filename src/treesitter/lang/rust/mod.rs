@@ -6,6 +6,7 @@
 
 mod cfg;
 mod discovery;
+mod features;
 mod imports;
 mod lower;
 
