@@ -447,7 +447,8 @@ impl Lowerer<'_> {
                 .into_iter()
                 .flat_map(|child| self.pattern(child))
                 .collect(),
-            "tuple_struct_pattern" | "struct_pattern" => {
+            "struct_pattern" => self.struct_pattern(node),
+            "tuple_struct_pattern" => {
                 let ty = node.child_by_field_name("type");
                 let mut parts: Vec<ir::Node> = ty.map(|ty| self.expr(ty)).into_iter().collect();
                 for child in self.children(node) {
@@ -462,6 +463,65 @@ impl Lowerer<'_> {
                 vec![ir::Node::named(Kind::Let, line, self.text(node))]
             }
             _ => vec![self.expr(node)],
+        }
+    }
+
+    /// What the struct patterns written as parameters of a function take
+    /// apart, as bindings that run before its body.
+    pub(super) fn parameter_patterns(&mut self, function: Node<'_>) -> Vec<ir::Node> {
+        let Some(parameters) = function.child_by_field_name("parameters") else {
+            return Vec::new();
+        };
+        let mut taken = Vec::new();
+        for parameter in self.children(parameters) {
+            let Some(pattern) = parameter.child_by_field_name("pattern").filter(|pattern| {
+                parameter.kind() == "parameter" && pattern.kind() == "struct_pattern"
+            }) else {
+                continue;
+            };
+            let ty = parameter.child_by_field_name("type").map(|ty| self.ty(ty));
+            let line = self.line(parameter);
+            taken.push(self.binding(pattern, ty, Vec::new(), line));
+        }
+        taken
+    }
+
+    /// `Path { field, name: pattern, ref mut other, .. }`: the path named,
+    /// then each field it takes as a borrow of that field of the type,
+    /// followed by what the field binds.
+    fn struct_pattern(&mut self, node: Node<'_>) -> Vec<ir::Node> {
+        let ty = node.child_by_field_name("type");
+        let named = ty.map(|ty| self.expr(ty));
+        let mut taken = Vec::new();
+        let mut rest = Vec::new();
+        for child in self.children(node) {
+            if Some(child) == ty {
+                continue;
+            }
+            let (Some(field), true, Some(named)) = (
+                child.child_by_field_name("name"),
+                child.kind() == "field_pattern",
+                named.as_ref(),
+            ) else {
+                rest.extend(self.pattern_part(child));
+                continue;
+            };
+            let line = self.line(field);
+            let mut member = ir::Node::named(Kind::Field, line, self.text(field));
+            member.symbol = ask();
+            member.children.push(named.clone());
+            let mode = if binds_by_mutable_reference(child) {
+                "&mut"
+            } else {
+                "&"
+            };
+            taken.push(ir::Node::named(Kind::Ref, line, mode).with(vec![member]));
+            rest.extend(self.pattern_part(child));
+        }
+        if taken.is_empty() {
+            named.into_iter().chain(rest).collect()
+        } else {
+            taken.into_iter().chain(rest).collect()
         }
     }
 
@@ -719,4 +779,17 @@ impl Lowerer<'_> {
             _ => Vec::new(),
         }
     }
+}
+
+/// Whether a field pattern binds its field with `ref mut`, written on the
+/// field or on the pattern it gives it.
+fn binds_by_mutable_reference(field_pattern: Node<'_>) -> bool {
+    if has_child(field_pattern, "ref") && has_child(field_pattern, "mutable_specifier") {
+        return true;
+    }
+    field_pattern
+        .child_by_field_name("pattern")
+        .is_some_and(|pattern| {
+            pattern.kind() == "ref_pattern" && has_child(pattern, "mutable_specifier")
+        })
 }
