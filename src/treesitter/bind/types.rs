@@ -220,7 +220,7 @@ fn rust_written(ty: &ir::Type) -> Option<Written> {
         "+" => args.find_map(rust_written),
         "as" => rust_written(args.nth(1)?),
         "[]" => Some(Written::named(
-            Vec::new(),
+            vec!["[]".to_owned()],
             vec![rust_written(args.next()?)?],
         )),
         "()" => Some(Written::named(
@@ -270,7 +270,8 @@ fn element(ty: &Type) -> Option<Written> {
 }
 
 /// What holds a value and is seen through to reach it.
-const HOLDERS: [&str; 42] = [
+const HOLDERS: [&str; 43] = [
+    "[]",
     "Optional",
     "List",
     "Dict",
