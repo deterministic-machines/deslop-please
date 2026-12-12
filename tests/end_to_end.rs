@@ -807,6 +807,15 @@ fn a_target_features_or_rustflags_bring_in_the_code_behind_their_cfg() {
 }
 
 #[test]
+fn a_call_on_a_value_of_a_dependency_type_does_not_hide_the_leaks_of_a_workspace_type() {
+    let workspace = workspace("external_receiver", None, "external-receiver");
+    assert_eq!(
+        keys(&workspace),
+        ["field-leak a::q::Q::len", "field-leak a::q::Q::tag"]
+    );
+}
+
+#[test]
 fn a_typescript_workspace_reports_its_cycles_tangles_and_leaks() {
     let workspace = workspace("typescript", None, "typescript");
     let result = run(&workspace, &[]);
