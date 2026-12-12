@@ -57,11 +57,28 @@ pub(super) enum Found {
 }
 
 /// A Kotlin extension registered in its declaring module.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Extension {
     pub entry: usize,
-    pub receiver: usize,
+    /// The workspace type it extends; none when that type is outside the
+    /// workspace.
+    pub receiver: Option<usize>,
+    /// The last name of the type it extends, a `Companion` passed over.
+    pub extended: String,
     pub exported: bool,
+}
+
+/// The receiver of a call to a Kotlin extension, as far as the workspace
+/// knows it.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Extended<'a> {
+    /// A value of a workspace type, or the type itself.
+    Type(usize),
+    /// A class or object outside the workspace, by name: only an extension
+    /// of it, or of its companion, is called on it.
+    Named(&'a str),
+    /// A value of a type outside the workspace or of a type not known.
+    Unknown,
 }
 
 /// How the code of one def is read: its language, what it calls its
@@ -368,7 +385,7 @@ impl Binder {
         env
     }
 
-    /// Record Kotlin extensions (with their receiver workspace type) and
+    /// Record Kotlin extensions (with the workspace type they extend, if any) and
     /// Java/Kotlin type supertypes across all files first, then infer untyped
     /// field types once every type's hierarchy and extensions are known.
     pub(super) fn bind_jvm(&mut self, files: &[Lowered]) {
@@ -387,10 +404,13 @@ impl Binder {
                         .first()
                         .filter(|param| param.name == "this" && !param.receiver)
                     && let Some(ty) = param.ty.as_ref().and_then(|ty| written(file.language, ty))
-                    && let Some(receiver) =
-                        self.resolve_written_direct(module, &ty, self.self_type(entry))
                 {
-                    self.extensions.insert(entry, receiver);
+                    let receiver = self.extended_type(module, &ty, self.self_type(entry));
+                    let mut names = ty.path.iter().rev();
+                    let extended = match names.next() {
+                        Some(last) if last == "Companion" => names.next(),
+                        last => last,
+                    };
                     let owner = self.entries[entry].owner;
                     self.module_extensions
                         .entry(owner)
@@ -400,6 +420,7 @@ impl Binder {
                         .push(Extension {
                             entry,
                             receiver,
+                            extended: extended.cloned().unwrap_or_default(),
                             exported: decl.def.exported,
                         });
                 }
@@ -570,69 +591,98 @@ impl Binder {
         }
     }
 
-    /// A Kotlin extension named `name` in scope in `module` whose receiver
-    /// type is `recv_ty` or one of its supertypes.
+    /// The workspace type a Kotlin extension extends, written as `ty`. A
+    /// companion's members are its class's, so an extension of `Foo.Companion`
+    /// extends `Foo`.
+    fn extended_type(
+        &self,
+        module: NodeId,
+        ty: &super::types::Written,
+        self_type: Option<usize>,
+    ) -> Option<usize> {
+        self.resolve_written_direct(module, ty, self_type)
+            .or_else(|| {
+                let (_, class) = ty.path.split_last()?;
+                let class = super::types::Written {
+                    path: class.to_vec(),
+                    args: Vec::new(),
+                };
+                self.resolve_written_direct(module, &class, self_type)
+            })
+    }
+
+    /// The Kotlin extension named `name` in scope in `module` that a call on
+    /// `receiver` calls. One whose receiver type is the receiver's or the
+    /// nearest of its supertypes comes first; then one of a type outside the
+    /// workspace, which a receiver of a workspace type may still extend and
+    /// one outside it or of a type not known may be. Of several that fit as
+    /// well, the first declared is taken.
     pub(super) fn extension_for(
         &self,
         module: NodeId,
-        recv_ty: usize,
+        receiver: Extended<'_>,
         name: &str,
     ) -> Option<usize> {
-        let match_list = |candidates: &[Extension], require_exported: bool| {
+        let visible = |ext: &&Extension, exported_only: bool| !exported_only || ext.exported;
+        let of_receiver_type = |candidates: &[Extension], exported_only: bool| {
+            let Extended::Type(recv_ty) = receiver else {
+                return None;
+            };
             self.inherited(recv_ty, |ty| {
                 candidates
                     .iter()
-                    .find(|ext| ext.receiver == ty && (!require_exported || ext.exported))
+                    .filter(|ext| visible(ext, exported_only))
+                    .find(|ext| ext.receiver == Some(ty))
                     .map(|ext| ext.entry)
             })
         };
-        if let Some(candidates) = self
-            .module_extensions
-            .get(&module)
-            .and_then(|names| names.get(name))
-            && let Some(found) = match_list(candidates, false)
-        {
+        let of_library_type = |candidates: &[Extension], exported_only: bool| {
+            candidates
+                .iter()
+                .filter(|ext| visible(ext, exported_only) && ext.receiver.is_none())
+                .find(|ext| match receiver {
+                    Extended::Named(named) => ext.extended == named,
+                    Extended::Type(_) | Extended::Unknown => true,
+                })
+                .map(|ext| ext.entry)
+        };
+        self.extension_in_scope(module, name, of_receiver_type)
+            .or_else(|| self.extension_in_scope(module, name, of_library_type))
+    }
+
+    /// The first extension `pick` takes of those named `name` in scope in
+    /// `module`, looked for where Kotlin looks: the module's own, then those
+    /// of an explicit import's module, then those of each star import. `pick`
+    /// is told whether only exported ones are visible.
+    fn extension_in_scope(
+        &self,
+        module: NodeId,
+        name: &str,
+        pick: impl Fn(&[Extension], bool) -> Option<usize>,
+    ) -> Option<usize> {
+        let declared_in = |owner: NodeId, name: &str| {
+            self.module_extensions
+                .get(&owner)
+                .and_then(|names| names.get(name))
+                .and_then(|candidates| pick(candidates, owner != module))
+        };
+        if let Some(found) = declared_in(module, name) {
             return Some(found);
         }
         if let Some(&imported) = self
             .module_imports
             .get(&module)
             .and_then(|imports| imports.get(name))
+            && let Some(found) =
+                declared_in(self.entries[imported].owner, &self.entries[imported].name)
         {
-            if let Some(&target) = self.extensions.get(&imported)
-                && self
-                    .inherited(recv_ty, |ty| (ty == target).then_some(ty))
-                    .is_some()
-            {
-                return Some(imported);
-            }
-            let owner = self.entries[imported].owner;
-            let declared = &self.entries[imported].name;
-            if let Some(candidates) = self
-                .module_extensions
-                .get(&owner)
-                .and_then(|names| names.get(declared))
-                && let Some(found) = match_list(candidates, owner != module)
-            {
-                return Some(found);
-            }
+            return Some(found);
         }
-        for &glob in self
-            .module_globs
+        self.module_globs
             .get(&module)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-        {
-            if let Some(candidates) = self
-                .module_extensions
-                .get(&glob)
-                .and_then(|names| names.get(name))
-                && let Some(found) = match_list(candidates, glob != module)
-            {
-                return Some(found);
-            }
-        }
-        None
+            .into_iter()
+            .flatten()
+            .find_map(|&glob| declared_in(glob, name))
     }
 
     pub(super) fn member_of_type(
@@ -697,7 +747,7 @@ impl Binder {
                         .inherited(ty, |ty| self.type_methods.get(&ty)?.get(method).copied())
                         .or_else(|| {
                             (language == Language::Kotlin)
-                                .then(|| self.extension_for(module, ty, method))
+                                .then(|| self.extension_for(module, Extended::Type(ty), method))
                                 .flatten()
                         }),
                     Found::Module(target) => self.module_member(target, method),
@@ -728,7 +778,8 @@ impl Binder {
                             return self.returned(member);
                         }
                         if language == Language::Kotlin
-                            && let Some(ext) = self.extension_for(module, ty, method)
+                            && let Some(ext) =
+                                self.extension_for(module, Extended::Type(ty), method)
                         {
                             return self.returned(ext);
                         }
@@ -822,7 +873,9 @@ impl Binder {
                                 })
                                 .or_else(|| {
                                     (language == Language::Kotlin)
-                                        .then(|| self.extension_for(module, ty, field))
+                                        .then(|| {
+                                            self.extension_for(module, Extended::Type(ty), field)
+                                        })
                                         .flatten()
                                         .and_then(|ext| self.return_types.get(&ext).copied())
                                 })?;

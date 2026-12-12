@@ -387,6 +387,166 @@ fun Store.second(): Int = kind("") + items.size
     }
 
     #[test]
+    fn an_extension_of_a_library_type_or_a_companion_is_called_through_its_receiver() {
+        let temp = TempWorkspace::new("kotlin-library-extensions");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/p/a/Ext.kt",
+            r#"
+package p.a
+
+import org.bukkit.entity.Player
+import p.b.Box
+
+class Foo {
+    companion object {
+        fun make(): Foo = Foo()
+    }
+}
+
+fun Player.sendPrefixed(msg: String) {}
+fun String.shout(): String = this
+fun Foo.Companion.fromId(id: Int): Foo = make()
+fun Box.poke() {}
+fun Long.sleep() {}
+fun Player.greetAll() {
+    this.sendPrefixed("all")
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/p/b/Box.kt",
+            r#"
+package p.b
+
+import org.bukkit.entity.Player
+import p.a.*
+
+class Box {
+    fun greet(player: Player) {
+        player.sendPrefixed("hi")
+        "s".shout()
+    }
+
+    fun load(): Foo = Foo.fromId(1)
+
+    fun touch() {
+        this.poke()
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/kotlin/p/b/NapTest.kt",
+            r#"
+package p.b
+
+import p.a.sleep
+
+class NapTest {
+    fun nap() {
+        Thread.sleep(10)
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let send_prefixed = item(&program, "sendPrefixed", ItemKind::Function);
+        let greet = item(&program, "Box::greet", ItemKind::Function);
+        let greet_all = item(&program, "greetAll", ItemKind::Function);
+        assert_eq!(references(&program, greet, send_prefixed), 1);
+        assert_eq!(
+            references(&program, greet_all, send_prefixed),
+            1,
+            "an extension of a library type calls another through `this`"
+        );
+        let shout = item(&program, "shout", ItemKind::Function);
+        assert_eq!(references(&program, greet, shout), 1);
+        let load = item(&program, "Box::load", ItemKind::Function);
+        let from_id = item(&program, "fromId", ItemKind::Function);
+        assert_eq!(references(&program, load, from_id), 1);
+        let touch = item(&program, "Box::touch", ItemKind::Function);
+        let poke = item(&program, "poke", ItemKind::Function);
+        assert_eq!(references(&program, touch, poke), 1);
+
+        // `Thread.sleep` reaches a class outside the workspace by name; an
+        // extension of another type is not what it calls.
+        let nap = item(&program, "NapTest::nap", ItemKind::Function);
+        let sleep = item(&program, "sleep", ItemKind::Function);
+        assert_eq!(references(&program, nap, sleep), 0);
+        assert_eq!(program.clock_uses.len(), 1, "{:?}", program.clock_uses);
+        assert_eq!(program.clock_uses[0].call, "Thread.sleep");
+    }
+
+    #[test]
+    fn a_call_takes_the_extension_of_its_receiver_type_before_one_of_a_library_type() {
+        let temp = TempWorkspace::new("kotlin-same-named-extensions");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/p/a/Ext.kt",
+            r#"
+package p.a
+
+import org.bukkit.entity.Player
+
+class Queue
+class Ring
+
+fun Player.describe(): String = "player"
+fun Queue.describe(): String = "queue"
+fun String.describe(): String = "string"
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/p/b/Use.kt",
+            r#"
+package p.b
+
+import org.bukkit.entity.Player
+import p.a.Queue
+import p.a.Ring
+import p.a.describe
+
+fun onQueue(queue: Queue) = queue.describe()
+fun onPlayer(player: Player) = player.describe()
+fun onRing(ring: Ring) = ring.describe()
+"#,
+        );
+        let program = build(root);
+        let describe: Vec<ItemId> = program
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.name == "describe" && item.kind == ItemKind::Function)
+            .map(|(at, _)| ItemId::new(at))
+            .collect();
+        let [of_player, of_queue, of_string] = describe[..] else {
+            panic!("three `describe` extensions: {describe:?}");
+        };
+        let on_queue = item(&program, "onQueue", ItemKind::Function);
+        assert_eq!(references(&program, on_queue, of_queue), 1);
+        assert_eq!(references(&program, on_queue, of_player), 0);
+        // Nothing tells `Player` from `String` outside the workspace: the
+        // first declared of those extensions is taken.
+        let on_player = item(&program, "onPlayer", ItemKind::Function);
+        assert_eq!(references(&program, on_player, of_player), 1);
+        assert_eq!(references(&program, on_player, of_queue), 0);
+        assert_eq!(references(&program, on_player, of_string), 0);
+        // `Ring` has no extension of its own; it may still extend a library
+        // type, so it falls back the same way.
+        let on_ring = item(&program, "onRing", ItemKind::Function);
+        assert_eq!(references(&program, on_ring, of_queue), 0);
+        assert_eq!(references(&program, on_ring, of_player), 1);
+    }
+
+    #[test]
     fn extensions_respect_receiver_types_and_inheritance_chaining_and_ir_validates() {
         let temp = TempWorkspace::new("kotlin-regressions");
         let root = temp.path();
