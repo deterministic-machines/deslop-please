@@ -130,6 +130,7 @@ constant.
 | `language` | for a package: the language it and everything in it is written in |
 | `test` | it is test code, and so is everything in it |
 | `exported` | the language lets code outside its module or type name it |
+| `constructor` | for a function: it makes a new value of the type it is written for, which its receiver, if it has one, is while it runs |
 | `implements` | for an `impl` block, and for what is written in one: the trait or interface it is written to satisfy, as a type |
 | `type` | a field's or constant's type; a function's return type; the type an `impl` block is for; what a type alias stands for |
 | `params` | a function's parameters in order, each with a `name`, its written `type`, and a `default` node for a value a call can leave out. A receiver is first and has `receiver` set. `passing` gives how the parameter receives its value when known |
@@ -402,11 +403,12 @@ only holds its parts.
   `import static a.Queue.LIMIT`, `import a.Queue.Inner`, and in Kotlin
   `import a.Channel.Factory.CONFLATED` through a named companion.
 - An instance method and a constructor take `this` as an object receiver;
-  a constructor is named `<init>`. A Kotlin property with a getter, or one
-  an interface declares with no value, is a function that takes `this`;
-  its initializer and its setter run in the type's body. A `val` or `var`
-  of a Kotlin primary constructor is a field. An extension function's
-  first parameter is `this`, of the type it extends, and is no receiver.
+  a constructor is named `<init>` and is a `constructor`. A Kotlin
+  property with a getter, or one an interface declares with no value, is a
+  function that takes `this`; its initializer and its setter run in the
+  type's body. A `val` or `var` of a Kotlin primary constructor is a field.
+  An extension function's first parameter is `this`, of the type it
+  extends, and is no receiver.
   A context parameter, which no call writes, is a local of the body. A
   method marked `@Override` or `override` implements what its class
   extends and implements.
@@ -547,6 +549,7 @@ answer it holds is read from the IR so:
 | `Tree`, `Node` | the defs of kind `package` and `module`, by `in` |
 | `Item` | a def |
 | `Item.takes_self` | its first parameter is a receiver |
+| `Item.constructor` | it is a `constructor` |
 | `Item.trait_impl` | it has `implements` |
 | `Item.holds_nothing` | its type is a marker's, by name |
 | `Item.may_escape` | it is `exported`, or a `field` node of its name has no symbol |

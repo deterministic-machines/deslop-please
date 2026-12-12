@@ -563,6 +563,7 @@ impl<'s> Lowerer<'s> {
         let bindings = self.code.end(saved);
         let decl = &mut self.out.decls[index];
         decl.def.params = params;
+        decl.def.constructor = constructor;
         decl.def.ty = ty;
         decl.def.bounds = bounds;
         decl.def.annotations = annotations;

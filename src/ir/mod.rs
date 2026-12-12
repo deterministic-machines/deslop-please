@@ -118,6 +118,9 @@ pub struct Def {
     pub test: bool,
     /// The language lets code outside its module or type name it.
     pub exported: bool,
+    /// For a function: it makes a new value of the type it is written for,
+    /// which its receiver, if it has one, is while it runs.
+    pub constructor: bool,
     /// For a function: the trait or interface it is written to satisfy.
     pub implements: Option<Type>,
     /// A field's or constant's type, a function's return type, the type an
@@ -150,6 +153,7 @@ impl Def {
             language: None,
             test: false,
             exported: false,
+            constructor: false,
             implements: None,
             ty: None,
             params: Vec::new(),
