@@ -387,6 +387,84 @@ fun Store.second(): Int = kind("") + items.size
     }
 
     #[test]
+    fn an_enum_constant_a_property_holds_is_read_not_leaked() {
+        let temp = TempWorkspace::new("kotlin-enum-field");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/q/Ev.kt",
+            r#"
+package q
+
+enum class Kind {
+    A,
+    B;
+
+    fun next(): Kind = if (this == A) B else A
+}
+
+class Ev {
+    private var kind: Kind = Kind.A
+    private var last: Kind = Kind.B
+    var state: Kind? = null
+    private var hits = 0
+
+    fun kind(): Kind = kind
+
+    fun setLast(value: Kind) {
+        last = value
+    }
+
+    fun hit() {
+        hits++
+        if (kind == Kind.B) hits--
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/app/App.kt",
+            r#"
+package app
+
+import q.Ev
+import q.Kind
+
+class App {
+    fun use(e: Ev): Boolean {
+        val named = when (e.kind()) {
+            Kind.A -> true
+            Kind.B -> false
+        }
+        return named ||
+            e.kind() == Kind.A ||
+            e.kind().ordinal == 0 ||
+            e.kind().next() == Kind.B ||
+            e.state?.next() == Kind.A
+    }
+
+    fun change(e: Ev) {
+        e.setLast(Kind.A)
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        assert_eq!(
+            leaks,
+            ["x.q.Ev::last"],
+            "only writing an enum property leaks it"
+        );
+    }
+
+    #[test]
     fn extensions_respect_receiver_types_and_inheritance_chaining_and_ir_validates() {
         let temp = TempWorkspace::new("kotlin-regressions");
         let root = temp.path();

@@ -325,10 +325,15 @@ impl<'s> Lowerer<'s> {
             self.member(member, index, place, &constructor, &mut parts);
         }
         self.code.leave_class();
+        let instances = if has_token(node, self.source, "enum") {
+            ir::Sharing::Constant
+        } else {
+            ir::Sharing::Object
+        };
         let def = &mut self.out.decls[index].def;
         def.annotations = annotations;
         def.bounds = bounds;
-        def.instances = Some(ir::Sharing::Object);
+        def.instances = Some(instances);
         def.body = Some(ir::Node::new(Kind::Block, at).with(parts));
         Some(index)
     }

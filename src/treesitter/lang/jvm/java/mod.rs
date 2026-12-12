@@ -482,6 +482,96 @@ class User {
     }
 
     #[test]
+    fn an_enum_constant_a_field_holds_is_read_not_leaked() {
+        let temp = TempWorkspace::new("java-enum-field");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/q/Kind.java",
+            r#"
+package q;
+
+public enum Kind {
+    A, B;
+
+    private Kind next;
+    private int uses;
+
+    static {
+        A.next = B;
+        B.next = A;
+    }
+
+    public Kind getNext() { return next; }
+    public void use() { uses++; }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/q/Ev.java",
+            r#"
+package q;
+
+public class Ev {
+    private Kind kind = Kind.A;
+    private Kind last = Kind.B;
+    Kind state = Kind.A;
+    private int hits;
+
+    public Kind getKind() { return kind; }
+    public void setLast(Kind last) { this.last = last; }
+    public void hit() { hits++; if (kind == Kind.B) hits--; }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/q/Peek.java",
+            "package q;\n\nclass Peek {\n    int peek(Ev e) { return e.state.ordinal(); }\n}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/App.java",
+            r#"
+package app;
+
+import q.Ev;
+import q.Kind;
+
+class App {
+    boolean use(Ev e) {
+        switch (e.getKind()) {
+            case A: return true;
+            default: break;
+        }
+        return e.getKind() == Kind.A
+            || e.getKind().ordinal() == 0
+            || e.getKind().name().isEmpty()
+            || e.getKind().getNext() == Kind.B;
+    }
+
+    void change(Ev e) {
+        e.setLast(Kind.A);
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        assert_eq!(
+            leaks,
+            ["x.q.Ev::last"],
+            "only writing an enum field leaks it"
+        );
+    }
+
+    #[test]
     fn inherited_field_leaks_chaining_static_methods_method_refs_and_clocks() {
         let temp = TempWorkspace::new("java-regressions");
         let root = temp.path();
