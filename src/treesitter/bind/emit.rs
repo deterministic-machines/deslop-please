@@ -431,6 +431,11 @@ impl Binder {
         if matches!(site.reader.language, Language::Java | Language::Kotlin) {
             let mut full = match imported(site, first) {
                 Some(full) => full,
+                // What a star import of a package outside the workspace may
+                // give: `delay(100)` after `import kotlinx.coroutines.*`.
+                None if rest.is_empty() && callee && self.imports_outside_on_demand(site) => {
+                    vec![first.clone()]
+                }
                 None if rest.is_empty() => return None,
                 // A class of the workspace with no member of the name.
                 None if self
@@ -516,6 +521,14 @@ impl Binder {
         full.extend(rest.iter().cloned());
         let symbol = full.join("::");
         (!self.symbols.contains(&symbol) && symbol != ASK).then_some(symbol)
+    }
+
+    /// Whether the file of `site` star-imports a package or class outside
+    /// the workspace: `import java.time.*`.
+    fn imports_outside_on_demand(&self, site: &Site<'_>) -> bool {
+        site.imports.iter().any(|import| {
+            matches!(import.kind, ImportKind::Glob) && !self.in_jvm_package(&import.path)
+        })
     }
 
     /// Whether a Java or Kotlin path starts in a package of the workspace:

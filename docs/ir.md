@@ -111,8 +111,11 @@ In Java and Kotlin, a name outside the workspace is written as the dotted
 path its first segment is imported from, then the rest: `import
 java.time.Instant;` then `Instant.now()` is `java.time.Instant.now`. A path
 of more than one segment that no import gives is written as it is:
-`Thread.sleep`, `System.currentTimeMillis`. It writes none for a path into a
-package of the workspace.
+`Thread.sleep`, `System.currentTimeMillis`, and `Instant.now` after `import
+java.time.*`. So is a called name of one segment that no import gives, in a
+file with a star import of a package outside the workspace: `delay(100)`
+after `import kotlinx.coroutines.*` is `delay`. It writes none for a path
+into a package of the workspace.
 
 ## Def
 
