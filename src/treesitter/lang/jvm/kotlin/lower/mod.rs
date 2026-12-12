@@ -706,11 +706,21 @@ impl<'s> Lowerer<'s> {
             return;
         };
         let extended = self.receiver(node);
+        let value = self.property_value(node);
+        // Without a type written, what follows `=` says it; what follows
+        // `by` holds the value, and is not it.
+        let delegated = children(node)
+            .into_iter()
+            .any(|part| part.kind() == "property_delegate");
         let ty = children(declaration)
             .into_iter()
             .find(|part| TYPES.contains(&part.kind()))
-            .map(|ty| self.ty(ty));
-        let value = self.property_value(node);
+            .map(|ty| self.ty(ty))
+            .or_else(|| {
+                value
+                    .filter(|_| !delegated)
+                    .and_then(|value| self.value_type(value))
+            });
         let accessors = accessors(node);
         let getter = accessors
             .iter()

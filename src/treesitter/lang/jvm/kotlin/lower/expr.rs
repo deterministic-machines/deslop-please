@@ -825,19 +825,7 @@ impl Lowerer<'_> {
                 for part in children(node) {
                     match part.kind() {
                         "type_identifier" => path.push(self.text(part)),
-                        "type_arguments" => {
-                            for projection in children(part) {
-                                args.push(
-                                    children(projection)
-                                        .into_iter()
-                                        .find(|inner| TYPES.contains(&inner.kind()))
-                                        .map_or_else(
-                                            || ir::Type::new("*", at),
-                                            |inner| self.ty(inner),
-                                        ),
-                                );
-                            }
-                        }
+                        "type_arguments" => args.extend(self.type_arguments(part)),
                         _ => {}
                     }
                 }
@@ -892,4 +880,110 @@ impl Lowerer<'_> {
             _ => ir::Type::new(self.text(node), at),
         }
     }
+
+    /// The types `<A, B>` gives, `*` for a projection of any.
+    fn type_arguments(&mut self, node: Node<'_>) -> Vec<ir::Type> {
+        let at = line(node);
+        children(node)
+            .into_iter()
+            .map(|projection| {
+                children(projection)
+                    .into_iter()
+                    .find(|inner| TYPES.contains(&inner.kind()))
+                    .map_or_else(|| ir::Type::new("*", at), |inner| self.ty(inner))
+            })
+            .collect()
+    }
+
+    /// The type a property holds when only its value says: a literal's, what
+    /// calling a class makes, or what a collection builder of the standard
+    /// library makes. What a call of the workspace returns is binding's to
+    /// say.
+    pub fn value_type(&mut self, node: Node<'_>) -> Option<ir::Type> {
+        let at = line(node);
+        let text = self.text(node);
+        let long = text.ends_with(['L', 'l']);
+        let name = match node.kind() {
+            "string_literal" => "String",
+            "character_literal" => "Char",
+            "boolean_literal" => "Boolean",
+            "integer_literal" | "hex_literal" | "bin_literal" if long => "Long",
+            "integer_literal" | "hex_literal" | "bin_literal" => "Int",
+            "long_literal" => "Long",
+            "unsigned_literal" if long => "ULong",
+            "unsigned_literal" => "UInt",
+            "real_literal" if text.ends_with(['f', 'F']) => "Float",
+            "real_literal" => "Double",
+            // `-1` is a number as `1` is.
+            "prefix_expression" if matches!(self.operator(node).as_str(), "-" | "+") => {
+                return children(node)
+                    .first()
+                    .filter(|operand| operand.kind().ends_with("_literal"))
+                    .and_then(|operand| self.value_type(*operand));
+            }
+            "parenthesized_expression" => return self.value_type(*children(node).first()?),
+            "call_expression" => return self.made(node),
+            _ => return None,
+        };
+        Some(named_type(name, at, Vec::new()))
+    }
+
+    /// What the call `node` makes, when it calls a class, `Queue(7)`,
+    /// `HashMap<String, Item>()`, or a builder, `mutableListOf<Item>()`.
+    fn made(&mut self, node: Node<'_>) -> Option<ir::Type> {
+        let at = line(node);
+        let parts = children(node);
+        let callee = self.text(*parts.first()?);
+        let path = callee
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+            .then_some(callee)?;
+        let last = path.rsplit('.').next()?;
+        let name = match BUILDERS.iter().find(|(builder, _)| *builder == path) {
+            Some((_, made)) => (*made).to_owned(),
+            // `TODO()` returns nothing, as a throw does.
+            None if last.starts_with(char::is_uppercase) && last != "TODO" => {
+                if path.contains('.') {
+                    path.to_owned()
+                } else {
+                    self.code.type_name(path)
+                }
+            }
+            None => return None,
+        };
+        let args = parts
+            .iter()
+            .filter(|part| part.kind() == "call_suffix")
+            .flat_map(|suffix| children(*suffix))
+            .filter(|part| part.kind() == "type_arguments")
+            .flat_map(|arguments| self.type_arguments(arguments))
+            .collect();
+        Some(named_type(&name, at, args))
+    }
 }
+
+/// The collection builders of Kotlin's standard library, and the type each
+/// makes.
+const BUILDERS: [(&str, &str); 21] = [
+    ("listOf", "List"),
+    ("emptyList", "List"),
+    ("listOfNotNull", "List"),
+    ("mutableListOf", "MutableList"),
+    ("arrayListOf", "ArrayList"),
+    ("setOf", "Set"),
+    ("emptySet", "Set"),
+    ("mutableSetOf", "MutableSet"),
+    ("hashSetOf", "HashSet"),
+    ("linkedSetOf", "LinkedHashSet"),
+    ("sortedSetOf", "TreeSet"),
+    ("mapOf", "Map"),
+    ("emptyMap", "Map"),
+    ("mutableMapOf", "MutableMap"),
+    ("hashMapOf", "HashMap"),
+    ("linkedMapOf", "LinkedHashMap"),
+    ("sortedMapOf", "TreeMap"),
+    ("arrayOf", "Array"),
+    ("emptyArray", "Array"),
+    ("sequenceOf", "Sequence"),
+    ("emptySequence", "Sequence"),
+];

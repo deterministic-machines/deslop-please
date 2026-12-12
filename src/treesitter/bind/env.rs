@@ -305,6 +305,14 @@ impl Reader<'_> {
     }
 }
 
+/// `ty` written on `line`, naming nothing.
+fn unnamed(mut ty: ir::Type, line: u32) -> ir::Type {
+    ty.symbol = None;
+    ty.line = line;
+    ty.args = ty.args.into_iter().map(|arg| unnamed(arg, line)).collect();
+    ty
+}
+
 /// The path of the type `new(T)` is given, through a pointer or
 /// parentheses.
 fn type_path(node: &ir::Node) -> Option<&str> {
@@ -459,6 +467,51 @@ impl Binder {
                 break;
             }
         }
+    }
+
+    /// The type each untyped Java or Kotlin field holds when its value is a
+    /// call of a workspace function that writes what it returns: `val label
+    /// = line(x)` holds what `line` returns. Taken once every file is bound,
+    /// it names nothing: the field's file never writes it, and a type it
+    /// does not write is no use of what it names.
+    pub(super) fn returned_field_types(&self, files: &[Lowered]) -> Vec<(usize, usize, ir::Type)> {
+        let mut found = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            if !matches!(file.language, Language::Java | Language::Kotlin) {
+                continue;
+            }
+            let reader = Reader {
+                language: file.language,
+                receiver: None,
+                imports: &file.imports,
+            };
+            for (at, decl) in file.decls.iter().enumerate() {
+                let (DefKind::Field, None, Some(body)) =
+                    (decl.def.kind, &decl.def.ty, &decl.def.body)
+                else {
+                    continue;
+                };
+                let Some(Value::Call(callee)) = reader.value(body) else {
+                    continue;
+                };
+                let entry = self.files[index].decls[at];
+                let module = self.scope_of(index, decl.scope);
+                let env: Env = self
+                    .self_type(entry)
+                    .map(|ty| ("this".to_owned(), ty))
+                    .into_iter()
+                    .collect();
+                let returned = self
+                    .resolve_callee(module, &env, reader.language, &callee)
+                    .filter(|&function| self.entries[function].kind == DefKind::Function)
+                    .and_then(|function| self.entries[function].decl)
+                    .and_then(|(file, at)| files[file].decls[at].def.ty.as_ref());
+                if let Some(returned) = returned {
+                    found.push((index, at, unnamed(returned.clone(), decl.def.line)));
+                }
+            }
+        }
+        found
     }
 
     fn init_type(
