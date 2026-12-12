@@ -262,14 +262,30 @@ impl Binder {
         }
     }
 
-    /// A module all of whose files are test code is test code.
+    /// A module all of whose files are test code is test code. Outside Rust
+    /// one with main code beneath it is not: a Go, Java or Kotlin package,
+    /// or a directory, is no part of the one above it, and the code beneath
+    /// would be test code with it.
     fn mark_test_only_modules(&mut self) {
         let mut modules: HashMap<NodeId, bool> = HashMap::new();
+        let mut main_beneath: HashSet<NodeId> = HashSet::new();
         for context in &self.files {
             *modules.entry(context.module).or_insert(true) &= context.test;
+            if !context.test {
+                for ancestor in self.tree.ancestors(context.module).skip(1) {
+                    if !main_beneath.insert(ancestor) {
+                        break;
+                    }
+                }
+            }
         }
         for (module, all_test) in modules {
-            if all_test && self.tree.node(module).kind == NodeKind::Module {
+            let node = self.tree.node(module);
+            let holds_children = node.language == Some(Language::Rust);
+            if all_test
+                && node.kind == NodeKind::Module
+                && (holds_children || !main_beneath.contains(&module))
+            {
                 self.tree.node_mut(module).test = true;
             }
         }
