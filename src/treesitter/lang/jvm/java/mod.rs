@@ -405,6 +405,47 @@ class Main {
     }
 
     #[test]
+    fn a_star_import_gives_the_clock_a_test_calls() {
+        let temp = TempWorkspace::new("java-star-clock");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/p/a/LocalDate.java",
+            "package p.a;\n\npublic class LocalDate {\n    public static LocalDate now() { return new LocalDate(); }\n}\n",
+        );
+        write(
+            root,
+            "src/test/java/p/a/WaitTest.java",
+            r#"
+package p.a;
+
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.*;
+
+class WaitTest {
+    void waits() throws Exception {
+        TimeUnit.SECONDS.sleep(1);
+        Instant.now();
+        LocalDate.now();
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let calls: Vec<&str> = program.clock_uses.iter().map(|c| c.call).collect();
+        assert_eq!(
+            calls,
+            [
+                "java.util.concurrent.TimeUnit.SECONDS.sleep",
+                "java.time.Instant.now",
+            ],
+            "the workspace's `LocalDate` wins over `java.time.*`"
+        );
+    }
+
+    #[test]
     fn records_and_lombok_have_the_accessors_no_code_writes() {
         let temp = TempWorkspace::new("java-accessors");
         let root = temp.path();

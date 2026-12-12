@@ -366,6 +366,59 @@ fun Store.second(): Int = kind("") + items.size
     }
 
     #[test]
+    fn a_star_import_gives_the_clock_a_test_calls() {
+        let temp = TempWorkspace::new("kotlin-star-clock");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/p/a/Ticks.kt",
+            "package p.a\n\nfun measureTimeMillis(block: () -> Unit): Long = 0\n",
+        );
+        write(
+            root,
+            "src/test/kotlin/p/a/WaitTest.kt",
+            r#"
+package p.a
+
+import java.time.*
+import kotlin.system.*
+import kotlinx.coroutines.*
+
+class WaitTest {
+    fun waits(block: () -> Unit) {
+        runBlocking { delay(100) }
+        Instant.now()
+        measureTimeMillis { block() }
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/kotlin/p/a/VirtualTest.kt",
+            r#"
+package p.a
+
+import kotlinx.coroutines.*
+import kotlinx.coroutines.test.*
+
+class VirtualTest {
+    fun waits() = runTest { delay(100) }
+}
+"#,
+        );
+        let program = build(root);
+        let calls: Vec<&str> = program.clock_uses.iter().map(|c| c.call).collect();
+        assert_eq!(
+            calls,
+            ["kotlinx.coroutines.delay", "java.time.Instant.now"],
+            "the workspace's `measureTimeMillis` wins over `kotlin.system.*`, \
+             and `runTest` from `kotlinx.coroutines.test.*` fakes the clock"
+        );
+    }
+
+    #[test]
     fn a_member_of_a_named_companion_is_imported_through_its_class() {
         let temp = TempWorkspace::new("kotlin-companion");
         let root = temp.path();
