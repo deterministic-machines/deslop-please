@@ -58,7 +58,21 @@ impl LanguageFrontend for TypeScriptFrontend {
         _configuration: &Configuration,
         layout: &mut WorkspaceLayout,
     ) -> Result<(), Error> {
-        discovery::discover(root, layout)
+        let first = layout.files.len();
+        discovery::discover(root, layout)?;
+        // Import binding treats unresolved imports as normal, but a broken
+        // tsconfig would make every import from the file look unresolved.
+        for file in &layout.files[first..] {
+            self.resolver
+                .find_tsconfig(&file.abs_path)
+                .map_err(|error| {
+                    Error::new(format!(
+                        "cannot load TypeScript config for `{}`: {error}",
+                        file.rel_path
+                    ))
+                })?;
+        }
+        Ok(())
     }
 
     fn lower_file(
