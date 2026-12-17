@@ -403,6 +403,8 @@ class Key {
     fun near(name: String, flag: Boolean, step: Int, vararg more: Int): Int = step
     fun each(action: (Int) -> Unit) {}
     fun each(from: Int, action: (Int) -> Unit) {}
+    fun mark(x: Int, y: Int = 0) {}
+    fun mark(name: String) {}
 }
 
 fun make(x: Int): Key = Key()
@@ -434,6 +436,9 @@ class User {
         key.each(1) { }
         key.shift(1)
         key.shift(1, 2)
+        key.mark(1, 2)
+        key.mark("a")
+        val near = key::near
     }
 }
 "#,
@@ -448,11 +453,12 @@ class User {
                 })
                 .collect()
         };
-        let (make, near, each, shift) = (
+        let (make, near, each, shift, mark) = (
             overloads("make"),
             overloads("Key::near"),
             overloads("Key::each"),
             overloads("shift"),
+            overloads("Key::mark"),
         );
         let used = item(&program, "User::use", ItemKind::Function);
         let named: Vec<(u32, ItemId)> = program
@@ -460,7 +466,7 @@ class User {
             .iter()
             .filter(|reference| {
                 reference.holder == Some(used)
-                    && [&make, &near, &each, &shift]
+                    && [&make, &near, &each, &shift, &mark]
                         .iter()
                         .any(|group| group.contains(&reference.item))
             })
@@ -480,9 +486,11 @@ class User {
                 (17, each[1]),
                 (18, shift[0]),
                 (19, shift[1]),
+                (20, mark[0]),
             ],
             "a default may be left out, a `vararg` takes any number and a \
-             trailing lambda is an argument"
+             trailing lambda is an argument; `mark(\"a\")` could be either \
+             `mark` by count, and `key::near` any `near`, so they name none"
         );
     }
 

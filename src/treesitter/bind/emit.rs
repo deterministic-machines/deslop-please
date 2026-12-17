@@ -287,7 +287,6 @@ impl Binder {
                 && !site.env.contains_key(node.name())
                 && let Some(entry) = self.implicit_member(site, node.name(), callee)
             {
-                let entry = self.overload(entry, args);
                 let kind = self.entries[entry].kind;
                 if matches!(kind, DefKind::Field | DefKind::Function) {
                     node.kind = Kind::Field;
@@ -296,7 +295,9 @@ impl Binder {
                             .push(ir::Node::named(Kind::Local, node.line, "this"));
                     }
                 }
-                node.symbol = Some(self.entries[entry].symbol.clone());
+                node.symbol = self
+                    .overload(entry, args)
+                    .map(|entry| self.entries[entry].symbol.clone());
                 if let Some(ty) = &mut node.ty {
                     self.bind_type(site, ty);
                 }
@@ -320,10 +321,11 @@ impl Binder {
                                 callee,
                             )
                         })
-                        .or_else(|| self.extension(site, value.as_ref(), node.name()))
-                        .map(|entry| self.entries[self.overload(entry, args)].symbol.clone());
+                        .or_else(|| self.extension(site, value.as_ref(), node.name()));
                     match found {
-                        Some(symbol) => Some(symbol),
+                        Some(entry) => self
+                            .overload(entry, args)
+                            .map(|entry| self.entries[entry].symbol.clone()),
                         // Go, Python, TypeScript and Swift write a module's or
                         // external type's member as a field of its name.
                         None if site.reader.language != Language::Rust => {
@@ -346,10 +348,15 @@ impl Binder {
                 }
                 _ => {
                     let path = site.reader.segments(node.name());
-                    self.implicit_extension(site, &path)
+                    match self
+                        .implicit_extension(site, &path)
                         .or_else(|| self.path_ref(site.module, site.env, &path))
-                        .map(|entry| self.entries[self.overload(entry, args)].symbol.clone())
-                        .or_else(|| self.external(site, &path, callee))
+                    {
+                        Some(entry) => self
+                            .overload(entry, args)
+                            .map(|entry| self.entries[entry].symbol.clone()),
+                        None => self.external(site, &path, callee),
+                    }
                 }
             };
         }

@@ -1,9 +1,10 @@
 //! Overloads: Java and Kotlin functions of one name, written in one class,
 //! or at the top of one package for one receiver. A name finds one of them;
 //! a call then names the one that takes as many arguments as it gives, with
-//! no regard to their types. When the count leaves more than one, the call
-//! keeps the one the name found if it is among them, else the last written,
-//! as the name would.
+//! no regard to their types. When the count leaves more than one, or none,
+//! or the name is used but not called (`Key::of`), it names none of them:
+//! the types would choose, and a guess would be a wrong edge. The receiver
+//! is still named, so what the code depends on is kept.
 
 use std::collections::HashMap;
 
@@ -81,20 +82,19 @@ impl Binder {
         }
     }
 
-    /// The overload of `entry` a call of `args` arguments names.
-    pub(super) fn overload(&self, entry: usize, args: Option<usize>) -> usize {
-        let (Some(args), Some(set)) = (args, self.overloads.get(&entry)) else {
-            return entry;
+    /// The function a use of `entry` names: `entry` when it has no
+    /// overloads, else the only one of them a call of `args` arguments can
+    /// call.
+    pub(super) fn overload(&self, entry: usize, args: Option<usize>) -> Option<usize> {
+        let Some(set) = self.overloads.get(&entry) else {
+            return Some(entry);
         };
-        if set
+        let mut takers = set
             .iter()
-            .any(|overload| overload.entry == entry && overload.takes(args))
-        {
-            return entry;
+            .filter(|overload| args.is_some_and(|args| overload.takes(args)));
+        match (takers.next(), takers.next()) {
+            (Some(only), None) => Some(only.entry),
+            _ => None,
         }
-        set.iter()
-            .rev()
-            .find(|overload| overload.takes(args))
-            .map_or(entry, |overload| overload.entry)
     }
 }

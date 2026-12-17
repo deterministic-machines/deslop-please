@@ -392,6 +392,7 @@ public class Key {
             r#"
 package p.b;
 
+import java.util.function.Function;
 import p.a.Key;
 
 class User {
@@ -401,6 +402,7 @@ class User {
         Key.of(1, 2, 3);
         Key.of(1, 2, 3, 4, 5);
         key.near(1);
+        Function<Integer, Key> make = Key::of;
         return key.near();
     }
 }
@@ -433,15 +435,25 @@ class User {
         assert_eq!(
             named(used),
             [
-                (8, of[1]),
-                (9, of[2]),
-                (10, of[3]),
+                (9, of[1]),
                 (11, of[3]),
-                (12, near[1]),
-                (13, near[0]),
+                (12, of[3]),
+                (13, near[1]),
+                (15, near[0]),
             ],
-            "`of(\"s\")` could be `of(int)` or `of(String)` by count, and is the \
-             later one, as when the count does not choose"
+            "`of(\"s\")` could be `of(int)` or `of(String)` by count, and \
+             `Key::of` any of them, so they name none"
+        );
+        let key = item(&program, "Key", ItemKind::Type);
+        let lines: Vec<u32> = program
+            .references
+            .iter()
+            .filter(|reference| reference.holder == Some(used) && reference.item == key)
+            .map(|reference| reference.line)
+            .collect();
+        assert!(
+            lines.contains(&10) && lines.contains(&14),
+            "a call that names no overload still uses `Key`: {lines:?}"
         );
         assert_eq!(named(of[0]), [(5, of[1])], "`of(x, 0)` is `Key.of(x, 0)`");
     }
