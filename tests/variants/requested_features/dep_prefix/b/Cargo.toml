@@ -1,0 +1,11 @@
+[package]
+name = "b"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+a = { path = "../a", optional = true, features = ["gate"] }
+
+[features]
+a = []
+internal = ["dep:a"]
+default = ["a"]

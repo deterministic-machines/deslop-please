@@ -118,6 +118,9 @@ pub struct Def {
     pub test: bool,
     /// The language lets code outside its module or type name it.
     pub exported: bool,
+    /// For a function: it makes a new value of the type it is written for,
+    /// which its receiver, if it has one, is while it runs.
+    pub constructor: bool,
     /// For a function: the trait or interface it is written to satisfy.
     pub implements: Option<Type>,
     /// A field's or constant's type, a function's return type, the type an
@@ -126,7 +129,8 @@ pub struct Def {
     /// A function's parameters in order; a receiver is the first.
     pub params: Vec<Param>,
     /// The types its generic parameters, its bounds and its `where` clause
-    /// name, and the supertypes a type is written to extend.
+    /// name, the supertypes a type is written to extend, and the exceptions
+    /// a function is written to throw.
     pub bounds: Vec<Type>,
     /// The attributes or decorators written on it.
     pub annotations: Vec<Node>,
@@ -150,6 +154,7 @@ impl Def {
             language: None,
             test: false,
             exported: false,
+            constructor: false,
             implements: None,
             ty: None,
             params: Vec::new(),
