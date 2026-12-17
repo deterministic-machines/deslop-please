@@ -1020,6 +1020,48 @@ fn a_crate_root_and_a_test_naming_the_library_each_see_their_own_crates_names() 
 }
 
 #[test]
+fn an_import_crosses_only_its_own_crates_private_import_of_a_module() {
+    // `parts` is a private alias of a module in both crates of the package:
+    // the library's names `first`, the binary's `second`. An import written
+    // through it is bound once the alias is, and crosses its own crate's.
+    let files = |library_alias: &str| {
+        let library = format!("pub mod first;\npub mod make;\npub mod second;\n{library_alias}");
+        rust(&[
+            ("src/lib.rs", &library),
+            ("src/first.rs", "pub struct Store;\n"),
+            ("src/second.rs", "pub struct Store;\n"),
+            (
+                "src/make.rs",
+                "use crate::parts::Store;\npub fn take(_s: Store) {}\n",
+            ),
+            (
+                "src/main.rs",
+                "use p::second as parts;\nmod cli;\nfn main() {}\n",
+            ),
+            (
+                "src/cli.rs",
+                "use crate::parts::Store;\npub fn run(_s: Store) {}\n",
+            ),
+        ])
+    };
+    let store_of = |program: &Program, path: &str| -> Vec<String> {
+        written_in(program, path)
+            .iter()
+            .filter_map(|reference| program.items[reference.item.index()].file)
+            .map(|file| program.files[file.index()].path.clone())
+            .collect()
+    };
+    let program = files("use crate::first as parts;\n");
+    assert_eq!(store_of(&program, "src/make.rs"), ["src/first.rs"]);
+    assert_eq!(store_of(&program, "src/cli.rs"), ["src/second.rs"]);
+    // Without the library's own alias, its import names nothing: the
+    // binary's alias is not the library's.
+    let program = files("");
+    assert_eq!(store_of(&program, "src/make.rs"), Vec::<String>::new());
+    assert_eq!(store_of(&program, "src/cli.rs"), ["src/second.rs"]);
+}
+
+#[test]
 fn another_crate_roots_declaration_does_not_hide_a_module_of_the_library() {
     // The bench's `fn server` lands on the package node beside the library's
     // `mod server`, and the bench's own `use p::server` is not the library's.

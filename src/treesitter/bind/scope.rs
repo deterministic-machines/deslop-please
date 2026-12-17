@@ -700,12 +700,13 @@ impl Binder {
     /// Whether code at `place` sees `name` as something other than a
     /// package of the workspace: what its file imports alone, found in the
     /// workspace or not, what its module declares, imports, holds and
-    /// globs, or what its file's star imports bring in.
+    /// globs, or what its file's star imports bring in. Its module is read
+    /// as `lookup_name` reads it, through what the crate of a Rust file sees.
     pub(super) fn sees(&self, place: Place, name: &str) -> bool {
         let file = &self.files[place.file].imports;
         file.alone.contains(name)
             || file.named.contains_key(name)
-            || self.lookup_direct(place.module, name).is_some()
+            || self.lookup_through(place, place.module, name).is_some()
             || file.starred.contains_key(name)
             || file.globs.iter().any(|glob| {
                 self.module_exports
