@@ -64,11 +64,12 @@ directly in the root.
 
 Cross-file calls and field accesses contribute to architecture findings when
 their targets can be resolved. The frontend joins matching header declarations
-and out-of-line definitions. Overloaded calls, templates, macro expansion,
-build-selected preprocessor branches, and configured include paths are outside
-this initial coverage. Clock checks recognize qualified calls to standard
-chrono clocks and thread sleeps in `test/`, `tests/`, and files whose names
-begin with `test_` or whose stems end with `_test` or `_tests`.
+and out-of-line definitions. Overloaded calls, members inherited from a base
+class, templates, macro expansion, build-selected preprocessor branches, and
+configured include paths are outside this initial coverage. Clock checks
+recognize qualified uses of standard chrono clocks and thread sleeps in
+`test/`, `tests/`, and files whose names begin with `test_` or whose stems end
+with `_test` or `_tests`.
 
 ### It's not my fault 
 
