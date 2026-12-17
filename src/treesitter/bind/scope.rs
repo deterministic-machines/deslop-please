@@ -407,15 +407,22 @@ impl Binder {
     /// What `name` is imported as at `place`: by an import of its own file,
     /// or else of its module, a name imported alone before a star import's.
     pub(super) fn imported(&self, place: Place, name: &str) -> Option<usize> {
-        let file = &self.files[place.file].imports;
-        file.named
+        self.imported_alone(place, name)
+            .or_else(|| self.files[place.file].imports.starred.get(name).copied())
+    }
+
+    /// What `name` is imported as alone at `place`: by an import of its own
+    /// file, or else of its module.
+    pub(super) fn imported_alone(&self, place: Place, name: &str) -> Option<usize> {
+        self.files[place.file]
+            .imports
+            .named
             .get(name)
             .or_else(|| {
                 self.module_imports
                     .get(&place.module)
                     .and_then(|imports| imports.get(name))
             })
-            .or_else(|| file.starred.get(name))
             .copied()
     }
 

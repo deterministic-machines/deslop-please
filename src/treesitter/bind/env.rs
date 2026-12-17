@@ -804,8 +804,9 @@ impl Binder {
     }
 
     /// The extensions named `name` in scope at `place`, in the order Kotlin
-    /// looks for them: its module's own, then those of the module of what
-    /// its file imports, then those of each star import. Each comes with
+    /// looks for them: those of the module of what its file imports alone,
+    /// then its module's own, then those of the module of a member a star
+    /// import brings in, then those of each star import. Each comes with
     /// whether only the exported ones of it are visible.
     fn extension_levels(&self, place: Place, name: &str) -> Vec<(&[Extension], bool)> {
         let module = place.module;
@@ -815,13 +816,19 @@ impl Binder {
                 .and_then(|names| names.get(name))
                 .map(|candidates| (candidates.as_slice(), owner != module))
         };
-        let imported = self.imported(place, name).and_then(|imported| {
+        let of_import = |imported: usize| {
             declared_in(self.entries[imported].owner, &self.entries[imported].name)
-        });
+        };
+        let alone = self.imported_alone(place, name);
+        let starred = self
+            .imported(place, name)
+            .filter(|&imported| Some(imported) != alone);
         let globs = self.globs(place).filter_map(|glob| declared_in(glob, name));
-        declared_in(module, name)
+        alone
+            .and_then(of_import)
             .into_iter()
-            .chain(imported)
+            .chain(declared_in(module, name))
+            .chain(starred.and_then(of_import))
             .chain(globs)
             .collect()
     }

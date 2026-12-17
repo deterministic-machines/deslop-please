@@ -1622,4 +1622,66 @@ class Holder(val Queue: Box)
         );
         assert_eq!(references(&program, local, box_limit), 1);
     }
+
+    #[test]
+    fn an_extension_a_file_imports_wins_over_its_package_own_of_that_name() {
+        let temp = TempWorkspace::new("kotlin-imported-extension");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        for (path, text) in [
+            (
+                "p/Box.kt",
+                "package p\n\nclass Box\n\nfun Box.size(): Int = 1\n",
+            ),
+            (
+                "q/h/Size.kt",
+                "package q.h\n\nimport p.Box\n\nfun Box.size(): Int = 2\n",
+            ),
+            (
+                "p/Imports.kt",
+                "package p\n\nimport q.h.size\n\nfun imported(box: Box): Int = box.size()\n",
+            ),
+            (
+                "p/Own.kt",
+                "package p\n\nfun own(box: Box): Int = box.size()\n",
+            ),
+        ] {
+            write(root, &format!("src/main/kotlin/{path}"), text);
+        }
+        let program = build(root);
+        let declared_in = |path: &str| {
+            let at = program
+                .items
+                .iter()
+                .position(|item| {
+                    item.name == "size"
+                        && item.kind == ItemKind::Function
+                        && item.file.is_some_and(|file| {
+                            program.files[file.index()].path == format!("src/main/kotlin/{path}")
+                        })
+                })
+                .unwrap_or_else(|| panic!("no `size` in {path}"));
+            ItemId::new(at)
+        };
+        let package_size = declared_in("p/Box.kt");
+        let imported_size = declared_in("q/h/Size.kt");
+        let imported = item(&program, "imported", ItemKind::Function);
+        let own = item(&program, "own", ItemKind::Function);
+        assert_eq!(
+            (
+                references(&program, imported, imported_size),
+                references(&program, imported, package_size)
+            ),
+            (1, 0),
+            "the file's import comes before its package"
+        );
+        assert_eq!(
+            (
+                references(&program, own, package_size),
+                references(&program, own, imported_size)
+            ),
+            (1, 0),
+            "another file of the package does not see the import"
+        );
+    }
 }
