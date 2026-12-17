@@ -135,7 +135,7 @@ constant.
 | `type` | a field's or constant's type; a function's return type; the type an `impl` block is for; what a type alias stands for |
 | `params` | a function's parameters in order, each with a `name`, its written `type`, and a `default` node for a value a call can leave out. A receiver is first and has `receiver` set. `passing` gives how the parameter receives its value when known |
 | `instances` | how instances of a type are represented, using the values of a type's `sharing` |
-| `bounds` | the types its generic parameters, its bounds and its `where` clause name, and the supertypes a type is written to extend |
+| `bounds` | the types its generic parameters, its bounds and its `where` clause name, the supertypes a type is written to extend, and the exceptions a function is written to throw |
 | `annotations` | the attributes or decorators written on it, each a node |
 | `body` | what is written in it and in no def inside it, as a node |
 
@@ -180,8 +180,11 @@ constructor. The constructor has one spelling even when the type's
 A type's `sharing` describes what a copy of its value shares with the
 original. A `handle` carries access to storage, as a pointer or slice
 descriptor does. An `object` value holds a reference to an object with
-its own identity. A type that queries the type of an expression may have
-a `query` node holding that expression.
+its own identity. A `constant` is one of the values its type makes once,
+which every holder shares and none keeps. A def's `instances` of
+`constant` hold however a type that names the def is written. A type
+that queries the type of an expression may have a `query` node holding
+that expression.
 
 `form`, `sharing` and `query` are optional. A type with a name and no
 other information is valid. The name and symbol still follow the same
@@ -270,6 +273,11 @@ only holds its parts.
 - A macro is an `op` with its `!`, holding the arguments that parse as
   code. `vec!` builds a value and is an `other`. A method's turbofish
   holds the member and its types. A struct literal is a `new`.
+- A struct pattern borrows each field it names, `&mut` when written
+  `ref mut` and `&` otherwise, before what the field binds. The field is
+  one of the value the pattern takes apart when that value is a variable,
+  borrowed or dereferenced: `let Self { items, .. } = self` reads
+  `self.items`. Otherwise it is one of the type the pattern names.
 - An attribute holds its path, arguments or value as written. Conditional
   compilation leaves out inactive code. A trait's `impl` and its members
   carry the implemented type.
@@ -404,6 +412,10 @@ only holds its parts.
   workspace. What follows is a class there and its members:
   `import static a.Queue.LIMIT`, `import a.Queue.Inner`, and in Kotlin
   `import a.Channel.Factory.CONFLATED` through a named companion.
+  A file's imports are its own, not its module's, and a simple name is
+  read in the languages' order: what the file imports alone, then what
+  its module declares, then what its star imports bring in. A name the
+  file imports alone from outside the workspace names nothing of it.
 - An instance method and a constructor take `this` as an object receiver;
   a constructor is named `<init>` and is a `constructor`. A Kotlin
   property with a getter, or one an interface declares with no value, is a
@@ -414,6 +426,10 @@ only holds its parts.
   A context parameter, which no call writes, is a local of the body. A
   method marked `@Override` or `override` implements what its class
   extends and implements.
+- What a type extends and implements, and what a Java method's `throws`
+  names, are its bounds. A Kotlin superclass written with a constructor
+  call is named by the call, and its bound asks only for its type
+  arguments.
 - A member written without `this.` is a `field` of `local this`, or of the
   `name` of its class when it is static or the class is one around the
   code's own. A name the class does not declare is resolved by binding
@@ -431,7 +447,8 @@ only holds its parts.
   an assignment writes.
 - An array is an object of form `array`; a nullable Kotlin type has form
   `optional`. A class's instances and every type that is not a primitive
-  (`int`, Kotlin's `Int`) are objects.
+  (`int`, Kotlin's `Int`) are objects. An enum's instances and a Kotlin
+  `object` are constants.
 
 ## Encoding
 
@@ -584,7 +601,7 @@ resolve it.
   a thing is defined (`std::sync::poison::mutex::Mutex`); a syntax-only one
   knows how it is imported (`std::sync::Mutex`). The tables will need both.
 - **Patterns.** A pattern's parts are kept, but not which part of the value
-  each name takes.
+  each name takes, except the fields a Rust struct pattern names.
 - **Macros.** A syntax-only producer reads a macro's arguments as code when
   they parse as such; what does not parse is read as far as it does.
 - **Visibility.** `exported` is one bit. How far a def can be seen

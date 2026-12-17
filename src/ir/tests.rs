@@ -112,6 +112,16 @@ fn a_constructor_reads_back() {
 }
 
 #[test]
+fn every_sharing_reads_back_on_a_type_and_a_defs_instances() {
+    for sharing in [Sharing::Handle, Sharing::Object, Sharing::Constant] {
+        let mut workspace = run_queue();
+        workspace.defs[2].instances = Some(sharing);
+        workspace.defs[3].ty = Some(Type::new("Kind", 2).shared(sharing));
+        assert_eq!(read(&write(&workspace)), Ok(workspace), "{sharing:?}");
+    }
+}
+
+#[test]
 fn code_nested_deeper_than_json_readers_allow_reads_back() {
     let mut workspace = run_queue();
     let mut body = Node::new(Kind::Lit, 1);

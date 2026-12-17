@@ -220,7 +220,7 @@ impl<'s> Lowerer<'s> {
                 _ => {}
             }
         }
-        bounds.extend(supertypes.iter().cloned().map(unasked));
+        bounds.extend(supertypes.iter().cloned());
         let interface = matches!(
             node.kind(),
             "interface_declaration" | "annotation_type_declaration"
@@ -290,7 +290,11 @@ impl<'s> Lowerer<'s> {
         let def = &mut self.out.decls[index].def;
         def.annotations = annotations;
         def.bounds = bounds;
-        def.instances = Some(ir::Sharing::Object);
+        def.instances = Some(if node.kind() == "enum_declaration" {
+            ir::Sharing::Constant
+        } else {
+            ir::Sharing::Object
+        });
         def.body = Some(ir::Node::new(Kind::Block, line(node)).with(parts));
         Some(index)
     }
@@ -543,7 +547,8 @@ impl<'s> Lowerer<'s> {
             .then(|| node.child_by_field_name("type"))
             .flatten()
             .map(|ty| self.ty(ty));
-        let bounds = self.type_parameters(node);
+        let mut bounds = self.type_parameters(node);
+        bounds.extend(self.thrown(node));
         let mut params = if is_static { Vec::new() } else { vec![this()] };
         let saved = self.code.begin(is_static);
         if let Some(list) = node.child_by_field_name("parameters") {
@@ -619,6 +624,16 @@ impl<'s> Lowerer<'s> {
             });
         }
         params
+    }
+
+    /// The types a method's `throws` clause names.
+    fn thrown(&mut self, node: Node<'_>) -> Vec<ir::Type> {
+        children(node)
+            .into_iter()
+            .filter(|child| child.kind() == "throws")
+            .flat_map(children)
+            .map(|ty| self.ty(ty))
+            .collect()
     }
 
     /// The bounds of a declaration's type parameters.

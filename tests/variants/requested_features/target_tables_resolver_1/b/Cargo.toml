@@ -1,0 +1,10 @@
+[package]
+name = "b"
+version = "0.1.0"
+edition = "2024"
+
+[target.'cfg(windows)'.dependencies]
+a = { path = "../a", features = ["gate"] }
+
+[target.x86_64-unknown-linux-gnu.dependencies]
+a = { path = "../a", features = ["deep"] }

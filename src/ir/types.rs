@@ -57,6 +57,9 @@ pub enum Sharing {
     Handle,
     /// The value is a reference to an object with its own identity.
     Object,
+    /// The value is one of the constants its type makes once, which every
+    /// holder shares and none keeps, as a Java enum's.
+    Constant,
 }
 
 impl Sharing {
@@ -64,6 +67,7 @@ impl Sharing {
         match name {
             "handle" => Some(Sharing::Handle),
             "object" => Some(Sharing::Object),
+            "constant" => Some(Sharing::Constant),
             _ => None,
         }
     }
@@ -72,6 +76,7 @@ impl Sharing {
         match self {
             Sharing::Handle => "handle",
             Sharing::Object => "object",
+            Sharing::Constant => "constant",
         }
     }
 }

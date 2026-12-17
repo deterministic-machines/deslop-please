@@ -275,8 +275,9 @@ internal class Hidden(val tag: String)
         let hi = item(&program, "Queue::Inner::hi", ItemKind::Function);
         item(&program, "Queue::size", ItemKind::Function);
         assert_eq!(references(&program, go, hi), 1, "`Inner` is `Queue.Inner`");
-        assert!(
-            references(&program, queue, base) >= 1,
+        assert_eq!(
+            references(&program, queue, base),
+            1,
             "`: Base(1)` calls `Base`"
         );
         let tag = item(&program, "Hidden::tag", ItemKind::Field);
@@ -384,6 +385,205 @@ fun Store.second(): Int = kind("") + items.size
         let capacity = item(&program, "capacity", ItemKind::Function);
         let conflated = item(&program, "Channel::CONFLATED", ItemKind::Constant);
         assert_eq!(references(&program, capacity, conflated), 1);
+    }
+
+    #[test]
+    fn an_enum_constant_or_object_a_property_holds_is_read_not_leaked() {
+        let temp = TempWorkspace::new("kotlin-enum-field");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/q/Ev.kt",
+            r#"
+package q
+
+enum class Kind {
+    A,
+    B;
+
+    var hits = 0
+
+    fun next(): Kind = if (this == A) B else A
+
+    fun bump() {
+        hits++
+    }
+}
+
+object Registry {
+    val names = mutableListOf<String>()
+
+    fun add(name: String) {
+        names.add(name)
+    }
+}
+
+class Ev {
+    private var kind: Kind = Kind.A
+    private val registry: Registry = Registry
+    private var last: Kind = Kind.B
+    var state: Kind? = null
+    private var hits = 0
+
+    fun kind(): Kind = kind
+
+    fun registry(): Registry = registry
+
+    fun setLast(value: Kind) {
+        last = value
+    }
+
+    fun hit() {
+        hits++
+        if (kind == Kind.B) hits--
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/app/App.kt",
+            r#"
+package app
+
+import q.Ev
+import q.Kind
+
+class App {
+    fun use(e: Ev): Boolean {
+        val named = when (e.kind()) {
+            Kind.A -> true
+            Kind.B -> false
+        }
+        return named ||
+            e.kind() == Kind.A ||
+            e.kind().ordinal == 0 ||
+            e.kind().next() == Kind.B ||
+            e.state?.next() == Kind.A
+    }
+
+    fun change(e: Ev) {
+        e.setLast(Kind.A)
+    }
+
+    // What changes is the constant's or the object's own state, not Ev's.
+    fun count(e: Ev) {
+        e.kind().bump()
+        e.registry().add("x")
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        assert_eq!(
+            leaks,
+            ["x.q.Ev::last"],
+            "only writing an enum property leaks it, not calling the constant or the object it holds"
+        );
+    }
+
+    #[test]
+    fn a_simple_name_is_read_through_the_imports_of_its_own_file() {
+        let temp = TempWorkspace::new("kotlin-file-imports");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        for (path, text) in [
+            (
+                "p/h/Config.kt",
+                "package p.h\n\nobject Config { fun v() = 1 }\n",
+            ),
+            (
+                "p/i/Config.kt",
+                "package p.i\n\nobject Config { fun v() = 2 }\n",
+            ),
+            (
+                "p/k/Profile.kt",
+                "package p.k\n\nclass Profile { fun go() {} }\n",
+            ),
+            (
+                "p/g/Profile.kt",
+                "package p.g\n\nclass Profile { fun go() {} }\n",
+            ),
+            (
+                "p/g/H.kt",
+                "package p.g\n\nimport p.h.Config\n\nfun h() = Config.v()\n",
+            ),
+            (
+                "p/g/I.kt",
+                "package p.g\n\nimport p.i.Config\n\nfun i() = Config.v()\n",
+            ),
+            (
+                "p/g/Single.kt",
+                "package p.g\n\nimport p.k.Profile\n\nfun single() { Profile().go() }\n",
+            ),
+            (
+                "p/g/Star.kt",
+                "package p.g\n\nimport p.k.*\n\nfun star() { Profile().go() }\n",
+            ),
+            (
+                "p/g/Library.kt",
+                "package p.g\n\nimport com.lib.Profile\nimport p.k.*\n\nfun library() { Profile().go() }\n",
+            ),
+            (
+                "p/g/Aliased.kt",
+                "package p.g\n\nimport p.k.Profile as Remote\n\nfun aliased() { Remote().go() }\nfun unaliased() { Profile().go() }\n",
+            ),
+        ] {
+            write(root, &format!("src/main/kotlin/{path}"), text);
+        }
+        let program = build(root);
+        let declared_in = |path: &str, name: &str, kind: ItemKind| {
+            let at = program
+                .items
+                .iter()
+                .position(|item| {
+                    item.name == name
+                        && item.kind == kind
+                        && item.file.is_some_and(|file| {
+                            program.files[file.index()].path == format!("src/main/kotlin/{path}")
+                        })
+                })
+                .unwrap_or_else(|| panic!("no {kind:?} `{name}` in {path}"));
+            ItemId::new(at)
+        };
+        let h_v = declared_in("p/h/Config.kt", "Config::v", ItemKind::Function);
+        let i_v = declared_in("p/i/Config.kt", "Config::v", ItemKind::Function);
+        let k_go = declared_in("p/k/Profile.kt", "Profile::go", ItemKind::Function);
+        let g_go = declared_in("p/g/Profile.kt", "Profile::go", ItemKind::Function);
+        let h = item(&program, "h", ItemKind::Function);
+        let i = item(&program, "i", ItemKind::Function);
+        assert_eq!(
+            (references(&program, h, h_v), references(&program, h, i_v)),
+            (1, 0),
+            "another file of the package imports another Config"
+        );
+        assert_eq!(
+            (references(&program, i, i_v), references(&program, i, h_v)),
+            (1, 0)
+        );
+        for (holder, remote, local) in [
+            ("single", 1, 0),
+            ("star", 0, 1),
+            ("aliased", 1, 0),
+            ("unaliased", 0, 1),
+            ("library", 0, 0),
+        ] {
+            let holder_id = item(&program, holder, ItemKind::Function);
+            assert_eq!(
+                (
+                    references(&program, holder_id, k_go),
+                    references(&program, holder_id, g_go)
+                ),
+                (remote, local),
+                "an explicit import shadows the package's class, found in the workspace or not, and that class shadows a star import: {holder}"
+            );
+        }
     }
 
     #[test]
@@ -548,6 +748,55 @@ class SleepTest {
             "expected extension field leak for Store::items, got: {:?}",
             leaks.iter().map(|d| &d.message).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_type_uses_the_supertypes_it_names_without_a_call() {
+        let temp = TempWorkspace::new("kotlin-supertypes");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/k/a/Api.kt",
+            "package k.a\n\ninterface Api {\n    fun call()\n}\n\nopen class Base<T>(n: Int)\n\nclass Item\n",
+        );
+        write(
+            root,
+            "src/main/kotlin/k/b/Sub.kt",
+            r#"
+package k.b
+
+import k.a.Api
+import k.a.Base
+import k.a.Item
+
+class Sub : Api {
+    override fun call() {}
+}
+
+class Delegating : Api by Sub()
+
+class Called : Base<Item>(1)
+
+fun anonymous(): Any = object : Api {
+    override fun call() {}
+}
+"#,
+        );
+        let program = build(root);
+        let api = item(&program, "Api", ItemKind::Type);
+        let sub = item(&program, "Sub", ItemKind::Type);
+        let delegating = item(&program, "Delegating", ItemKind::Type);
+        assert_eq!(references(&program, sub, api), 1, "`: Api`");
+        assert_eq!(references(&program, delegating, api), 1, "`: Api by`");
+        assert_eq!(references(&program, delegating, sub), 1, "`by Sub()`");
+        let called = item(&program, "Called", ItemKind::Type);
+        let base = item(&program, "Base", ItemKind::Type);
+        let element = item(&program, "Item", ItemKind::Type);
+        assert_eq!(references(&program, called, base), 1, "`Base<Item>(1)`");
+        assert_eq!(references(&program, called, element), 1, "`<Item>`");
+        let anonymous = item(&program, "anonymous", ItemKind::Function);
+        assert_eq!(references(&program, anonymous, api), 1, "`object : Api`");
     }
 
     #[test]
