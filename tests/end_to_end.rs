@@ -1472,9 +1472,11 @@ void yield_only() { std::this_thread::sleep_for(std::chrono::milliseconds(0)); }
         root.join("app/sample_test.cpp"),
     )
     .unwrap();
+    // A clock passed on is a clock used, as in every other language.
     let keys = clock_keys();
-    assert_eq!(keys.len(), 3, "{keys:?}");
+    assert_eq!(keys.len(), 4, "{keys:?}");
     assert!(keys.iter().any(|key| key.ends_with("/sample")));
     assert!(keys.iter().any(|key| key.ends_with("/sample_in_lambda")));
+    assert!(keys.iter().any(|key| key.ends_with("/keep_callback")));
     assert!(keys.iter().any(|key| key.ends_with("/wait")));
 }

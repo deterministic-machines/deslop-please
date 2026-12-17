@@ -257,9 +257,6 @@ fn calls<'w>(code: &Code<'w>, place: &Place<'w>) -> Vec<Found<'w>> {
             let call_args = is_callee(node, above)
                 .then(|| above.last().and_then(|call| call.children.get(1..)))
                 .flatten();
-            if language == Language::Cpp && call_args.is_none() {
-                return;
-            }
             // `Instant.now(clock)` / `LocalDate.now(clock)` inject a `Clock`
             // rather than reading the system clock. Only 0-arg `now()` or
             // `now(ZoneId/ZoneOffset)` reads the real clock.

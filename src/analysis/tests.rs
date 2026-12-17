@@ -130,12 +130,12 @@ pub fn workspace(files: &[(&str, &str)]) -> ir::Workspace {
 }
 
 #[test]
-fn cpp_field_escape_ignores_unresolved_typescript_members() {
+fn an_unplaced_access_reaches_a_cpp_field_only_from_the_fields_own_package() {
     let workspace = workspace(&[
         ("package.json", r#"{"name":"mixed"}"#),
         (
             "app.ts",
-            "export function read(x: any) { return x.count + x.get_limit(); }",
+            "export function read(x: any) { return x.count + x.limit; }",
         ),
         (
             "queue.cpp",
