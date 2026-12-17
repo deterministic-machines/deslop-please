@@ -1029,6 +1029,30 @@ fn a_java_and_kotlin_build_is_one_workspace_whose_languages_use_each_other() {
 }
 
 #[test]
+fn an_import_of_a_class_several_builds_declare_takes_the_importing_build_or_none() {
+    // `backend` and `frontend` each declare `com.example.service.Application`.
+    // `frontend` writes its own; `tools` declares none, so its import could
+    // mean either, and binds to nothing rather than to a guess.
+    let workspace = workspace("jvm_builds", None, "jvm_builds");
+    let result = run(&workspace, &[]);
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(
+        result.stdout.contains(
+            "    frontend.com.example.service.Application\n\
+             \x20     items ◀━━━ 1  frontend.com.example.engine\n"
+        ),
+        "{}",
+        result.stdout
+    );
+    assert!(!result.stdout.contains("backend"), "{}", result.stdout);
+    assert!(!result.stdout.contains("Cli.java"), "{}", result.stdout);
+    assert_eq!(
+        keys(&workspace),
+        ["field-leak frontend.com.example.service.Application::items"]
+    );
+}
+
+#[test]
 fn an_expression_nested_thousands_deep_is_read_to_its_end() {
     let workspace = workspace("jvm", None, "jvm_deep");
     // A thread's own stack ends about a thousand levels down.
