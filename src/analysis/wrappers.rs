@@ -1,7 +1,10 @@
 //! Forwarders call a workspace function with their parameters or receiver.
 //! Accessors hand out or store fields of their type. Their signatures say
 //! which field types can cross the boundary and whether the values are lent
-//! or copied. Methods written for a trait or interface are skipped.
+//! or copied. A method written for a trait or interface is never a
+//! forwarder, but it can be an accessor: only a call that resolves to that
+//! impl reaches it, and the fields it hands out are its type's whichever
+//! impl it is written in.
 //!
 //! Chains of forwarders are kept acyclic.
 
@@ -17,7 +20,6 @@ pub(super) fn find(program: &Program, code: &Code<'_>) -> HashMap<ItemId, Wrappe
     let bodies: Vec<(ItemId, Body<'_>)> = (0..program.items.len())
         .map(ItemId::new)
         .filter(|&item| program.items[item.index()].kind == ItemKind::Function)
-        .filter(|&item| !program.items[item.index()].trait_impl)
         .map(|item| {
             let language = language(program, item);
             (item, lang::body(language, code.index.def(item)))
@@ -25,6 +27,9 @@ pub(super) fn find(program: &Program, code: &Code<'_>) -> HashMap<ItemId, Wrappe
         .collect();
     let mut wrappers = HashMap::new();
     for (item, body) in &bodies {
+        if program.items[item.index()].trait_impl {
+            continue;
+        }
         if let Some(wrapper) = forwarder(program, code, *item, body, &wrappers) {
             wrappers.insert(*item, wrapper);
         }
@@ -184,18 +189,7 @@ fn accessor(program: &Program, code: &Code<'_>, item: ItemId, body: &Body<'_>) -
 
 /// Whether copying a value still shares what it holds.
 fn shares(code: &Code<'_>, types: &Types, ty: &Type, shape: Option<&Shape>) -> bool {
-    let mut inner = ty;
-    while (inner.form == Some(Form::Optional)
-        || (inner.symbol.is_none() && inner.name == "Optional" && inner.args.len() == 1))
-        && let Some(arg) = inner.args.first()
-    {
-        inner = arg;
-    }
-    let instances = code
-        .index
-        .item(inner.symbol.as_deref())
-        .and_then(|item| code.index.def(item).instances);
-    lang::is_reference_field(ty, shape, instances, types)
+    lang::is_reference_field(ty, shape, code.instances(ty), types)
 }
 
 /// Whether the signature writes the field type or what it hands out.

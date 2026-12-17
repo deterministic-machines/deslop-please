@@ -5,16 +5,17 @@
 //! part. Then each of its fields that an outsider writes, borrows, indexes or
 //! calls a method on, directly or through a getter or setter, is known
 //! outside it. Reading a value is no leak, with or without a getter: a copy
-//! of a field, or a borrow of plain data. Whoever reads a value depends on
-//! what it is, not on how the struct keeps it. Neither is calling a method
-//! that passes the call on to a field, whose callers never see the field.
-//! Its insiders are its own definition and methods, wherever their `impl`
-//! blocks are, and the things in its tangle. Go has no constructors, so a
-//! function of its package that returns a new value of it is one: where it
-//! fills that value, through a local it made the value in and returns, it is
-//! an insider too. Fields that syntax-only analysis cannot prove are kept
-//! inside their type (`may_escape`) do not count as kept, though they can
-//! still be reported as leaks when another field is kept.
+//! of a field, a borrow of plain data, or a call on an enum's constant, which
+//! no field keeps. Whoever reads a value depends on what it is, not on how
+//! the struct keeps it. Neither is calling a method that passes the call on
+//! to a field, whose callers never see the field. Its insiders are its own
+//! definition and methods, wherever their `impl` blocks are, and the things
+//! in its tangle. Go has no constructors, so a function of its package that
+//! returns a new value of it is one: where it fills that value, through a
+//! local it made the value in and returns, it is an insider too. Fields that
+//! syntax-only analysis cannot prove are kept inside their type
+//! (`may_escape`) do not count as kept, though they can still be reported as
+//! leaks when another field is kept.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 

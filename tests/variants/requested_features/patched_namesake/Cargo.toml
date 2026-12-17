@@ -1,0 +1,6 @@
+[workspace]
+members = ["a", "b"]
+resolver = "3"
+
+[patch.crates-io]
+a = { path = "a" }
