@@ -930,114 +930,6 @@ fun onMob(mob: Mob) = mob.only()
     }
 
     #[test]
-    fn a_call_names_the_overload_that_takes_as_many_arguments() {
-        let temp = TempWorkspace::new("kotlin-overloads");
-        let root = temp.path();
-        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
-        write(
-            root,
-            "src/main/kotlin/p/a/Key.kt",
-            r#"
-package p.a
-
-class Key {
-    fun near(): Int = 0
-    fun near(dx: Int, dz: Int = 0): Int = dx + dz
-    fun near(name: String, flag: Boolean, step: Int, vararg more: Int): Int = step
-    fun each(action: (Int) -> Unit) {}
-    fun each(from: Int, action: (Int) -> Unit) {}
-    fun mark(x: Int, y: Int = 0) {}
-    fun mark(name: String) {}
-}
-
-fun make(x: Int): Key = Key()
-fun make(x: Int, z: Int): Key = Key()
-
-fun Key.shift(dx: Int): Int = dx
-fun Key.shift(dx: Int, dz: Int): Int = dx + dz
-"#,
-        );
-        write(
-            root,
-            "src/main/kotlin/p/b/User.kt",
-            r#"
-package p.b
-
-import p.a.make
-import p.a.shift
-
-class User {
-    fun use() {
-        val key = make(1)
-        make(1, 2)
-        key.near()
-        key.near(1)
-        key.near(1, 2)
-        key.near("a", true, 1)
-        key.near("a", true, 1, 2, 3)
-        key.each { }
-        key.each(1) { }
-        key.shift(1)
-        key.shift(1, 2)
-        key.mark(1, 2)
-        key.mark("a")
-        val near = key::near
-    }
-}
-"#,
-        );
-        let program = build(root);
-        let overloads = |name: &str| -> Vec<ItemId> {
-            (0..program.items.len())
-                .map(ItemId::new)
-                .filter(|&id| {
-                    let item = &program.items[id.index()];
-                    item.name == name && item.kind == ItemKind::Function
-                })
-                .collect()
-        };
-        let (make, near, each, shift, mark) = (
-            overloads("make"),
-            overloads("Key::near"),
-            overloads("Key::each"),
-            overloads("shift"),
-            overloads("Key::mark"),
-        );
-        let used = item(&program, "User::use", ItemKind::Function);
-        let named: Vec<(u32, ItemId)> = program
-            .references
-            .iter()
-            .filter(|reference| {
-                reference.holder == Some(used)
-                    && [&make, &near, &each, &shift, &mark]
-                        .iter()
-                        .any(|group| group.contains(&reference.item))
-            })
-            .map(|reference| (reference.line, reference.item))
-            .collect();
-        assert_eq!(
-            named,
-            [
-                (9, make[0]),
-                (10, make[1]),
-                (11, near[0]),
-                (12, near[1]),
-                (13, near[1]),
-                (14, near[2]),
-                (15, near[2]),
-                (16, each[0]),
-                (17, each[1]),
-                (18, shift[0]),
-                (19, shift[1]),
-                (20, mark[0]),
-            ],
-            "a default may be left out, a `vararg` takes any number and a \
-             trailing lambda is an argument; `mark(\"a\")` could be either \
-             `mark` by count, and `key::near` any `near`, so they name none"
-        );
-    }
-
-    #[test]
     fn extensions_respect_receiver_types_and_inheritance_chaining_and_ir_validates() {
         let temp = TempWorkspace::new("kotlin-regressions");
         let root = temp.path();
@@ -1654,6 +1546,147 @@ fun shout(q: Queue): String = q.label.uppercase()
             "a method of a `String` only reads it: {leaks:?}"
         );
     }
+
+    #[test]
+    fn a_star_import_gives_the_clock_a_test_calls() {
+        let temp = TempWorkspace::new("kotlin-star-clock");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/test/kotlin/p/a/WaitTest.kt",
+            r#"
+package p.a
+
+import kotlinx.coroutines.*
+
+class WaitTest {
+    fun waits() {
+        runBlocking { delay(100) }
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/kotlin/p/b/NowTest.kt",
+            r#"
+package p.b
+
+import java.time.*
+import java.util.*
+
+class NowTest {
+    fun waits() {
+        Instant.now()
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/p/c/Ticks.kt",
+            "package p.c\n\nfun measureTimeMillis(block: () -> Unit): Long = 0\n",
+        );
+        write(
+            root,
+            "src/test/kotlin/p/c/TicksTest.kt",
+            r#"
+package p.c
+
+import kotlin.system.*
+
+class TicksTest {
+    fun waits(block: () -> Unit) {
+        measureTimeMillis { block() }
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/kotlin/p/d/VirtualTest.kt",
+            r#"
+package p.d
+
+import kotlinx.coroutines.*
+import kotlinx.coroutines.test.runTest
+
+class VirtualTest {
+    fun waits() = runTest { delay(100) }
+}
+"#,
+        );
+        let program = build(root);
+        let calls: Vec<&str> = program.clock_uses.iter().map(|c| c.call).collect();
+        assert_eq!(
+            calls,
+            ["kotlinx.coroutines.delay", "java.time.Instant.now"],
+            "the workspace's `measureTimeMillis` wins over `kotlin.system.*`, \
+             and `runTest` fakes the clock"
+        );
+    }
+
+    #[test]
+    fn a_name_no_star_import_of_its_package_gives_is_no_clock() {
+        let temp = TempWorkspace::new("kotlin-star-other-clock");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/test/kotlin/p/a/InheritTest.kt",
+            r#"
+package p.a
+
+import org.example.base.*
+
+class InheritTest : BaseTest() {
+    fun waits() {
+        delay(100)
+        measureTimeMillis { }
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/kotlin/p/b/LocalTest.kt",
+            r#"
+package p.b
+
+import kotlinx.coroutines.*
+
+class LocalTest {
+    fun waits(delay: (Long) -> Unit) {
+        delay(100)
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/kotlin/p/c/TwoStarTest.kt",
+            r#"
+package p.c
+
+import kotlinx.coroutines.*
+import org.other.timing.*
+
+class TwoStarTest {
+    fun waits() {
+        delay("x")
+    }
+}
+"#,
+        );
+        let program = build(root);
+        assert!(
+            program.clock_uses.is_empty(),
+            "a `delay` of a base class, of a parameter or of either of two star \
+             imports is not kotlinx.coroutines'"
+        );
+    }
+
     #[test]
     fn a_name_written_with_its_package_names_the_declaration() {
         let temp = TempWorkspace::new("kotlin-qualified");
@@ -1790,6 +1823,114 @@ class Holder(val Queue: Box)
             ),
             (1, 0),
             "another file of the package does not see the import"
+        );
+    }
+
+    #[test]
+    fn a_call_names_the_overload_that_takes_as_many_arguments() {
+        let temp = TempWorkspace::new("kotlin-overloads");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/p/a/Key.kt",
+            r#"
+package p.a
+
+class Key {
+    fun near(): Int = 0
+    fun near(dx: Int, dz: Int = 0): Int = dx + dz
+    fun near(name: String, flag: Boolean, step: Int, vararg more: Int): Int = step
+    fun each(action: (Int) -> Unit) {}
+    fun each(from: Int, action: (Int) -> Unit) {}
+    fun mark(x: Int, y: Int = 0) {}
+    fun mark(name: String) {}
+}
+
+fun make(x: Int): Key = Key()
+fun make(x: Int, z: Int): Key = Key()
+
+fun Key.shift(dx: Int): Int = dx
+fun Key.shift(dx: Int, dz: Int): Int = dx + dz
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/p/b/User.kt",
+            r#"
+package p.b
+
+import p.a.make
+import p.a.shift
+
+class User {
+    fun use() {
+        val key = make(1)
+        make(1, 2)
+        key.near()
+        key.near(1)
+        key.near(1, 2)
+        key.near("a", true, 1)
+        key.near("a", true, 1, 2, 3)
+        key.each { }
+        key.each(1) { }
+        key.shift(1)
+        key.shift(1, 2)
+        key.mark(1, 2)
+        key.mark("a")
+        val near = key::near
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let overloads = |name: &str| -> Vec<ItemId> {
+            (0..program.items.len())
+                .map(ItemId::new)
+                .filter(|&id| {
+                    let item = &program.items[id.index()];
+                    item.name == name && item.kind == ItemKind::Function
+                })
+                .collect()
+        };
+        let (make, near, each, shift, mark) = (
+            overloads("make"),
+            overloads("Key::near"),
+            overloads("Key::each"),
+            overloads("shift"),
+            overloads("Key::mark"),
+        );
+        let used = item(&program, "User::use", ItemKind::Function);
+        let named: Vec<(u32, ItemId)> = program
+            .references
+            .iter()
+            .filter(|reference| {
+                reference.holder == Some(used)
+                    && [&make, &near, &each, &shift, &mark]
+                        .iter()
+                        .any(|group| group.contains(&reference.item))
+            })
+            .map(|reference| (reference.line, reference.item))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (9, make[0]),
+                (10, make[1]),
+                (11, near[0]),
+                (12, near[1]),
+                (13, near[1]),
+                (14, near[2]),
+                (15, near[2]),
+                (16, each[0]),
+                (17, each[1]),
+                (18, shift[0]),
+                (19, shift[1]),
+                (20, mark[0]),
+            ],
+            "a default may be left out, a `vararg` takes any number and a \
+             trailing lambda is an argument; `mark(\"a\")` could be either \
+             `mark` by count, and `key::near` any `near`, so they name none"
         );
     }
 

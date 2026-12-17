@@ -21,6 +21,8 @@ pub(super) struct Place<'w> {
     pub test: bool,
     /// A benchmark's, which times what it runs as its work.
     pub bench: bool,
+    /// The globs of its file: what gives the file every name it holds.
+    pub globs: &'w [String],
     pub language: Option<Language>,
     /// Every type written in its signature, each type inside another too.
     pub types: Vec<&'w Type>,
@@ -59,6 +61,7 @@ impl<'w> Code<'w> {
                 file: Some(FileId::new(at)),
                 test: entry.test || tree.is_test(entry.module),
                 bench: file.bench,
+                globs: &file.globs,
                 language: tree.node(entry.module).language,
                 types: Vec::new(),
                 nodes: vec![body],
@@ -91,6 +94,7 @@ impl<'w> Code<'w> {
                 || (language == Some(Language::Go)
                     && holder.is_some()
                     && item.name.starts_with("Benchmark"));
+            let globs = file_entry.map_or(&[][..], |(_, file)| file.globs.as_slice());
             let test =
                 def.test || file_entry.is_some_and(|(file, _)| file.test) || tree.is_test(from);
             // A Python decorator runs where its def is written: its code is
@@ -104,6 +108,7 @@ impl<'w> Code<'w> {
                     file,
                     test,
                     bench,
+                    globs,
                     language,
                     types: Vec::new(),
                     nodes: def.annotations.iter().collect(),
@@ -118,6 +123,7 @@ impl<'w> Code<'w> {
                 file,
                 test,
                 bench,
+                globs,
                 language,
                 types,
                 nodes: annotations.chain(defaults).chain(&def.body).collect(),
