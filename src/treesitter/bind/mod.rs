@@ -82,6 +82,8 @@ struct FileCtx {
     bench: bool,
     /// Its place among the layout's files.
     discovered: Option<usize>,
+    /// The root file of the Rust crate it is part of.
+    crate_root: Option<String>,
     scopes: HashMap<Scope, NodeId>,
     /// The entry of each of its declarations.
     decls: Vec<usize>,
@@ -94,6 +96,15 @@ struct FileCtx {
 enum Target {
     Module(NodeId),
     Entry(usize),
+}
+
+/// What one crate declares and imports in one of its modules.
+#[derive(Default)]
+struct CrateScope {
+    decls: HashMap<String, usize>,
+    items: HashMap<String, usize>,
+    namespaces: HashMap<String, NodeId>,
+    globs: Vec<NodeId>,
 }
 
 struct Binder {
@@ -118,6 +129,10 @@ struct Binder {
     module_namespaces: HashMap<NodeId, HashMap<String, NodeId>>,
     /// Modules whose exports a glob import puts in a module's scope.
     module_globs: HashMap<NodeId, Vec<NodeId>>,
+    /// The declarations and imports of each Rust module, by the root file of
+    /// the crate that writes them: a package's crate roots share its node but
+    /// not their names.
+    crate_scopes: HashMap<NodeId, HashMap<String, CrateScope>>,
     type_fields: HashMap<usize, HashMap<String, usize>>,
     type_variants: HashMap<usize, HashMap<String, usize>>,
     /// Methods and associated items of a type, by name.
@@ -168,6 +183,7 @@ impl Binder {
             module_imports: HashMap::new(),
             module_namespaces: HashMap::new(),
             module_globs: HashMap::new(),
+            crate_scopes: HashMap::new(),
             type_fields: HashMap::new(),
             type_variants: HashMap::new(),
             type_methods: HashMap::new(),
@@ -225,12 +241,14 @@ impl Binder {
             let mut scopes = HashMap::new();
             scopes.insert(Scope::File, module);
             self.add_inline_modules(file, module, &mut scopes);
+            let crate_root = self.layout.crate_roots.get(&file.path).cloned();
             self.files.push(FileCtx {
                 module,
                 language: file.language,
                 test,
                 bench: self.layout.benchmarks.contains(&file.path),
                 discovered: found,
+                crate_root,
                 scopes,
                 decls: Vec::new(),
                 imports: FileImports::default(),
@@ -377,6 +395,11 @@ impl Binder {
                     .entry(owner)
                     .or_default()
                     .insert(decl.name.clone(), entry);
+                if let Some(root) = self.files[index].crate_root.clone() {
+                    self.crate_scope_mut(owner, root)
+                        .decls
+                        .insert(decl.name.clone(), entry);
+                }
                 if decl.def.exported {
                     self.local_exports
                         .entry(owner)
@@ -416,6 +439,12 @@ impl Binder {
             }
         }
         self.module_exports = self.local_exports.clone();
+    }
+
+    /// What the crate `root` declares and imports in `module`.
+    fn crate_scope_mut(&mut self, module: NodeId, root: String) -> &mut CrateScope {
+        let scopes = self.crate_scopes.entry(module).or_default();
+        scopes.entry(root).or_default()
     }
 
     /// The written form of a declared type, in file `file`'s language.

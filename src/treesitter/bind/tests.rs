@@ -881,6 +881,106 @@ fn child_module_imports_private_ancestor_types() {
 }
 
 #[test]
+fn a_path_through_a_shared_package_node_sees_only_its_own_crates_imports() {
+    // `src/lib.rs` and `src/main.rs` are two crates on one node, and each
+    // imports a different `Store` under the same name.
+    let program = rust(&[
+        (
+            "src/lib.rs",
+            "pub mod first;\npub mod make;\npub mod second;\nuse crate::first::Store;\n",
+        ),
+        ("src/first.rs", "pub struct Store;\n"),
+        ("src/second.rs", "pub struct Store;\n"),
+        ("src/make.rs", "pub fn take(_s: crate::Store) {}\n"),
+        (
+            "src/main.rs",
+            "use p::second::Store;\nmod cli;\nfn main() {}\n",
+        ),
+        ("src/cli.rs", "pub fn run(_s: crate::Store) {}\n"),
+    ]);
+    let store_of = |path: &str| -> Vec<&str> {
+        written_in(&program, path)
+            .iter()
+            .filter_map(|reference| program.items[reference.item.index()].file)
+            .map(|file| program.files[file.index()].path.as_str())
+            .collect()
+    };
+    assert_eq!(store_of("src/make.rs"), ["src/first.rs"]);
+    assert_eq!(store_of("src/cli.rs"), ["src/second.rs"]);
+}
+
+#[test]
+fn a_crate_root_and_a_test_naming_the_library_each_see_their_own_crates_names() {
+    let program = rust(&[
+        (
+            "src/lib.rs",
+            "pub mod first;\npub mod second;\nuse crate::first::Store;\n\
+             pub fn take(_a: crate::Store, _b: Store) {}\n",
+        ),
+        ("src/first.rs", "pub struct Store;\n"),
+        ("src/second.rs", "pub struct Store;\n"),
+        (
+            "src/main.rs",
+            "use p::second::Store;\nfn run(_a: crate::Store, _b: Store) {}\nfn main() {}\n",
+        ),
+        ("tests/it.rs", "fn check(_s: p::second::Store) {}\n"),
+    ]);
+    let store_of = |path: &str| -> Vec<&str> {
+        written_in(&program, path)
+            .iter()
+            .filter_map(|reference| program.items[reference.item.index()].file)
+            .map(|file| program.files[file.index()].path.as_str())
+            .collect()
+    };
+    assert_eq!(store_of("src/lib.rs"), ["src/first.rs", "src/first.rs"]);
+    assert_eq!(store_of("src/main.rs"), ["src/second.rs", "src/second.rs"]);
+    assert_eq!(store_of("tests/it.rs"), ["src/second.rs"]);
+}
+
+#[test]
+fn another_crate_roots_declaration_does_not_hide_a_module_of_the_library() {
+    // The bench's `fn server` lands on the package node beside the library's
+    // `mod server`, and the bench's own `use p::server` is not the library's.
+    let program = rust(&[
+        ("src/lib.rs", "pub mod client;\npub mod server;\n"),
+        ("src/server.rs", "pub struct Peer;\n"),
+        ("src/client.rs", "pub fn take(_p: crate::server::Peer) {}\n"),
+        (
+            "benches/main.rs",
+            "use p::server;\nfn server() {}\nfn main() {\n    server();\n}\n",
+        ),
+    ]);
+    let items: Vec<ItemId> = written_in(&program, "src/client.rs")
+        .iter()
+        .map(|reference| reference.item)
+        .collect();
+    assert_eq!(items, [item(&program, "Peer")]);
+}
+
+#[test]
+fn a_crate_sees_its_own_declaration_on_a_shared_node_under_another_roots_of_the_same_name() {
+    // The library's private `fn dump_err` and the integration test's share
+    // the package node and the name.
+    let program = rust(&[
+        ("src/lib.rs", "mod generic;\nfn dump_err() {}\n"),
+        (
+            "src/generic.rs",
+            "pub fn run() {\n    super::dump_err();\n}\n",
+        ),
+        (
+            "tests/it.rs",
+            "fn dump_err() {}\n#[test]\nfn runs() {\n    dump_err();\n}\n",
+        ),
+    ]);
+    let files: Vec<&str> = written_in(&program, "src/generic.rs")
+        .iter()
+        .filter_map(|reference| program.items[reference.item.index()].file)
+        .map(|file| program.files[file.index()].path.as_str())
+        .collect();
+    assert_eq!(files, ["src/lib.rs"]);
+}
+
+#[test]
 fn transparent_methods_preserve_the_peeled_receiver_type() {
     let program = rust(&[(
         "src/lib.rs",
