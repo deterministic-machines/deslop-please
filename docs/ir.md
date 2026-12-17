@@ -428,6 +428,12 @@ only holds its parts.
 - An array is an object of form `array`; a nullable Kotlin type has form
   `optional`. A class's instances and every type that is not a primitive
   (`int`, Kotlin's `Int`) are objects.
+- A Kotlin property with no type written has the type its value says: a
+  literal's, what a call of a capitalized name or a collection builder of
+  the standard library makes, or what a Kotlin function of the workspace is
+  written to return, when the function is not overloaded and its type names
+  no type parameter. A returned type names nothing, as the property's file
+  does not write it. A value after `by` is a delegate and gives no type.
 
 ## Encoding
 

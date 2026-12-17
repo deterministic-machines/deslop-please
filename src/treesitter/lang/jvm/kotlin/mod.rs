@@ -668,6 +668,107 @@ class Holder {
     }
 
     #[test]
+    fn an_untyped_property_takes_no_type_its_call_may_not_return() {
+        let temp = TempWorkspace::new("kotlin-uninferred");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/java/k/Text.java",
+            "package k;\n\npublic class Text {\n    public static String line(String s) { return s; }\n}\n",
+        );
+        write(
+            root,
+            "src/main/kotlin/k/Lib.kt",
+            r#"
+package k
+
+import kotlin.properties.ReadOnlyProperty
+
+fun <T> first(xs: List<T>): T = xs[0]
+fun <T> wrap(x: T): MutableList<T> = mutableListOf(x)
+fun over(): String = ""
+fun over(x: Int): MutableList<Int> = mutableListOf(x)
+fun delegate(): ReadOnlyProperty<Any?, String> = ReadOnlyProperty { _, _ -> "" }
+fun Button(): Int = 1
+fun Widget(): Widget = Widget()
+fun <T> Gadget(): T = TODO()
+
+class Widget
+class Box<T>(val v: T) {
+    fun get(): T = v
+    fun all(): MutableList<T> = mutableListOf(v)
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/k/Holder.kt",
+            r#"
+package k
+
+class Holder {
+    private val box = Box(1)
+    private val generic = first(listOf("x"))
+    private val genericList = wrap(1)
+    private val member = box.get()
+    private val memberList = box.all()
+    private val overloaded = over()
+    private val delegated by delegate()
+    private val java = Text.line("x")
+    private val chosen = if (box.v > 0) "a" else "b"
+    private val lambda = { 1 }
+    private val button = Button()
+    private val widget = Widget()
+    private val gadget = Gadget<String>()
+}
+"#,
+        );
+        let workspace = crate::treesitter::ir(
+            root,
+            &Configuration::default(),
+            &[Language::Java, Language::Kotlin],
+        )
+        .expect("ir builds");
+        let problems = crate::ir::validate(&workspace);
+        assert!(problems.is_empty(), "invalid IR: {problems:?}");
+        let ty = |name: &str| {
+            let name = format!("Holder::{name}");
+            let def = workspace
+                .defs
+                .iter()
+                .find(|def| def.name == name)
+                .unwrap_or_else(|| panic!("no def `{name}`"));
+            def.ty
+                .as_ref()
+                .map(|ty| (ty.name.clone(), ty.symbol.clone()))
+        };
+        for name in [
+            "generic",
+            "genericList",
+            "member",
+            "memberList",
+            "overloaded",
+            "delegated",
+            "java",
+            "chosen",
+            "lambda",
+            "gadget",
+        ] {
+            assert_eq!(ty(name), None, "{name} may hold another type");
+        }
+        assert_eq!(
+            ty("button"),
+            Some(("Int".to_owned(), None)),
+            "a capitalized function gives what it returns, not itself"
+        );
+        assert_eq!(
+            ty("widget").map(|(name, _)| name).as_deref(),
+            Some("Widget")
+        );
+    }
+
+    #[test]
     fn an_untyped_property_is_read_by_its_value_in_field_leak() {
         let temp = TempWorkspace::new("kotlin-inferred-leak");
         let root = temp.path();
