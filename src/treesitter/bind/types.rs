@@ -14,7 +14,8 @@ use crate::treesitter::lowered::Lowered;
 use super::Binder;
 
 /// A declared type as its language writes it: the path of what it names,
-/// and what that is applied to.
+/// and what that is applied to. A slice or an array is `[]` applied to its
+/// element in every language, a path no declared type can have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Written {
     pub path: Vec<String>,
@@ -71,14 +72,14 @@ const JVM_HOLDERS: [&str; 9] = [
     "Optional", "List", "Set", "Map", "HashMap", "Iterable", "Sequence", "Array", "Result",
 ];
 
-/// A Java or Kotlin type: an array as `Array`, a nullable type or a
+/// A Java or Kotlin type: an array as `[]`, a nullable type or a
 /// wildcard as what it may hold, and a collection of one type as a `List`.
 /// A function type gives lookup no declaration to start from.
 fn jvm_written(ty: &ir::Type) -> Option<Written> {
     let first = || ty.args.first().and_then(jvm_written);
     match ty.name.as_str() {
         "?" | "|" | "&" => first(),
-        "[]" => Some(Written::named(vec!["Array".to_owned()], vec![first()?])),
+        "[]" => Some(Written::named(vec!["[]".to_owned()], vec![first()?])),
         "fn" | "*" | "" => None,
         name if name.contains(['(', ')', '<', '>', '[', ' ']) => None,
         name => {
@@ -101,8 +102,8 @@ fn jvm_written(ty: &ir::Type) -> Option<Written> {
 }
 
 /// A TypeScript type's name for member lookup. Use the first type when
-/// syntax supplies several possibilities and normalize array shorthand to
-/// `Array<T>`. Structural types give lookup no declaration to start from.
+/// syntax supplies several possibilities and write array shorthand as
+/// `[]`. Structural types give lookup no declaration to start from.
 fn typescript_written(ty: &ir::Type) -> Option<Written> {
     let first = || ty.args.first().and_then(typescript_written);
     match ty.name.as_str() {
@@ -113,9 +114,7 @@ fn typescript_written(ty: &ir::Type) -> Option<Written> {
             .first()
             .filter(|arg| !arg.name.contains('.') && arg.args.is_empty())
             .and_then(typescript_written),
-        "[]" if ty.args.len() == 1 => {
-            Some(Written::named(vec!["Array".to_owned()], vec![first()?]))
-        }
+        "[]" if ty.args.len() == 1 => Some(Written::named(vec!["[]".to_owned()], vec![first()?])),
         "[]" => first(),
         "()" | "fn" | "new" | "{}" | "?:" | "infer" | "is" | "asserts" | "<>" | "=>" | "" => None,
         name if name.contains(['`', '{', '(', '<', '[', ' ']) => None,
@@ -150,16 +149,13 @@ fn python_written(ty: &ir::Type) -> Option<Written> {
 }
 
 /// A Swift type, with optionals, `some`/`any` and compositions seen through,
-/// and array/dictionary shorthand normalized to `Array<T>` and `Dictionary<K, V>`.
+/// array shorthand written as `[]` and dictionary shorthand as `Dictionary<K, V>`.
 fn swift_written(ty: &ir::Type) -> Option<Written> {
     let mut args = ty.args.iter();
     let named = |name: &str, args: Vec<Written>| Some(Written::named(vec![name.to_owned()], args));
     match ty.name.as_str() {
         "?" | "some" | "any" | "&" | "Type" => swift_written(args.next()?),
-        "[]" => named(
-            "Array",
-            args.next().and_then(swift_written).into_iter().collect(),
-        ),
+        "[]" => named("[]", vec![swift_written(args.next()?)?]),
         "[:]" => named("Dictionary", args.filter_map(swift_written).collect()),
         "()" => Some(Written::named(
             Vec::new(),
@@ -175,7 +171,7 @@ fn swift_written(ty: &ir::Type) -> Option<Written> {
 }
 
 /// A Go type, with pointers, variadic parameters and constraints seen
-/// through, and slices, arrays, maps and channels named `slice`, `array`,
+/// through, slices and arrays written as `[]`, and maps and channels named
 /// `Map` and `chan`. A function's several results are the first that is not
 /// an `error`.
 fn go_written(ty: &ir::Type) -> Option<Written> {
@@ -183,10 +179,7 @@ fn go_written(ty: &ir::Type) -> Option<Written> {
     let named = |name: &str, args: Vec<Written>| Some(Written::named(vec![name.to_owned()], args));
     match ty.name.as_str() {
         "*" | "..." | "~" | "|" => go_written(args.next()?),
-        "[]" => named(
-            "slice",
-            args.next().and_then(go_written).into_iter().collect(),
-        ),
+        "[]" => named("[]", vec![go_written(args.next()?)?]),
         "map" => named(
             "Map",
             vec![go_written(args.next()?)?, go_written(args.next()?)?],
@@ -199,10 +192,7 @@ fn go_written(ty: &ir::Type) -> Option<Written> {
             go_written(arg).filter(|found| found.path.last().map(String::as_str) != Some("error"))
         }),
         "fn" | "struct" | "interface" => None,
-        name if name.starts_with('[') => named(
-            "array",
-            args.next().and_then(go_written).into_iter().collect(),
-        ),
+        name if name.starts_with('[') => named("[]", vec![go_written(args.next()?)?]),
         "" => None,
         name => Some(Written::named(
             name.split('.').map(str::to_owned).collect(),
@@ -270,7 +260,7 @@ fn element(ty: &Type) -> Option<Written> {
 }
 
 /// What holds a value and is seen through to reach it.
-const HOLDERS: [&str; 43] = [
+const HOLDERS: [&str; 42] = [
     "[]",
     "Optional",
     "List",
@@ -282,7 +272,6 @@ const HOLDERS: [&str; 43] = [
     "list",
     "dict",
     "set",
-    "slice",
     "Option",
     "Result",
     "Box",
@@ -581,7 +570,7 @@ impl Binder {
     }
 
     /// Resolve `ty` directly without peeling holder wrappers (`Option<T>`,
-    /// `Array<T>`), used for `impl` / `extension` targets so `extension [Item]`
+    /// `[T]`), used for `impl` / `extension` targets so `extension [Item]`
     /// does not attach to `Item`. An alias that holds a type is not followed
     /// either: `impl Sum for Qs` with `type Qs = [Q]` is not written for `Q`.
     pub(super) fn resolve_written_direct(

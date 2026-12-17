@@ -628,6 +628,43 @@ pub fn first(qs: &Qs) -> u32 {{ qs[0].tag }}
 }
 
 #[test]
+fn a_slice_or_an_array_is_written_the_same_in_every_language() {
+    use super::types::{Written, written};
+    use crate::ir::{Form, Type};
+    use crate::language::Language;
+    let of = |name: &str, form: Form| {
+        let mut ty = Type::new(name, 1).formed(form);
+        ty.args = vec![Type::new("Q", 1)];
+        ty
+    };
+    let element = Written {
+        path: vec!["Q".to_owned()],
+        args: Vec::new(),
+    };
+    let expected = Written {
+        path: vec!["[]".to_owned()],
+        args: vec![element],
+    };
+    for (language, ty) in [
+        (Language::Rust, of("[]", Form::Slice)),
+        (Language::Rust, of("[]", Form::Array)),
+        (Language::Go, of("[]", Form::Slice)),
+        (Language::Go, of("[4]", Form::Array)),
+        (Language::TypeScript, of("[]", Form::Array)),
+        (Language::Swift, of("[]", Form::Array)),
+        (Language::Java, of("[]", Form::Array)),
+        (Language::Kotlin, of("[]", Form::Array)),
+    ] {
+        assert_eq!(
+            written(language, &ty).as_ref(),
+            Some(&expected),
+            "`{}` in {language:?}",
+            ty.name
+        );
+    }
+}
+
+#[test]
 fn cross_crate_trait_impls_do_not_attach_to_foreign_types() {
     let program = program_with(
         &[
