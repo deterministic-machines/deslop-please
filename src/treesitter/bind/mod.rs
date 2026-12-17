@@ -27,6 +27,7 @@ use crate::tree::{NodeId, NodeKind, Tree};
 use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout};
 use crate::treesitter::lowered::{Lowered, Scope};
 
+use self::scope::{FileImports, Place};
 use self::types::Written;
 
 /// The IR of the workspace `layout` discovered, whose files are `files`.
@@ -46,6 +47,9 @@ pub fn bind(
     binder.name_symbols(&files);
     for (index, file) in files.iter_mut().enumerate() {
         binder.bind_file(index, file);
+    }
+    for (file, at, ty) in binder.returned_field_types(&files) {
+        files[file].decls[at].def.ty = ty;
     }
     binder.emit(files)
 }
@@ -84,6 +88,8 @@ struct FileCtx {
     scopes: HashMap<Scope, NodeId>,
     /// The entry of each of its declarations.
     decls: Vec<usize>,
+    /// What it imports, in Java and Kotlin, whose imports are the file's.
+    imports: FileImports,
 }
 
 /// What a path segment names before it is turned into a def.
@@ -123,6 +129,9 @@ struct Binder {
     field_types: HashMap<usize, usize>,
     /// What a type alias (`type A = B`) stands for.
     type_aliases: HashMap<usize, usize>,
+    /// The aliases that stand for what their type holds (`type Qs = [Q]`
+    /// stands for `Q`), not for that type itself.
+    holding_aliases: HashSet<usize>,
     /// `Self` for what is written in an `impl` block.
     self_types: HashMap<usize, usize>,
     /// The workspace type a function returns.
@@ -167,6 +176,7 @@ impl Binder {
             type_methods: HashMap::new(),
             field_types: HashMap::new(),
             type_aliases: HashMap::new(),
+            holding_aliases: HashSet::new(),
             self_types: HashMap::new(),
             return_types: HashMap::new(),
             return_tuple_types: HashMap::new(),
@@ -186,6 +196,14 @@ impl Binder {
             .get(&scope)
             .copied()
             .unwrap_or(context.module)
+    }
+
+    /// Where code in `scope` of file `file` is written.
+    fn place(&self, file: usize, scope: Scope) -> Place {
+        Place {
+            module: self.scope_of(file, scope),
+            file,
+        }
     }
 
     /// Register every file and its inline modules, and take the tree they
@@ -218,6 +236,7 @@ impl Binder {
                 discovered: found,
                 scopes,
                 decls: Vec::new(),
+                imports: FileImports::default(),
             });
         }
         // Names are looked up in the tree the inline modules are part of.
@@ -262,14 +281,29 @@ impl Binder {
         }
     }
 
-    /// A module all of whose files are test code is test code.
+    /// A module all of whose files are test code is test code, unless main
+    /// code is beneath it: everything beneath a test module is test code, and
+    /// a Go, Java or Kotlin package, or a directory, holds its own files only.
+    /// A Rust module beneath test code needs no mark from here: its frontend
+    /// already gives its files the test code they are declared in.
     fn mark_test_only_modules(&mut self) {
         let mut modules: HashMap<NodeId, bool> = HashMap::new();
+        let mut main_beneath: HashSet<NodeId> = HashSet::new();
         for context in &self.files {
             *modules.entry(context.module).or_insert(true) &= context.test;
+            if !context.test {
+                for ancestor in self.tree.ancestors(context.module).skip(1) {
+                    if !main_beneath.insert(ancestor) {
+                        break;
+                    }
+                }
+            }
         }
         for (module, all_test) in modules {
-            if all_test && self.tree.node(module).kind == NodeKind::Module {
+            if all_test
+                && self.tree.node(module).kind == NodeKind::Module
+                && !main_beneath.contains(&module)
+            {
                 self.tree.node_mut(module).test = true;
             }
         }

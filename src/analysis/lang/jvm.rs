@@ -54,12 +54,13 @@ pub(super) const METHODS: Methods = Methods {
 pub(super) const TYPES: Types = Types {
     holders: &["Optional", "AtomicReference"],
     handed_out: &HANDED_OUT,
-    plain: &PLAIN,
     scalars: &SCALARS,
     ..Types::EMPTY
 };
 
-const SCALARS: [&str; 24] = [
+/// Values a method call cannot change: primitives and their boxes, and the
+/// JVM's immutable value types, whose methods give back new values.
+const SCALARS: [&str; 43] = [
     "boolean",
     "byte",
     "char",
@@ -84,9 +85,6 @@ const SCALARS: [&str; 24] = [
     "UShort",
     "UByte",
     "Unit",
-];
-
-const PLAIN: [&str; 9] = [
     "BigDecimal",
     "BigInteger",
     "UUID",
@@ -95,7 +93,17 @@ const PLAIN: [&str; 9] = [
     "LocalDate",
     "LocalDateTime",
     "LocalTime",
+    "MonthDay",
+    "OffsetDateTime",
+    "OffsetTime",
+    "Period",
+    "Year",
+    "YearMonth",
+    "ZoneId",
+    "ZoneOffset",
+    "ZonedDateTime",
     "Path",
+    "URI",
 ];
 
 /// What a getter may write for a collection it hands out: the interface
