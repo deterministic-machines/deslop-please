@@ -253,17 +253,41 @@ fn a_leaked_field_leaks_however_it_is_reached_and_not_once_the_type_does_the_wor
         "field-leak runqueue::queue::ring::RunQueue::head",
         "field-leak runqueue::queue::ring::RunQueue::items",
     ];
-    for variant in ["getters", "let_getters", "pasted", "tuple_getter"] {
+    for variant in [
+        "getters",
+        "let_getters",
+        "pasted",
+        "tuple_getter",
+        "trait_getters",
+    ] {
         assert_eq!(
             variant_keys("field_leak", Some(variant)),
             leaked,
             "{variant}"
         );
     }
+    // A getter written for a trait hands out its type's field like one
+    // written in the type's own `impl`, and the note names the impl.
+    let trait_getters = run(
+        &workspace("field_leak", Some("trait_getters"), "field_leak_trait"),
+        &[],
+    );
+    assert!(trait_getters.stdout.contains(
+        "= note: src/sched/policy.rs:7:1: `runqueue::sched::policy::admit`, \
+         through `<RunQueue as View>::items_mut`"
+    ));
     // `all_pub` has no private field that syntax-only analysis can prove is
     // kept (preventing false positives on all-`pub` DTOs); the rest either move
-    // work into the type, forward through a field, or only read a value.
-    for variant in ["all_pub", "real", "passed_on", "read", "lent_read"] {
+    // work into the type, forward through a field, only read a value, or reach
+    // the fields only through a trait bound, which names no type.
+    for variant in [
+        "all_pub",
+        "real",
+        "passed_on",
+        "read",
+        "lent_read",
+        "trait_bound",
+    ] {
         assert_eq!(
             variant_keys("field_leak", Some(variant)),
             Vec::<String>::new(),

@@ -364,11 +364,18 @@ pub fn outsider(q: Queue) {
             to_read: true,
         })
     );
-    for rejected in [
-        "Queue::computing",
-        "<Queue as Counted>::trait_method",
-        "Queue::mismatched",
-    ] {
+    // Written for a trait, the same body copies the same field.
+    assert_eq!(
+        program
+            .wrappers
+            .get(&item(&program, "<Queue as Counted>::trait_method")),
+        Some(&Wrapper::Accessor {
+            lent: Vec::new(),
+            copied: vec![count],
+            to_read: true,
+        })
+    );
+    for rejected in ["Queue::computing", "Queue::mismatched"] {
         assert!(
             !program.wrappers.contains_key(&item(&program, rejected)),
             "`{rejected}` is no accessor"
