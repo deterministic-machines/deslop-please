@@ -84,7 +84,7 @@ impl Binder {
 
     /// What a lambda of the function type `ty`, written in `module`, takes:
     /// `fn` of its parameters and what it returns, its receiver first.
-    fn lambda_type(&self, module: NodeId, ty: &ir::Type) -> Option<Lambda> {
+    pub(super) fn lambda_type(&self, module: NodeId, ty: &ir::Type) -> Option<Lambda> {
         let ty = match ty.form {
             Some(ir::Form::Optional) => ty.args.first()?,
             _ => ty,

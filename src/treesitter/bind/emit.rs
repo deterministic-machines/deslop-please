@@ -377,12 +377,25 @@ impl Binder {
             let name = node.name.clone();
             for at in 0..node.children.len() {
                 // A lambda passed to a Kotlin call takes what its callee,
-                // bound before it, says.
+                // bound before it, says; one a typed local holds, what the
+                // local's function type says.
                 let lambda = (site.reader.language == Language::Kotlin
-                    && kind == Kind::Call
-                    && at > 0
                     && node.children[at].kind == Kind::Closure)
-                    .then(|| self.lambda(site.module, site.env, site.reader, &node.children, at));
+                    .then(|| match kind {
+                        Kind::Call if at > 0 => Some(self.lambda(
+                            site.module,
+                            site.env,
+                            site.reader,
+                            &node.children,
+                            at,
+                        )),
+                        Kind::Let => node
+                            .ty
+                            .as_ref()
+                            .and_then(|ty| self.lambda_type(site.module, ty)),
+                        _ => None,
+                    })
+                    .flatten();
                 let child = &mut node.children[at];
                 match lambda {
                     Some(lambda) => self.bind_closure(site, child, &lambda),
@@ -398,12 +411,12 @@ impl Binder {
     /// Bind a Kotlin lambda, which takes what `lambda` says, in a scope of
     /// its own.
     fn bind_closure(&self, site: &Site<'_>, node: &mut ir::Node, lambda: &Lambda) {
-        let env = self.lambda_env(site.module, site.env, site.reader, site.this, node, lambda);
         let receivers: Vec<Option<usize>> = lambda
             .receiver
             .into_iter()
             .chain(site.receivers.iter().copied())
             .collect();
+        let env = self.lambda_env(site.module, site.env, site.reader, site.this, node, lambda);
         let inner = Site {
             env: &env,
             receivers: &receivers,

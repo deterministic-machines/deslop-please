@@ -419,13 +419,19 @@ impl Lowerer<'_> {
             "simple_identifier" | "interpolated_identifier" => {
                 self.code.identifier(self.text(node), at, false)
             }
-            "this_expression" => {
-                let mut this = ir::Node::named(Kind::Local, at, "this");
-                this.ty = children(node)
-                    .first()
-                    .and_then(|label| self.labeled(self.text(*label), at));
-                this
-            }
+            "this_expression" => match children(node).first().map(|label| self.text(*label)) {
+                None => ir::Node::named(Kind::Local, at, "this"),
+                Some(label) => match self.labeled(label, at) {
+                    Some(ty) => {
+                        let mut this = ir::Node::named(Kind::Local, at, "this");
+                        this.ty = Some(ty);
+                        this
+                    }
+                    // A lambda's label: which receiver it is, binding does
+                    // not know, so it is a local no code declares.
+                    None => ir::Node::named(Kind::Local, at, format!("this@{label}")),
+                },
+            },
             "super_expression" => ir::Node::named(Kind::Local, at, "super"),
             "statements" | "control_structure_body" => self.single(node),
             "parenthesized_expression"

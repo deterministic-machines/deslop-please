@@ -693,6 +693,13 @@ class Holder : Base() {
     fun labeled(y: Int) { Box().apply { this@Holder.items.add(y) } }
 
     fun shadowed(box: Box) { box.let { listOf(1).forEach { it.items.add(1) } } }
+
+    fun stored(box: Box, y: Int) {
+        val fill: Box.() -> Unit = { items.add(y) }
+        box.fill()
+    }
+
+    fun relabeled(box: Box, ring: Ring) { ring.run { box.apply { this@run.items.add(1) } } }
 }
 "#,
         );
@@ -740,6 +747,18 @@ class Holder : Base() {
             references(&program, function("shadowed"), box_items),
             0,
             "the inner `it` is no box"
+        );
+        let stored = function("stored");
+        assert_eq!(
+            references(&program, stored, box_items),
+            1,
+            "the local's type gives the lambda its receiver"
+        );
+        assert_eq!(references(&program, stored, base_items), 0);
+        assert_eq!(
+            references(&program, function("relabeled"), box_items),
+            0,
+            "`this@run` is the ring, not the innermost receiver"
         );
         let fills = |owner: &str| item(&program, &format!("{owner}::fill"), ItemKind::Function);
         let filled = function("filled");
