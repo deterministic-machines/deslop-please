@@ -387,7 +387,7 @@ fun Store.second(): Int = kind("") + items.size
     }
 
     #[test]
-    fn an_enum_constant_a_property_holds_is_read_not_leaked() {
+    fn an_enum_constant_or_object_a_property_holds_is_read_not_leaked() {
         let temp = TempWorkspace::new("kotlin-enum-field");
         let root = temp.path();
         write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
@@ -401,16 +401,33 @@ enum class Kind {
     A,
     B;
 
+    var hits = 0
+
     fun next(): Kind = if (this == A) B else A
+
+    fun bump() {
+        hits++
+    }
+}
+
+object Registry {
+    val names = mutableListOf<String>()
+
+    fun add(name: String) {
+        names.add(name)
+    }
 }
 
 class Ev {
     private var kind: Kind = Kind.A
+    private val registry: Registry = Registry
     private var last: Kind = Kind.B
     var state: Kind? = null
     private var hits = 0
 
     fun kind(): Kind = kind
+
+    fun registry(): Registry = registry
 
     fun setLast(value: Kind) {
         last = value
@@ -448,6 +465,12 @@ class App {
     fun change(e: Ev) {
         e.setLast(Kind.A)
     }
+
+    // What changes is the constant's or the object's own state, not Ev's.
+    fun count(e: Ev) {
+        e.kind().bump()
+        e.registry().add("x")
+    }
 }
 "#,
         );
@@ -460,7 +483,7 @@ class App {
         assert_eq!(
             leaks,
             ["x.q.Ev::last"],
-            "only writing an enum property leaks it"
+            "only writing an enum property leaks it, not calling the constant or the object it holds"
         );
     }
 

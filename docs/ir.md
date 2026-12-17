@@ -430,7 +430,8 @@ only holds its parts.
   an assignment writes.
 - An array is an object of form `array`; a nullable Kotlin type has form
   `optional`. A class's instances and every type that is not a primitive
-  (`int`, Kotlin's `Int`) are objects. An enum's instances are constants.
+  (`int`, Kotlin's `Int`) are objects. An enum's instances and a Kotlin
+  `object` are constants.
 
 ## Encoding
 

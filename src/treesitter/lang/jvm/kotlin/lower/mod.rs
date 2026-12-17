@@ -325,7 +325,9 @@ impl<'s> Lowerer<'s> {
             self.member(member, index, place, &constructor, &mut parts);
         }
         self.code.leave_class();
-        let instances = if has_token(node, self.source, "enum") {
+        // An enum makes each of its constants once, and an object is its only
+        // value: a field of either type holds a value it does not keep.
+        let instances = if object || has_token(node, self.source, "enum") {
             ir::Sharing::Constant
         } else {
             ir::Sharing::Object
