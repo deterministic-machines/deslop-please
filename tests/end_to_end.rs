@@ -253,17 +253,41 @@ fn a_leaked_field_leaks_however_it_is_reached_and_not_once_the_type_does_the_wor
         "field-leak runqueue::queue::ring::RunQueue::head",
         "field-leak runqueue::queue::ring::RunQueue::items",
     ];
-    for variant in ["getters", "let_getters", "pasted", "tuple_getter"] {
+    for variant in [
+        "getters",
+        "let_getters",
+        "pasted",
+        "tuple_getter",
+        "trait_getters",
+    ] {
         assert_eq!(
             variant_keys("field_leak", Some(variant)),
             leaked,
             "{variant}"
         );
     }
+    // A getter written for a trait hands out its type's field like one
+    // written in the type's own `impl`, and the note names the impl.
+    let trait_getters = run(
+        &workspace("field_leak", Some("trait_getters"), "field_leak_trait"),
+        &[],
+    );
+    assert!(trait_getters.stdout.contains(
+        "= note: src/sched/policy.rs:7:1: `runqueue::sched::policy::admit`, \
+         through `<RunQueue as View>::items_mut`"
+    ));
     // `all_pub` has no private field that syntax-only analysis can prove is
     // kept (preventing false positives on all-`pub` DTOs); the rest either move
-    // work into the type, forward through a field, or only read a value.
-    for variant in ["all_pub", "real", "passed_on", "read", "lent_read"] {
+    // work into the type, forward through a field, only read a value, or reach
+    // the fields only through a trait bound, which names no type.
+    for variant in [
+        "all_pub",
+        "real",
+        "passed_on",
+        "read",
+        "lent_read",
+        "trait_bound",
+    ] {
         assert_eq!(
             variant_keys("field_leak", Some(variant)),
             Vec::<String>::new(),
@@ -807,6 +831,55 @@ fn a_target_features_or_rustflags_bring_in_the_code_behind_their_cfg() {
 }
 
 #[test]
+fn a_field_named_in_a_destructuring_pattern_leaks_like_a_field_that_is_read() {
+    let workspace = workspace("destructured_fields", None, "destructured-fields");
+    assert_eq!(
+        keys(&workspace),
+        [
+            "field-leak fx::q::Q::count",
+            "field-leak fx::q::Q::flag",
+            "field-leak fx::q::Q::inner",
+            "field-leak fx::q::Q::items",
+            "field-leak fx::q::Q::log",
+            "field-leak fx::q::Q::tag",
+        ]
+    );
+}
+
+#[test]
+fn a_field_reached_through_a_slice_or_an_array_leaks_like_one_reached_through_the_element() {
+    let workspace = workspace("slice_receivers", None, "slice-receivers");
+    assert_eq!(
+        keys(&workspace),
+        [
+            "field-leak fx::q::Q::count",
+            "field-leak fx::q::Q::inner",
+            "field-leak fx::q::Q::items",
+            "field-leak fx::q::Q::tag",
+        ]
+    );
+}
+
+#[test]
+fn a_path_dependency_inside_the_workspace_is_a_member_unless_it_is_excluded() {
+    let workspace = workspace("implicit_members", None, "implicit-members");
+    assert_eq!(
+        keys(&workspace),
+        [
+            "module-cycle deep::left,deep::right",
+            "module-cycle inner::left,inner::right",
+            "module-cycle shared::left,shared::right",
+        ]
+    );
+}
+
+#[test]
+fn a_getter_that_hands_out_a_slice_of_a_field_is_an_accessor_not_a_user_of_it() {
+    let workspace = workspace("slice_getters", None, "slice-getters");
+    assert_eq!(keys(&workspace), ["field-leak fx::q::Q::tag"]);
+}
+
+#[test]
 fn a_typescript_workspace_reports_its_cycles_tangles_and_leaks() {
     let workspace = workspace("typescript", None, "typescript");
     let result = run(&workspace, &[]);
@@ -845,6 +918,73 @@ fn a_typescript_workspace_reports_its_cycles_tangles_and_leaks() {
             "tangle web/src/clock/tick,web/src/queue/ring/Ring",
         ]
     );
+}
+
+#[test]
+fn a_typescript_config_that_cannot_be_loaded_is_warned_about_and_its_files_still_checked() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("unresolved-tsconfig");
+    if root.exists() {
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    let app = root.join("app");
+    std::fs::create_dir_all(app.join("src/a")).unwrap();
+    std::fs::create_dir_all(app.join("src/b")).unwrap();
+    std::fs::create_dir_all(root.join("healthy")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"private":true,"workspaces":["app","healthy"]}"#,
+    )
+    .unwrap();
+    std::fs::write(app.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(root.join("healthy/package.json"), r#"{"name":"healthy"}"#).unwrap();
+    std::fs::write(root.join("healthy/index.ts"), "export const version = 1;").unwrap();
+    std::fs::write(
+        app.join("src/a/a.ts"),
+        "import { b } from '../b/b'; export const a = (): number => b() + 1;",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/b/b.ts"),
+        "import { a } from '../a/a'; export const b = (): number => a() - 1;",
+    )
+    .unwrap();
+
+    let check = || run(&root, &["--lang", "ts"]);
+    let config = app.join("tsconfig.json");
+    for missing in ["./missing.json", "@scope/config/tsconfig"] {
+        std::fs::write(
+            &config,
+            format!(r#"{{"extends":"{missing}","include":["src/**/*"]}}"#),
+        )
+        .unwrap();
+        // As on a fresh checkout, with no `node_modules` to resolve from.
+        let unloaded = check();
+        assert_eq!(unloaded.code, Some(1), "{}", unloaded.stderr);
+        assert!(unloaded.stdout.contains("error[module-cycle]"));
+        let warnings: Vec<&str> = unloaded
+            .stderr
+            .lines()
+            .filter(|line| line.contains("warning: cannot load the TypeScript config of `app/src/"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{}", unloaded.stderr);
+        assert!(warnings[0].contains(missing.trim_start_matches("./")));
+    }
+
+    std::fs::write(app.join("base.json"), "{}").unwrap();
+    std::fs::write(
+        &config,
+        r#"{"extends":"./base.json","include":["src/**/*"]}"#,
+    )
+    .unwrap();
+    let cycle = check();
+    assert_eq!(cycle.code, Some(1));
+    assert!(cycle.stdout.contains("error[module-cycle]"));
+    assert!(!cycle.stderr.contains("warning"), "{}", cycle.stderr);
+
+    std::fs::write(app.join("src/b/b.ts"), "export const b = (): number => 0;").unwrap();
+    let clean = check();
+    assert_eq!(clean.code, Some(0));
+    assert!(clean.stdout.contains("deslop-please: ok"));
 }
 
 #[test]
@@ -1025,6 +1165,30 @@ fn a_java_and_kotlin_build_is_one_workspace_whose_languages_use_each_other() {
     assert_eq!(
         configured_keys(&workspace, &["--lang", "kt"]),
         [kotlin_clock]
+    );
+}
+
+#[test]
+fn an_import_of_a_class_several_builds_declare_takes_the_importing_build_or_none() {
+    // `backend` and `frontend` each declare `com.example.service.Application`.
+    // `frontend` writes its own; `tools` declares none, so its import could
+    // mean either, and binds to nothing rather than to a guess.
+    let workspace = workspace("jvm_builds", None, "jvm_builds");
+    let result = run(&workspace, &[]);
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(
+        result.stdout.contains(
+            "    frontend.com.example.service.Application\n\
+             \x20     items ◀━━━ 1  frontend.com.example.engine\n"
+        ),
+        "{}",
+        result.stdout
+    );
+    assert!(!result.stdout.contains("backend"), "{}", result.stdout);
+    assert!(!result.stdout.contains("Cli.java"), "{}", result.stdout);
+    assert_eq!(
+        keys(&workspace),
+        ["field-leak frontend.com.example.service.Application::items"]
     );
 }
 
@@ -1433,6 +1597,88 @@ fn xcode_project_fallback_lints_swift_directories_end_to_end() {
         [
             "module-cycle Demo/Alpha,Demo/Beta",
             "tangle Demo/Alpha/Alpha,Demo/Beta/Beta",
+        ]
+    );
+}
+
+#[test]
+fn features_that_a_dependent_requests_enable_the_code_behind_them() {
+    let workspace = workspace("requested_features", None, "requested_features");
+    assert_eq!(
+        keys(&workspace),
+        ["module-cycle a::p,a::q", "module-cycle a::x,a::y",]
+    );
+}
+
+#[test]
+fn features_that_a_dependent_requests_for_another_target_stay_off() {
+    let workspace = workspace(
+        "requested_features",
+        Some("target_tables"),
+        "requested_features-target_tables",
+    );
+    assert_eq!(
+        configured_keys(&workspace, &["--target", "x86_64-unknown-linux-gnu"]),
+        ["module-cycle a::p,a::q"]
+    );
+    assert_eq!(
+        configured_keys(&workspace, &["--target", "x86_64-pc-windows-msvc"]),
+        ["module-cycle a::x,a::y"]
+    );
+}
+
+#[test]
+fn resolver_1_unifies_the_features_that_a_dependent_requests_for_every_target() {
+    let workspace = workspace(
+        "requested_features",
+        Some("target_tables_resolver_1"),
+        "requested_features-target_tables_resolver_1",
+    );
+    assert_eq!(
+        configured_keys(&workspace, &["--target", "x86_64-unknown-linux-gnu"]),
+        ["module-cycle a::p,a::q", "module-cycle a::x,a::y"]
+    );
+}
+
+#[test]
+fn features_requested_of_a_registry_crate_do_not_reach_a_member_of_the_same_name() {
+    assert_eq!(
+        variant_keys("requested_features", Some("registry_namesake")),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn features_requested_of_a_crate_that_a_patch_points_at_a_member_reach_that_member() {
+    assert_eq!(
+        variant_keys("requested_features", Some("patched_namesake")),
+        ["module-cycle a::p,a::q", "module-cycle a::x,a::y"]
+    );
+}
+
+#[test]
+fn a_feature_named_like_an_optional_dependency_that_dep_names_does_not_turn_it_on() {
+    let workspace = workspace(
+        "requested_features",
+        Some("dep_prefix"),
+        "requested_features-dep_prefix",
+    );
+    assert_eq!(keys(&workspace), Vec::<String>::new());
+    assert_eq!(
+        configured_keys(&workspace, &["--features", "internal"]),
+        ["module-cycle a::x,a::y"]
+    );
+}
+
+#[test]
+fn a_path_dependency_for_another_target_is_a_member_all_the_same() {
+    assert_eq!(
+        variant_keys("implicit_members", Some("target_table")),
+        [
+            "module-cycle deep::left,deep::right",
+            "module-cycle inner::left,inner::right",
+            "module-cycle native::left,native::right",
+            "module-cycle shared::left,shared::right",
         ]
     );
 }

@@ -205,8 +205,24 @@ impl<'w> Code<'w> {
             .is_some_and(|field| field.kind == ItemKind::Field && field.parent == Some(ty))
     }
 
+    /// How the workspace type `ty` names represents its instances, through
+    /// any optional around it.
+    pub fn instances(&self, ty: &Type) -> Option<ir::Sharing> {
+        let mut inner = ty;
+        while (inner.form == Some(ir::Form::Optional)
+            || (inner.symbol.is_none() && inner.name == "Optional" && inner.args.len() == 1))
+            && let Some(arg) = inner.args.first()
+        {
+            inner = arg;
+        }
+        self.index
+            .item(inner.symbol.as_deref())
+            .and_then(|item| self.index.def(item).instances)
+    }
+
     /// Whether code that does `access` with `field` only reads its value: its
-    /// type says whether a borrow or a method call can reach past it.
+    /// type says whether a borrow or a method call can reach past it. Neither
+    /// reaches past a constant its type makes, which no field keeps.
     pub fn field_copies(&self, program: &Program, field: ItemId, access: Access) -> bool {
         program.items[field.index()].kind == ItemKind::Field
             && self.fields_copy(program, &[field], access)
@@ -215,20 +231,25 @@ impl<'w> Code<'w> {
     /// Whether code that does `access` with what hands out `fields` only
     /// reads every one of them.
     pub fn fields_copy(&self, program: &Program, fields: &[ItemId], access: Access) -> bool {
-        let shape = |field: &ItemId| self.index.def(*field).ty.as_ref().and_then(lang::shape);
+        let ty = |field: &ItemId| self.index.def(*field).ty.as_ref();
+        let shape = |field: &ItemId| ty(field).and_then(lang::shape);
         let types = |field: &ItemId| {
             let owner = program.items[field.index()].owner;
             lang::types(program.tree.node(owner).language)
         };
+        let constant = |field: &ItemId| {
+            ty(field).and_then(|ty| self.instances(ty)) == Some(ir::Sharing::Constant)
+        };
         match access {
             Access::CopyOrRead => true,
             Access::Work => false,
-            Access::SharedBorrow => fields
-                .iter()
-                .all(|field| shape(field).is_some_and(|ty| lang::is_plain_data(&ty, types(field)))),
-            Access::MethodCall => fields
-                .iter()
-                .all(|field| shape(field).is_some_and(|ty| lang::is_scalar(&ty, types(field)))),
+            Access::SharedBorrow => fields.iter().all(|field| {
+                constant(field)
+                    || shape(field).is_some_and(|ty| lang::is_plain_data(&ty, types(field)))
+            }),
+            Access::MethodCall => fields.iter().all(|field| {
+                constant(field) || shape(field).is_some_and(|ty| lang::is_scalar(&ty, types(field)))
+            }),
         }
     }
 

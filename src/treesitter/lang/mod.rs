@@ -116,6 +116,23 @@ pub trait LanguageFrontend: Sync {
         from_module: NodeId,
         import: &Import,
     ) -> Option<ResolvedImport>;
+
+    /// What `import` names when its path may cross a name another import
+    /// binds, for an import `bind_import` left unbound. `through(module,
+    /// name)` is the module `name` reaches in `module`, as far as the
+    /// imports bound so far tell. A language whose paths cannot cross an
+    /// import names nothing more.
+    fn bind_import_through(
+        &self,
+        layout: &WorkspaceLayout,
+        from_file: &DiscoveredFile,
+        from_module: NodeId,
+        import: &Import,
+        through: &dyn Fn(NodeId, &str) -> Option<NodeId>,
+    ) -> Option<ResolvedImport> {
+        let _ = (layout, from_file, from_module, import, through);
+        None
+    }
 }
 
 /// The text of a source file. A file that is not valid UTF-8 is read
