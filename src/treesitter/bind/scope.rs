@@ -6,7 +6,6 @@
 use crate::ir::DefKind;
 use crate::language::Language;
 use crate::tree::NodeId;
-use crate::treesitter::lang::rust::bind_import_through_aliases;
 use crate::treesitter::lang::{LanguageFrontend, ResolvedImport};
 use crate::treesitter::lowered::{Import, ImportKind, Lowered};
 
@@ -105,7 +104,7 @@ impl Binder {
         frontends: &[&dyn LanguageFrontend],
     ) {
         let mut edges = Vec::new();
-        let mut pending_rust = Vec::new();
+        let mut unbound = Vec::new();
         for (index, file) in files.iter().enumerate() {
             let Some(discovered) = self.files[index].discovered else {
                 continue;
@@ -120,9 +119,7 @@ impl Binder {
             for import in &file.imports {
                 let from = self.scope_of(index, import.scope);
                 let Some(resolved) = frontend.bind_import(&self.layout, found, from, import) else {
-                    if found.language == Language::Rust {
-                        pending_rust.push((discovered, from, import));
-                    }
+                    unbound.push((*frontend, discovered, from, import));
                     continue;
                 };
                 if let ResolvedImport::Member {
@@ -152,32 +149,48 @@ impl Binder {
         self.follow_reexports(&edges);
         self.bind_imports(&edges);
 
-        // A Rust path may cross a module that another import re-exports.
-        for _ in 0..16 {
+        // A path may cross a name another import binds, which is known only
+        // once imports are bound. Each round binds what the last one made
+        // reachable, so a chain of aliases of any length ends bound, and a
+        // round that binds nothing more, as in a cycle, ends the walk.
+        loop {
             let before = edges.len();
-            pending_rust.retain(|&(file, from, import)| {
-                let resolved = bind_import_through_aliases(
+            unbound.retain(|&(frontend, file, from, import)| {
+                let through = |module, name: &str| self.module_through(from, module, name);
+                let resolved = frontend.bind_import_through(
                     &self.layout,
                     &self.layout.files[file],
                     from,
                     import,
-                    |module, name| {
-                        self.exported(module, name, false)
-                            .and_then(|entry| self.entries[entry].module)
-                    },
+                    &through,
                 );
-                if let Some(edge) = resolved.and_then(|r| Edge::for_import(from, import, r)) {
-                    edges.push(edge);
-                    false
-                } else {
-                    true
-                }
+                let edge = resolved.and_then(|resolved| Edge::for_import(from, import, resolved));
+                let bound = edge.is_some();
+                edges.extend(edge);
+                !bound
             });
             if edges.len() == before {
                 break;
             }
             self.follow_reexports(&edges);
             self.bind_imports(&edges);
+        }
+    }
+
+    /// The module `name` reaches in `module`, for a path written in `from`:
+    /// what `module` exports, or, when `from` is inside `module`, what it
+    /// imports privately too, as Rust lets a child module write
+    /// `use crate::parts::Holder` through its crate's private `use`.
+    fn module_through(&self, from: NodeId, module: NodeId, name: &str) -> Option<NodeId> {
+        if let Some(entry) = self.exported(module, name, false) {
+            return self.entries[entry].module;
+        }
+        if !self.tree.is_within(from, module) {
+            return None;
+        }
+        match self.lookup_direct(module, name)? {
+            Target::Module(node) => Some(node),
+            Target::Entry(entry) => self.entries[entry].module,
         }
     }
 

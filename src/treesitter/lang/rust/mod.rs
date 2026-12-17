@@ -19,8 +19,6 @@ use crate::treesitter::lang::{
 };
 use crate::treesitter::lowered::{Import, Lowered};
 
-pub(crate) use imports::bind_import_through_aliases;
-
 /// The Rust language frontend.
 pub struct RustFrontend;
 
@@ -58,7 +56,18 @@ impl LanguageFrontend for RustFrontend {
         from_module: NodeId,
         import: &Import,
     ) -> Option<ResolvedImport> {
-        imports::bind_import(layout, from_file, from_module, import)
+        imports::bind_import(layout, from_file, from_module, import, &|_, _| None)
+    }
+
+    fn bind_import_through(
+        &self,
+        layout: &WorkspaceLayout,
+        from_file: &DiscoveredFile,
+        from_module: NodeId,
+        import: &Import,
+        through: &dyn Fn(NodeId, &str) -> Option<NodeId>,
+    ) -> Option<ResolvedImport> {
+        imports::bind_import(layout, from_file, from_module, import, through)
     }
 }
 

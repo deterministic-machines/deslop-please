@@ -5,22 +5,16 @@ use crate::tree::{NodeId, NodeKind};
 use crate::treesitter::lang::{DiscoveredFile, ResolvedImport, WorkspaceLayout};
 use crate::treesitter::lowered::{Import, ImportKind};
 
-/// What `import`, written in `from_module` of `from_file`, names.
+/// What `import`, written in `from_module` of `from_file`, names. A path
+/// walks the workspace's tree, and where the tree has no such child, the
+/// module `through` says a name reaches: `pub use store as engine;` lets
+/// `use facade::engine::Bag` cross `engine`.
 pub(crate) fn bind_import(
     layout: &WorkspaceLayout,
     from_file: &DiscoveredFile,
     from_module: NodeId,
     import: &Import,
-) -> Option<ResolvedImport> {
-    bind_import_through_aliases(layout, from_file, from_module, import, |_, _| None)
-}
-
-pub(crate) fn bind_import_through_aliases(
-    layout: &WorkspaceLayout,
-    from_file: &DiscoveredFile,
-    from_module: NodeId,
-    import: &Import,
-    alias: impl Fn(NodeId, &str) -> Option<NodeId>,
+    through: &dyn Fn(NodeId, &str) -> Option<NodeId>,
 ) -> Option<ResolvedImport> {
     let segments = &import.path;
     if segments.is_empty() {
@@ -32,7 +26,7 @@ pub(crate) fn bind_import_through_aliases(
         is_default: false,
         is_glob: false,
     };
-    let resolve = |segments| resolve_path(layout, from_file, from_module, segments, &alias);
+    let resolve = |segments| resolve_path(layout, from_file, from_module, segments, through);
     match &import.kind {
         ImportKind::Glob => Some(ResolvedImport::Module {
             module: resolve(segments.as_slice())?,
@@ -61,12 +55,12 @@ fn resolve_path(
     from_file: &DiscoveredFile,
     from_module: NodeId,
     segments: &[String],
-    alias: &impl Fn(NodeId, &str) -> Option<NodeId>,
+    through: &dyn Fn(NodeId, &str) -> Option<NodeId>,
 ) -> Option<NodeId> {
     let tree = &layout.tree;
     let child = |node, name: &str| {
         tree.find_child_by_name(node, name)
-            .or_else(|| alias(node, name))
+            .or_else(|| through(node, name))
     };
     let parent = |node| {
         tree.parent(node)
@@ -161,7 +155,13 @@ mod tests {
     }
 
     fn resolve(fixture: &Fixture, from_module: NodeId, import: &Import) -> Option<ResolvedImport> {
-        bind_import(&fixture.layout, &fixture.file, from_module, import)
+        bind_import(
+            &fixture.layout,
+            &fixture.file,
+            from_module,
+            import,
+            &|_, _| None,
+        )
     }
 
     #[test]

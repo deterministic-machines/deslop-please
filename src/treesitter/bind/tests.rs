@@ -258,6 +258,104 @@ fn rust_import_paths_follow_reexported_modules_and_crate_aliases() {
 }
 
 #[test]
+fn rust_import_paths_cross_only_the_aliases_rust_lets_them_reach() {
+    let program = program_with(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"app\", \"facade\", \"store\"]\n",
+            ),
+            (
+                "store/Cargo.toml",
+                "[package]\nname = \"store\"\nversion = \"0.1.0\"\n",
+            ),
+            ("store/src/lib.rs", "pub mod containers;\n"),
+            (
+                "store/src/containers.rs",
+                "pub struct Bag { pub size: usize }\n",
+            ),
+            (
+                "facade/Cargo.toml",
+                "[package]\nname = \"facade\"\nversion = \"0.1.0\"\n[dependencies]\nstore = { path = \"../store\" }\n",
+            ),
+            (
+                "facade/src/lib.rs",
+                concat!(
+                    "pub use store as one;\n",
+                    "pub use crate::one as two;\n",
+                    "pub use crate::two as three;\n",
+                    "pub use crate::three::containers as four;\n",
+                    "pub mod everything { pub use store::*; }\n",
+                    "pub mod ping { pub use crate::pong::back as forth; }\n",
+                    "pub mod pong { pub use crate::ping::forth as back; }\n",
+                    "mod hidden { use store::containers; }\n",
+                    "use store::containers as private;\n",
+                    "mod inside;\n",
+                ),
+            ),
+            (
+                "facade/src/inside.rs",
+                "use crate::private::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nfacade = { path = \"../facade\" }\n",
+            ),
+            (
+                "app/src/lib.rs",
+                "mod chain;\nmod glob;\nmod cycle;\nmod hidden;\nmod private;\n",
+            ),
+            (
+                "app/src/chain.rs",
+                "use facade::four::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/glob.rs",
+                "use facade::everything::containers::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/cycle.rs",
+                "use facade::ping::forth::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/hidden.rs",
+                "use facade::hidden::containers::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/private.rs",
+                "use facade::private::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+        ],
+        &[&RustFrontend],
+    );
+    let size = member(&program, "Bag", "size");
+    let binds = |path: &str| {
+        written_in(&program, path)
+            .iter()
+            .any(|reference| reference.item == size)
+    };
+    for path in [
+        "app/src/chain.rs",
+        "app/src/glob.rs",
+        "facade/src/inside.rs",
+    ] {
+        assert!(
+            binds(path),
+            "{path} should bind the field through its aliases"
+        );
+    }
+    // A cycle of aliases reaches nothing, and a private `use` is not a path
+    // into its module from another crate.
+    for path in [
+        "app/src/cycle.rs",
+        "app/src/hidden.rs",
+        "app/src/private.rs",
+    ] {
+        assert!(!binds(path), "{path} should bind nothing");
+    }
+}
+
+#[test]
 fn impl_blocks_bind_methods_to_their_target_type() {
     let program = rust(&[(
         "src/lib.rs",
