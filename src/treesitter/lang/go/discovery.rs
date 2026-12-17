@@ -5,7 +5,6 @@
 //! import path) with one nested `Module` per subdirectory. Every `.go` file of
 //! a directory shares that directory's node, whatever its name.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
@@ -13,7 +12,9 @@ use ignore::WalkBuilder;
 use super::is_source_file;
 use crate::Error;
 use crate::tree::NodeKind;
-use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout, relative_path};
+use crate::treesitter::lang::{
+    DiscoveredFile, Language, WorkspaceLayout, read_text, relative_path,
+};
 
 /// Directories never descended into, whatever `.gitignore` says.
 const SKIP_DIRECTORIES: &[&str] = &["vendor", "testdata", "node_modules", ".git"];
@@ -58,7 +59,7 @@ fn work_module_dirs(root: &Path) -> Result<Option<Vec<PathBuf>>, Error> {
     if !path.is_file() {
         return Ok(None);
     }
-    let text = fs::read_to_string(&path)
+    let text = read_text(&path)
         .map_err(|e| Error::new(format!("cannot read `{}`: {e}", path.display())))?;
     let mut dirs = Vec::new();
     let mut block = false;
@@ -112,7 +113,7 @@ fn module_import_path(dir: &Path) -> Result<Option<String>, Error> {
     if !path.is_file() {
         return Ok(None);
     }
-    let text = fs::read_to_string(&path)
+    let text = read_text(&path)
         .map_err(|e| Error::new(format!("cannot read `{}`: {e}", path.display())))?;
     for raw in text.lines() {
         let line = strip_comment(raw).trim();

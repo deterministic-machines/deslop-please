@@ -511,3 +511,39 @@ fn run(each: impl Fn(u32) -> u32) -> u32 {
     assert_eq!(callee("twice"), (Kind::Local, false));
     assert_eq!(callee("helper"), (Kind::Name, true));
 }
+
+#[test]
+fn a_struct_pattern_takes_its_fields_from_the_variable_it_takes_apart_or_else_from_its_type() {
+    let lowered = lowered(
+        r#"
+struct Inner { n: u32 }
+struct Q { items: Vec<u32>, count: usize, inner: Inner, tag: u32, flag: bool }
+impl Q {
+fn items(&self) -> &Vec<u32> { let Self { items, .. } = self; items }
+fn count(&self) -> usize { match *self { Q { count, .. } => count } }
+}
+fn made() -> Q { todo!() }
+fn nested(q: &Q) -> u32 { let Q { inner: Inner { n }, .. } = q; *n }
+fn called() -> u32 { let Q { tag: renamed, .. } = made(); renamed }
+fn parameter(Q { flag, .. }: Q) -> bool { flag }
+"#,
+    );
+    let owner = |member: &str| {
+        let found: Vec<_> = nodes(&lowered)
+            .into_iter()
+            .filter(|node| node.kind == Kind::Field && node.name() == member)
+            .collect();
+        assert_eq!(found.len(), 1, "one field `{member}`");
+        let owner = &found[0].children[0];
+        let base = owner.children.first().unwrap_or(owner);
+        (owner.kind, base.name().to_owned())
+    };
+    assert_eq!(owner("items"), (Kind::Local, "self".to_owned()));
+    assert_eq!(owner("count"), (Kind::Deref, "self".to_owned()));
+    assert_eq!(owner("inner"), (Kind::Local, "q".to_owned()));
+    // A pattern inside a pattern takes a value no variable holds, and a call
+    // is not run again for each field.
+    assert_eq!(owner("n"), (Kind::Name, "Inner".to_owned()));
+    assert_eq!(owner("tag"), (Kind::Name, "Q".to_owned()));
+    assert_eq!(owner("flag"), (Kind::Name, "Q".to_owned()));
+}

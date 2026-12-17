@@ -6,9 +6,7 @@
 //! are read from `CARGO_ENCODED_RUSTFLAGS` / `RUSTFLAGS`, and unknown
 //! predicates evaluate to false (matching `rustc`).
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 
 use crate::configuration::Configuration;
 
@@ -190,6 +188,31 @@ impl CfgContext {
                     .is_some_and(|values| values.contains(value)),
             ),
         }
+    }
+
+    /// Whether a manifest's `[target.<key>]` tables apply to the checked
+    /// target: `key` is a `cfg(..)` predicate or a target triple. With no
+    /// `--target`, a triple applies when it names the host's OS,
+    /// architecture and environment.
+    pub(crate) fn selects_target(&self, cargo: &Configuration, key: &str) -> bool {
+        let key = key.trim();
+        if let Some(predicate) = key
+            .strip_prefix("cfg(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            return self.eval(predicate).normal;
+        }
+        if let Some(triple) = cargo.target_triple() {
+            return triple == key;
+        }
+        let mut named = Configuration::default();
+        if named.target(key).is_err() {
+            return false;
+        }
+        let other = CfgContext::new(&named, BTreeSet::new());
+        other.target_os == self.target_os
+            && other.target_arch == self.target_arch
+            && other.target_env == self.target_env
     }
 
     /// Evaluate the argument text of one `cfg(..)` attribute.
@@ -583,7 +606,18 @@ fn unquote(value: &str) -> &str {
 }
 
 /// The features enabled for a package whose manifest is `manifest`.
+#[cfg(test)]
 pub(crate) fn enabled_features(manifest: &toml::Value, cargo: &Configuration) -> BTreeSet<String> {
+    enabled_features_with(manifest, cargo, &BTreeSet::new())
+}
+
+/// The features enabled for a package whose manifest is `manifest` and whose
+/// dependents request `requested` of it.
+pub(crate) fn enabled_features_with(
+    manifest: &toml::Value,
+    cargo: &Configuration,
+    requested: &BTreeSet<String>,
+) -> BTreeSet<String> {
     let table = manifest
         .get("features")
         .and_then(toml::Value::as_table)
@@ -612,6 +646,7 @@ pub(crate) fn enabled_features(manifest: &toml::Value, cargo: &Configuration) ->
         queue.push("default".to_owned());
     }
     queue.extend(cargo.feature_names().iter().cloned());
+    queue.extend(requested.iter().cloned());
     if cargo.all_features_selected() {
         queue.extend(entries.keys().cloned());
     }
@@ -632,46 +667,6 @@ pub(crate) fn enabled_features(manifest: &toml::Value, cargo: &Configuration) ->
         }
     }
     enabled
-}
-
-thread_local! {
-    static FEATURES: RefCell<BTreeMap<(PathBuf, String), BTreeSet<String>>> =
-        const { RefCell::new(BTreeMap::new()) };
-}
-
-/// The features enabled for the package that owns `file`.
-pub(crate) fn features_for_file(file: &Path, cargo: &Configuration) -> BTreeSet<String> {
-    let Some(manifest) = nearest_manifest(file) else {
-        return cargo.feature_names().clone();
-    };
-    let key = format!("{cargo}");
-    FEATURES.with(|cache| {
-        if let Some(features) = cache.borrow().get(&(manifest.clone(), key.clone())) {
-            return features.clone();
-        }
-        let features = std::fs::read_to_string(&manifest)
-            .ok()
-            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
-            .map_or_else(
-                || cargo.feature_names().clone(),
-                |value| enabled_features(&value, cargo),
-            );
-        cache.borrow_mut().insert((manifest, key), features.clone());
-        features
-    })
-}
-
-/// The closest `Cargo.toml` above `file`.
-pub(crate) fn nearest_manifest(file: &Path) -> Option<PathBuf> {
-    let mut directory = file.parent();
-    while let Some(current) = directory {
-        let candidate = current.join("Cargo.toml");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        directory = current.parent();
-    }
-    None
 }
 
 #[cfg(test)]
@@ -901,31 +896,5 @@ mod tests {
         );
         // `dep:` and `pkg/feat` entries enable no feature of this crate.
         assert!(features(&all).contains("extra"));
-    }
-
-    #[test]
-    fn features_for_a_file_come_from_its_package_manifest() {
-        let directory =
-            std::env::temp_dir().join(format!("deslop-rust-cfg-features-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(
-            directory.join("Cargo.toml"),
-            "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[features]\ndefault = [\"on\"]\non = []\noff = []\n",
-        )
-        .unwrap();
-        let file = directory.join("src/lib.rs");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "").unwrap();
-        let cargo = Configuration::default();
-        assert_eq!(
-            features_for_file(&file, &cargo)
-                .into_iter()
-                .collect::<Vec<_>>(),
-            ["default", "on"]
-        );
-        // The cache answers the same way on the second call.
-        assert!(features_for_file(&file, &cargo).contains("on"));
-        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

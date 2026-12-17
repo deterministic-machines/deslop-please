@@ -150,6 +150,8 @@ pub enum Init {
     Value(ir::Node),
     /// Element `index` of the tuple a call returns: `let (a, b) = f()`.
     TupleElement { call: ir::Node, index: usize },
+    /// The field `name` of the struct or variant `path` a pattern takes apart: `Q { items, .. }`.
+    Field { path: Vec<String>, name: String },
     /// Payload `index` of a tuple variant: `Kind::Ready(v) => ..`.
     VariantPayload { path: Vec<String>, index: usize },
 }
