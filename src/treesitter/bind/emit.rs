@@ -432,6 +432,14 @@ impl Binder {
         if matches!(site.reader.language, Language::Java | Language::Kotlin) {
             let mut full = match imported(site, first) {
                 Some(full) => full,
+                // What a star import of a package outside the workspace may
+                // give: `delay(100)` after `import kotlinx.coroutines.*`.
+                None if rest.is_empty()
+                    && callee
+                    && self.outside_globs(site.imports).next().is_some() =>
+                {
+                    vec![first.clone()]
+                }
                 None if rest.is_empty() => return None,
                 // A class of the workspace with no member of the name.
                 None if self
@@ -519,6 +527,17 @@ impl Binder {
         (!self.symbols.contains(&symbol) && symbol != ASK).then_some(symbol)
     }
 
+    /// The packages and classes outside the workspace that Java or Kotlin
+    /// `imports` take every name of: `java.time` for `import java.time.*`.
+    fn outside_globs<'i>(&'i self, imports: &'i [Import]) -> impl Iterator<Item = &'i [String]> {
+        imports
+            .iter()
+            .filter(|import| {
+                matches!(import.kind, ImportKind::Glob) && !self.in_jvm_package(&import.path)
+            })
+            .map(|import| import.path.as_slice())
+    }
+
     /// Whether a Java or Kotlin path starts in a package of the workspace:
     /// its first segments are the package's directories, and the next is
     /// what one of them declares, or there is no next.
@@ -585,6 +604,13 @@ impl Binder {
                 module: self.module_symbol(context.module),
                 test: context.test,
                 bench: context.bench,
+                globs: match file.language {
+                    Language::Java | Language::Kotlin => self
+                        .outside_globs(&file.imports)
+                        .map(|path| path.join("."))
+                        .collect(),
+                    _ => Vec::new(),
+                },
                 body,
             });
         }

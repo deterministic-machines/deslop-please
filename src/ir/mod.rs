@@ -49,6 +49,9 @@ pub struct File {
     pub test: bool,
     /// It is a benchmark's, which times what it runs as its work.
     pub bench: bool,
+    /// What lies outside the workspace and gives the file every name it
+    /// holds, as its language names it: `java.time` for `import java.time.*`.
+    pub globs: Vec<Symbol>,
     /// What is written in it outside any def and any module written inside
     /// it: statements at the top of a script, macros among its items.
     pub body: Option<Node>,

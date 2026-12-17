@@ -1225,6 +1225,230 @@ class ZonesTest {
         let lines: Vec<u32> = program.clock_uses.iter().map(|used| used.line).collect();
         assert_eq!(lines, real, "{:?}", program.clock_uses);
     }
+
+    #[test]
+    fn a_star_import_gives_the_clock_a_test_calls() {
+        let temp = TempWorkspace::new("java-star-clock");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/p/a/LocalDate.java",
+            "package p.a;\n\npublic class LocalDate {\n    public static LocalDate now() { return new LocalDate(); }\n}\n",
+        );
+        write(
+            root,
+            "src/test/java/p/a/WaitTest.java",
+            r#"
+package p.a;
+
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.*;
+
+class WaitTest {
+    void waits() throws Exception {
+        TimeUnit.SECONDS.sleep(1);
+        Instant.now();
+        LocalDate.now();
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let calls: Vec<&str> = program.clock_uses.iter().map(|c| c.call).collect();
+        assert_eq!(
+            calls,
+            [
+                "java.util.concurrent.TimeUnit.SECONDS.sleep",
+                "java.time.Instant.now",
+            ],
+            "the workspace's `LocalDate` wins over `java.time.*`"
+        );
+    }
+
+    #[test]
+    fn a_star_import_of_another_library_gives_no_clock_of_java_time() {
+        let temp = TempWorkspace::new("java-star-other-clock");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/test/java/p/a/JodaTest.java",
+            r#"
+package p.a;
+
+import org.joda.time.*;
+
+class JodaTest {
+    void waits() {
+        Instant.now();
+        LocalDate.now();
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/java/p/b/StaticTest.java",
+            r#"
+package p.b;
+
+import static java.util.concurrent.TimeUnit.*;
+
+class StaticTest {
+    void waits() throws Exception {
+        SECONDS.sleep(1);
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let calls: Vec<&str> = program.clock_uses.iter().map(|c| c.call).collect();
+        assert_eq!(
+            calls,
+            ["java.util.concurrent.TimeUnit.SECONDS.sleep"],
+            "Joda's `Instant` is not `java.time.Instant`"
+        );
+    }
+
+    #[test]
+    fn a_class_named_like_a_package_hides_the_package_even_without_the_member() {
+        let temp = TempWorkspace::new("java-type-obscures");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/p/a/A.java",
+            "package p.a;\n\npublic class A {\n    public static int N = 1;\n}\n",
+        );
+        // `p` is a class of the same package, its supertype outside the
+        // workspace: `p.a` is a member of that class, never the package.
+        write(
+            root,
+            "src/main/java/app/p.java",
+            "package app;\n\npublic class p extends java.util.ArrayList<String> {}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Use.java",
+            r#"
+package app;
+
+class Use {
+    p.a.A field;
+
+    int read() {
+        return p.a.A.N;
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let n = item(&program, "A::N", ItemKind::Field);
+        let a = item(&program, "A", ItemKind::Type);
+        let read = item(&program, "Use::read", ItemKind::Function);
+        let field = item(&program, "Use::field", ItemKind::Field);
+        assert_eq!(references(&program, read, n), 0);
+        assert_eq!(references(&program, read, a), 0);
+        assert_eq!(references(&program, field, a), 0);
+    }
+
+    #[test]
+    fn a_local_or_a_field_named_like_a_package_hides_the_package() {
+        let temp = TempWorkspace::new("java-obscured");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/q/Queue.java",
+            "package q;\n\npublic class Queue {\n    public static final int LIMIT = 8;\n}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Box.java",
+            "package app;\n\nclass Box {\n    int LIMIT;\n}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Holder.java",
+            "package app;\n\nclass Holder {\n    Box Queue;\n}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Shadow.java",
+            r#"
+package app;
+
+class Shadow {
+    Holder q;
+
+    int local(Holder q) {
+        return q.Queue.LIMIT;
+    }
+
+    int field() {
+        return q.Queue.LIMIT;
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let package_limit = item(&program, "Queue::LIMIT", ItemKind::Constant);
+        let box_limit = item(&program, "Box::LIMIT", ItemKind::Field);
+        for name in ["Shadow::local", "Shadow::field"] {
+            let holder = item(&program, name, ItemKind::Function);
+            assert_eq!(references(&program, holder, package_limit), 0, "{name}");
+            assert_eq!(references(&program, holder, box_limit), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_a_file_imports_alone_from_outside_the_workspace_hides_the_package() {
+        let temp = TempWorkspace::new("java-import-obscures");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/p/a/A.java",
+            "package p.a;\n\npublic class A {\n    public static int N = 1;\n}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Hidden.java",
+            r#"
+package app;
+
+import com.lib.p;
+
+class Hidden {
+    int read() {
+        return p.a.A.N;
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/app/Seen.java",
+            r#"
+package app;
+
+class Seen {
+    int read() {
+        return p.a.A.N;
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let n = item(&program, "A::N", ItemKind::Field);
+        let hidden = item(&program, "Hidden::read", ItemKind::Function);
+        let seen = item(&program, "Seen::read", ItemKind::Function);
+        assert_eq!(references(&program, hidden, n), 0);
+        assert_eq!(references(&program, seen, n), 1);
+    }
+
     #[test]
     fn a_name_written_with_its_package_names_the_class_of_any_build() {
         let temp = TempWorkspace::new("java-qualified");
@@ -1292,97 +1516,6 @@ class Main {
     }
 
     #[test]
-    fn a_local_or_a_field_named_like_a_package_hides_the_package() {
-        let temp = TempWorkspace::new("java-obscured");
-        let root = temp.path();
-        write(root, "settings.gradle", "rootProject.name = 'x'\n");
-        write(
-            root,
-            "src/main/java/q/Queue.java",
-            "package q;\n\npublic class Queue {\n    public static final int LIMIT = 8;\n}\n",
-        );
-        write(
-            root,
-            "src/main/java/app/Box.java",
-            "package app;\n\nclass Box {\n    int LIMIT;\n}\n",
-        );
-        write(
-            root,
-            "src/main/java/app/Holder.java",
-            "package app;\n\nclass Holder {\n    Box Queue;\n}\n",
-        );
-        write(
-            root,
-            "src/main/java/app/Shadow.java",
-            r#"
-package app;
-
-class Shadow {
-    Holder q;
-
-    int local(Holder q) {
-        return q.Queue.LIMIT;
-    }
-
-    int field() {
-        return q.Queue.LIMIT;
-    }
-}
-"#,
-        );
-        let program = build(root);
-        let package_limit = item(&program, "Queue::LIMIT", ItemKind::Constant);
-        let box_limit = item(&program, "Box::LIMIT", ItemKind::Field);
-        for name in ["Shadow::local", "Shadow::field"] {
-            let holder = item(&program, name, ItemKind::Function);
-            assert_eq!(references(&program, holder, package_limit), 0, "{name}");
-            assert_eq!(references(&program, holder, box_limit), 1, "{name}");
-        }
-    }
-
-    #[test]
-    fn a_class_named_like_a_package_hides_the_package_even_without_the_member() {
-        let temp = TempWorkspace::new("java-type-obscures");
-        let root = temp.path();
-        write(root, "settings.gradle", "rootProject.name = 'x'\n");
-        write(
-            root,
-            "src/main/java/p/a/A.java",
-            "package p.a;\n\npublic class A {\n    public static int N = 1;\n}\n",
-        );
-        // `p` is a class of the same package, its supertype outside the
-        // workspace: `p.a` is a member of that class, never the package.
-        write(
-            root,
-            "src/main/java/app/p.java",
-            "package app;\n\npublic class p extends java.util.ArrayList<String> {}\n",
-        );
-        write(
-            root,
-            "src/main/java/app/Use.java",
-            r#"
-package app;
-
-class Use {
-    p.a.A field;
-
-    int read() {
-        return p.a.A.N;
-    }
-}
-"#,
-        );
-        let program = build(root);
-        let n = item(&program, "A::N", ItemKind::Field);
-        let a = item(&program, "A", ItemKind::Type);
-        let read = item(&program, "Use::read", ItemKind::Function);
-        let field = item(&program, "Use::field", ItemKind::Field);
-        assert_eq!(references(&program, read, n), 0);
-        assert_eq!(references(&program, read, a), 0);
-        assert_eq!(references(&program, field, a), 0);
-    }
-
-    #[test]
     fn a_package_outside_the_workspace_names_nothing() {
         let temp = TempWorkspace::new("java-foreign-package");
         let root = temp.path();
@@ -1419,52 +1552,6 @@ class Use {
         assert_eq!(references(&program, run, thing), 0);
         assert_eq!(references(&program, run, make), 0);
         assert_eq!(references(&program, run, local), 0);
-    }
-
-    #[test]
-    fn a_name_a_file_imports_alone_from_outside_the_workspace_hides_the_package() {
-        let temp = TempWorkspace::new("java-import-obscures");
-        let root = temp.path();
-        write(root, "settings.gradle", "rootProject.name = 'x'\n");
-        write(
-            root,
-            "src/main/java/p/a/A.java",
-            "package p.a;\n\npublic class A {\n    public static int N = 1;\n}\n",
-        );
-        write(
-            root,
-            "src/main/java/app/Hidden.java",
-            r#"
-package app;
-
-import com.lib.p;
-
-class Hidden {
-    int read() {
-        return p.a.A.N;
-    }
-}
-"#,
-        );
-        write(
-            root,
-            "src/main/java/app/Seen.java",
-            r#"
-package app;
-
-class Seen {
-    int read() {
-        return p.a.A.N;
-    }
-}
-"#,
-        );
-        let program = build(root);
-        let n = item(&program, "A::N", ItemKind::Field);
-        let hidden = item(&program, "Hidden::read", ItemKind::Function);
-        let seen = item(&program, "Seen::read", ItemKind::Function);
-        assert_eq!(references(&program, hidden, n), 0);
-        assert_eq!(references(&program, seen, n), 1);
     }
 
     #[test]

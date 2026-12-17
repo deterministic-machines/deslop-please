@@ -194,6 +194,24 @@ fn parts(name: &str) -> impl Iterator<Item = &str> {
     name.split(['/', '.', ':']).filter(|part| !part.is_empty())
 }
 
+/// Whether `symbol`, written in a file with `globs`, is `name` of a table:
+/// as it is, or as what one of the globs gives, so `Instant.now` after
+/// `import java.time.*` is `java.time.Instant.now`, and after `import
+/// org.joda.time.*` is not. Two globs cannot both give a type or a field,
+/// but each may give an overload of one function, so a name of one segment
+/// is read through the file's only glob.
+fn names(name: &str, symbol: &str, globs: &[String]) -> bool {
+    if parts(name).eq(parts(symbol)) {
+        return true;
+    }
+    if globs.len() > 1 && parts(symbol).nth(1).is_none() {
+        return false;
+    }
+    globs
+        .iter()
+        .any(|glob| parts(name).eq(parts(glob).chain(parts(symbol))))
+}
+
 /// A call of what keeps time, found in a file.
 struct Found<'w> {
     call: &'static str,
@@ -272,7 +290,9 @@ fn calls<'w>(code: &Code<'w>, place: &Place<'w>) -> Vec<Found<'w>> {
             if code.index.item(Some(symbol)).is_some() {
                 return;
             }
-            let Some(&(call, clock)) = table.iter().find(|(name, _)| parts(name).eq(parts(symbol)))
+            let Some(&(call, clock)) = table
+                .iter()
+                .find(|(name, _)| names(name, symbol, place.globs))
             else {
                 return;
             };
