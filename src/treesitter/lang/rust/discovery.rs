@@ -6,7 +6,7 @@
 //! becomes a module of its own, resolved with Rust's file layout rules,
 //! `#[path]`, and `#[cfg(..)]`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use toml::Value;
@@ -19,6 +19,7 @@ use crate::tree::NodeKind;
 use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout};
 
 use super::cfg::{self, CfgContext};
+use super::features;
 
 /// Discover the Rust packages, modules, and files below `root`.
 pub(crate) fn discover(
@@ -28,6 +29,7 @@ pub(crate) fn discover(
 ) -> Result<(), Error> {
     let root_manifest = read_manifest(root)?;
     let mut directories = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
     let has_package = root_manifest.get("package").is_some();
     if has_package {
         directories.push(root.to_path_buf());
@@ -44,7 +46,7 @@ pub(crate) fn discover(
                     .collect()
             })
             .unwrap_or_default();
-        let excludes: Vec<String> = workspace
+        excludes = workspace
             .get("exclude")
             .and_then(Value::as_array)
             .map(|members| {
@@ -76,13 +78,41 @@ pub(crate) fn discover(
     }
     let mut seen_directories = HashSet::new();
     directories.retain(|directory| seen_directories.insert(directory.clone()));
-    for directory in directories {
+    let mut members = Vec::with_capacity(directories.len());
+    let mut queued: HashSet<PathBuf> = directories
+        .iter()
+        .map(|directory| features::lexical(directory))
+        .collect();
+    let mut queue: VecDeque<PathBuf> = directories.into();
+    let normal_root = features::lexical(root);
+    let is_workspace = root_manifest.get("workspace").is_some();
+    while let Some(directory) = queue.pop_front() {
         let manifest = if directory == root {
             root_manifest.clone()
         } else {
             read_manifest(&directory)?
         };
-        let Some(spec) = package_spec(&directory, &manifest) else {
+        if is_workspace {
+            for path in features::path_dependencies(root, &root_manifest, &directory, &manifest) {
+                let normal = features::lexical(&path);
+                let Ok(relative) = normal.strip_prefix(&normal_root) else {
+                    continue;
+                };
+                if relative.as_os_str().is_empty()
+                    || matches_any(&slash_path(relative), &excludes)
+                    || !normal.join("Cargo.toml").is_file()
+                    || !queued.insert(normal.clone())
+                {
+                    continue;
+                }
+                queue.push_back(root.join(relative));
+            }
+        }
+        members.push((directory, manifest));
+    }
+    features::unify(root, &root_manifest, &members, configuration);
+    for (directory, manifest) in &members {
+        let Some(spec) = package_spec(directory, manifest) else {
             continue;
         };
         package_modules(layout, root, &spec, configuration);
@@ -106,6 +136,7 @@ struct PackageSpec {
     /// normalized package name.
     crate_name: String,
     manifest: Value,
+    directory: PathBuf,
     roots: Vec<Root>,
 }
 
@@ -225,6 +256,7 @@ fn package_spec(directory: &Path, manifest: &Value) -> Option<PackageSpec> {
         name,
         crate_name,
         manifest: manifest.clone(),
+        directory: directory.to_path_buf(),
         roots,
     })
 }
@@ -455,7 +487,11 @@ fn package_modules(
     layout
         .package_names
         .insert(spec.crate_name.clone(), package);
-    let features = cfg::enabled_features(&spec.manifest, configuration);
+    let features = cfg::enabled_features_with(
+        &spec.manifest,
+        configuration,
+        &features::requested_for(&spec.directory),
+    );
     let context = CfgContext::new(configuration, features);
     let mut walker = Walker {
         layout,

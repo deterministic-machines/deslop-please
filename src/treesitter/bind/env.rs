@@ -15,6 +15,7 @@ use crate::tree::NodeId;
 use crate::treesitter::lowered::{Decl, Import, ImportKind, Init, Lowered};
 
 use super::Binder;
+use super::scope::Place;
 use super::types::written;
 
 /// A local's name, and the workspace type it holds.
@@ -189,6 +190,7 @@ impl Reader<'_> {
             }
             (Language::Swift, Kind::Name) => Recv::Local(node.name().to_owned()),
             (_, Kind::Local) if node.name() == "self" => Recv::SelfValue,
+            (Language::Rust, Kind::Name) => Recv::Path(self.segments(node.name())),
             (_, Kind::Local) => Recv::Local(node.name().to_owned()),
             (_, Kind::Name) if node.name().contains("::") || !node.children.is_empty() => {
                 Recv::Path(self.segments(node.name()))
@@ -333,6 +335,14 @@ impl Reader<'_> {
     }
 }
 
+/// `ty` written on `line`, naming nothing.
+fn unnamed(mut ty: ir::Type, line: u32) -> ir::Type {
+    ty.symbol = None;
+    ty.line = line;
+    ty.args = ty.args.into_iter().map(|arg| unnamed(arg, line)).collect();
+    ty
+}
+
 /// The path of the type `new(T)` is given, through a pointer or
 /// parentheses.
 fn type_path(node: &ir::Node) -> Option<&str> {
@@ -353,7 +363,7 @@ impl Binder {
         entry: usize,
         reader: Reader<'_>,
     ) -> Env {
-        let module = self.scope_of(file, decl.scope);
+        let place = self.place(file, decl.scope);
         let mut env = Env::new();
         let jvm = matches!(reader.language, Language::Java | Language::Kotlin);
         let has_this = !jvm
@@ -375,7 +385,7 @@ impl Binder {
             let Some(ty) = param.ty.as_ref().and_then(|ty| self.written(file, ty)) else {
                 continue;
             };
-            if let Some(resolved) = self.resolve_written(module, &ty, self_type) {
+            if let Some(resolved) = self.resolve_written(place, &ty, self_type) {
                 env.insert(param.name.clone(), resolved);
             }
         }
@@ -385,8 +395,8 @@ impl Binder {
                 .as_ref()
                 .and_then(|ty| self.written(file, ty));
             let resolved = match (declared, &binding.init) {
-                (Some(ty), _) => self.resolve_written(module, &ty, self_type),
-                (None, Some(init)) => self.init_type(reader, module, &env, init),
+                (Some(ty), _) => self.resolve_written(place, &ty, self_type),
+                (None, Some(init)) => self.init_type(reader, place, &env, init),
                 (None, None) => None,
             };
             if let Some(resolved) = resolved {
@@ -407,7 +417,7 @@ impl Binder {
             }
             for (at, decl) in file.decls.iter().enumerate() {
                 let entry = self.files[index].decls[at];
-                let module = self.scope_of(index, decl.scope);
+                let place = self.place(index, decl.scope);
                 if file.language == Language::Kotlin
                     && let Some(param) = decl
                         .def
@@ -416,7 +426,7 @@ impl Binder {
                         .filter(|param| param.name == "this" && !param.receiver)
                     && let Some(ty) = param.ty.as_ref().and_then(|ty| written(file.language, ty))
                 {
-                    let receiver = self.extended_type(module, &ty, self.self_type(entry));
+                    let receiver = self.extended_type(place, &ty, self.self_type(entry));
                     let extended = outside_name(&ty);
                     let owner = self.entries[entry].owner;
                     self.module_extensions
@@ -438,7 +448,7 @@ impl Binder {
                         .iter()
                         .filter_map(|bound| written(file.language, bound))
                         .filter_map(|bound| {
-                            let resolved = self.resolve_written(module, &bound, None);
+                            let resolved = self.resolve_written(place, &bound, None);
                             if resolved.is_none()
                                 && let Some(last) = bound.path.last()
                             {
@@ -492,14 +502,14 @@ impl Binder {
                     else {
                         continue;
                     };
-                    let module = self.scope_of(index, decl.scope);
+                    let place = self.place(index, decl.scope);
                     let env: Env = self
                         .self_type(entry)
                         .map(|ty| ("this".to_owned(), ty))
                         .into_iter()
                         .collect();
                     if let Some(ty) =
-                        self.init_type(reader, module, &env, &Init::Value(body.clone()))
+                        self.init_type(reader, place, &env, &Init::Value(body.clone()))
                     {
                         self.field_types.insert(entry, ty);
                         changed = true;
@@ -512,23 +522,102 @@ impl Binder {
         }
     }
 
-    fn init_type(
+    /// The type each untyped Kotlin field holds when its value is a call of
+    /// a Kotlin function of the workspace that writes what it returns: `val
+    /// label = line(x)` holds what `line` returns. Taken once every file is
+    /// bound, it names nothing: the field's file never writes it, and a type
+    /// it does not write is no use of what it names. A Java field always
+    /// writes its type. Only a type that holds whatever the call is is
+    /// taken: not one of a function another language writes, whose names
+    /// read otherwise, nor one of an overloaded function, which the call
+    /// may not be, nor one a call fills in or a delegate stands for.
+    ///
+    /// The lowering takes a call of a capitalized name for a constructor;
+    /// when the name is a function's, `Button()`, the type it gave names
+    /// that function, and is replaced by what the function returns, or by
+    /// none.
+    pub(super) fn returned_field_types(
         &self,
-        reader: Reader<'_>,
-        module: NodeId,
-        env: &Env,
-        init: &Init,
-    ) -> Option<usize> {
+        files: &[Lowered],
+    ) -> Vec<(usize, usize, Option<ir::Type>)> {
+        let mut found = Vec::new();
+        let mut functions: HashMap<(NodeId, Option<usize>, &str), usize> = HashMap::new();
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == DefKind::Function)
+        {
+            *functions
+                .entry((entry.owner, entry.parent, entry.name.as_str()))
+                .or_default() += 1;
+        }
+        for (index, file) in files.iter().enumerate() {
+            if file.language != Language::Kotlin {
+                continue;
+            }
+            let reader = Reader {
+                language: file.language,
+                receiver: None,
+                imports: &file.imports,
+            };
+            for (at, decl) in file.decls.iter().enumerate() {
+                let (DefKind::Field, Some(body)) = (decl.def.kind, &decl.def.body) else {
+                    continue;
+                };
+                if file.opaque.contains(&at) {
+                    continue;
+                }
+                let Some(Value::Call(callee)) = reader.value(body) else {
+                    continue;
+                };
+                let entry = self.files[index].decls[at];
+                let place = self.place(index, decl.scope);
+                let env: Env = self
+                    .self_type(entry)
+                    .map(|ty| ("this".to_owned(), ty))
+                    .into_iter()
+                    .collect();
+                let Some(function) = self
+                    .resolve_callee(place, &env, reader.language, &callee)
+                    .map(|function| &self.entries[function])
+                    .filter(|function| function.kind == DefKind::Function)
+                else {
+                    continue;
+                };
+                let named = decl.def.ty.as_ref().map(|ty| ty.symbol.as_ref());
+                if named.is_some_and(|symbol| symbol != Some(&function.symbol)) {
+                    continue;
+                }
+                let returned = function
+                    .decl
+                    .filter(|_| {
+                        functions[&(function.owner, function.parent, function.name.as_str())] == 1
+                    })
+                    .filter(|&(file, at)| {
+                        files[file].language == Language::Kotlin
+                            && !files[file].opaque.contains(&at)
+                    })
+                    .and_then(|(file, at)| files[file].decls[at].def.ty.as_ref())
+                    .map(|returned| unnamed(returned.clone(), decl.def.line));
+                if returned.is_some() || named.is_some() {
+                    found.push((index, at, returned));
+                }
+            }
+        }
+        found
+    }
+
+    fn init_type(&self, reader: Reader<'_>, place: Place, env: &Env, init: &Init) -> Option<usize> {
         match init {
             Init::Value(node) => match reader.value(node)? {
-                Value::Struct(path) => self.type_from_path(module, env, &path),
-                Value::Call(callee) => self.callee_return(module, env, reader.language, &callee),
+                Value::Struct(path) => self.type_from_path(place, env, &path),
+                Value::Call(callee) => self.callee_return(place, env, reader.language, &callee),
                 Value::Chain { base, fields } => {
                     let chain = Recv::Chain {
                         base: Box::new(base),
                         fields,
                     };
-                    match self.eval_receiver(module, env, reader.language, &chain)? {
+                    match self.eval_receiver(place, env, reader.language, &chain)? {
                         Found::Type(ty) => Some(ty),
                         Found::Module(_) => None,
                     }
@@ -542,22 +631,29 @@ impl Binder {
                 let Value::Call(callee) = reader.value(call)? else {
                     return None;
                 };
-                let function = self.resolve_callee(module, env, reader.language, &callee)?;
+                let function = self.resolve_callee(place, env, reader.language, &callee)?;
                 self.return_tuple_types
                     .get(&function)?
                     .get(*index)
                     .copied()
                     .flatten()
             }
+            Init::Field { path, name } => {
+                let owner = self
+                    .resolve_path_in_env(place, env, path)
+                    .or_else(|| self.type_from_path(place, env, path))?;
+                let field = self.type_fields.get(&owner)?.get(name)?;
+                self.field_types.get(field).copied()
+            }
             Init::VariantPayload { path, index } => {
-                let variant = self.resolve_path_in_env(module, env, path)?;
+                let variant = self.resolve_path_in_env(place, env, path)?;
                 let field = self.type_fields.get(&variant)?.get(&index.to_string())?;
                 self.field_types.get(field).copied()
             }
         }
     }
 
-    fn type_from_path(&self, module: NodeId, env: &Env, path: &[String]) -> Option<usize> {
+    fn type_from_path(&self, place: Place, env: &Env, path: &[String]) -> Option<usize> {
         if let [name] = path {
             if let Some(&ty) = env.get(name) {
                 return Some(ty);
@@ -570,28 +666,28 @@ impl Binder {
             path: path.to_vec(),
             args: Vec::new(),
         };
-        self.resolve_written(module, &ty, None)
+        self.resolve_written(place, &ty, None)
     }
 
-    fn resolve_path_in_env(&self, module: NodeId, env: &Env, segments: &[String]) -> Option<usize> {
+    fn resolve_path_in_env(&self, place: Place, env: &Env, segments: &[String]) -> Option<usize> {
         if let [first, member] = segments
             && first == "Self"
         {
             let ty = *env.get("self")?;
             return self.member_of_type(ty, member, true);
         }
-        if self.tree.node(module).language == Some(Language::Swift)
+        if self.tree.node(place.module).language == Some(Language::Swift)
             && let Some(&self_ty) = env.get("self")
             && let Some(found) = self.resolve_nested_from(self_ty, segments)
         {
             return Some(found);
         }
-        self.resolve_path(module, segments)
+        self.resolve_path(place, segments)
     }
 
     /// The def a path written as code names: `Self` is the type `self` is,
     /// and a local's name names no def.
-    pub(super) fn path_ref(&self, module: NodeId, env: &Env, segments: &[String]) -> Option<usize> {
+    pub(super) fn path_ref(&self, place: Place, env: &Env, segments: &[String]) -> Option<usize> {
         let first = segments.first()?;
         if segments.len() == 1 {
             if first == "Self" {
@@ -601,21 +697,21 @@ impl Binder {
                 return None;
             }
         }
-        self.resolve_path_in_env(module, env, segments)
+        self.resolve_path_in_env(place, env, segments)
     }
 
     /// The member `member` of what `receiver` is: a method first when it is
     /// called, a field first when it is not.
     pub(super) fn member_ref(
         &self,
-        module: NodeId,
+        place: Place,
         env: &Env,
         language: Language,
         receiver: &Recv,
         member: &str,
         is_call: bool,
     ) -> Option<usize> {
-        match self.eval_receiver(module, env, language, receiver)? {
+        match self.eval_receiver(place, env, language, receiver)? {
             Found::Module(node) => self.module_member(node, member),
             Found::Type(ty) => self.member_of_type(ty, member, is_call),
         }
@@ -626,22 +722,22 @@ impl Binder {
     /// extends `Foo`.
     fn extended_type(
         &self,
-        module: NodeId,
+        place: Place,
         ty: &super::types::Written,
         self_type: Option<usize>,
     ) -> Option<usize> {
-        self.resolve_written_direct(module, ty, self_type)
+        self.resolve_written_direct(place, ty, self_type)
             .or_else(|| {
                 let (_, class) = ty.path.split_last()?;
                 let class = super::types::Written {
                     path: class.to_vec(),
                     args: Vec::new(),
                 };
-                self.resolve_written_direct(module, &class, self_type)
+                self.resolve_written_direct(place, &class, self_type)
             })
     }
 
-    /// The Kotlin extension named `name` in scope in `module` that a call on
+    /// The Kotlin extension named `name` in scope at `place` that a call on
     /// `receiver` calls. A wrong edge costs more than a missing one, so a
     /// call binds only when the extensions that fit what is known of its
     /// receiver all extend one type. One of the receiver's workspace type, or
@@ -654,11 +750,11 @@ impl Binder {
     /// since a member wins over an extension.
     pub(super) fn extension_for(
         &self,
-        module: NodeId,
+        place: Place,
         receiver: Extended<'_>,
         name: &str,
     ) -> Option<usize> {
-        let levels = self.extension_levels(module, name);
+        let levels = self.extension_levels(place, name);
         let outside = |fits: &dyn Fn(&str) -> bool| {
             levels.iter().find_map(|level| {
                 one_receiver(
@@ -707,30 +803,22 @@ impl Binder {
         .is_some()
     }
 
-    /// The extensions named `name` in scope in `module`, in the order Kotlin
-    /// looks for them: the module's own, then those of an explicit import's
-    /// module, then those of each star import. Each comes with whether only
-    /// the exported ones of it are visible.
-    fn extension_levels(&self, module: NodeId, name: &str) -> Vec<(&[Extension], bool)> {
+    /// The extensions named `name` in scope at `place`, in the order Kotlin
+    /// looks for them: its module's own, then those of the module of what
+    /// its file imports, then those of each star import. Each comes with
+    /// whether only the exported ones of it are visible.
+    fn extension_levels(&self, place: Place, name: &str) -> Vec<(&[Extension], bool)> {
+        let module = place.module;
         let declared_in = |owner: NodeId, name: &str| {
             self.module_extensions
                 .get(&owner)
                 .and_then(|names| names.get(name))
                 .map(|candidates| (candidates.as_slice(), owner != module))
         };
-        let imported = self
-            .module_imports
-            .get(&module)
-            .and_then(|imports| imports.get(name))
-            .and_then(|&imported| {
-                declared_in(self.entries[imported].owner, &self.entries[imported].name)
-            });
-        let globs = self
-            .module_globs
-            .get(&module)
-            .into_iter()
-            .flatten()
-            .filter_map(|&glob| declared_in(glob, name));
+        let imported = self.imported(place, name).and_then(|imported| {
+            declared_in(self.entries[imported].owner, &self.entries[imported].name)
+        });
+        let globs = self.globs(place).filter_map(|glob| declared_in(glob, name));
         declared_in(module, name)
             .into_iter()
             .chain(imported)
@@ -743,7 +831,7 @@ impl Binder {
     /// type outside the workspace is told apart by. A local declared later
     /// with a type of the workspace, or with none, is no longer one of them.
     pub(super) fn outside_locals(&self, file: usize, decl: &Decl, entry: usize) -> Outside {
-        let module = self.scope_of(file, decl.scope);
+        let place = self.place(file, decl.scope);
         let self_type = self.self_type(entry);
         let mut outside = Outside::new();
         let params = decl
@@ -758,7 +846,7 @@ impl Binder {
             .map(|binding| (&binding.name, binding.declared.as_ref()));
         for (name, ty) in params.chain(bindings) {
             match ty.and_then(|ty| self.written(file, ty)) {
-                Some(ty) if self.resolve_written(module, &ty, self_type).is_none() => {
+                Some(ty) if self.resolve_written(place, &ty, self_type).is_none() => {
                     if let Some(last) = outside_name(&ty) {
                         outside.insert(name.clone(), last.to_owned());
                     }
@@ -820,20 +908,20 @@ impl Binder {
 
     fn resolve_callee(
         &self,
-        module: NodeId,
+        place: Place,
         env: &Env,
         language: Language,
         callee: &Callee,
     ) -> Option<usize> {
         match callee {
-            Callee::Path(segments) => self.resolve_path_in_env(module, env, segments),
+            Callee::Path(segments) => self.resolve_path_in_env(place, env, segments),
             Callee::Method { receiver, method } => {
-                match self.eval_receiver(module, env, language, receiver)? {
+                match self.eval_receiver(place, env, language, receiver)? {
                     Found::Type(ty) => self
                         .inherited(ty, |ty| self.type_methods.get(&ty)?.get(method).copied())
                         .or_else(|| {
                             (language == Language::Kotlin)
-                                .then(|| self.extension_for(module, Extended::Type(ty), method))
+                                .then(|| self.extension_for(place, Extended::Type(ty), method))
                                 .flatten()
                         }),
                     Found::Module(target) => self.module_member(target, method),
@@ -845,18 +933,18 @@ impl Binder {
     /// The workspace type a call returns.
     fn callee_return(
         &self,
-        module: NodeId,
+        place: Place,
         env: &Env,
         language: Language,
         callee: &Callee,
     ) -> Option<usize> {
         match callee {
             Callee::Path(segments) => {
-                let entry = self.resolve_path_in_env(module, env, segments)?;
+                let entry = self.resolve_path_in_env(place, env, segments)?;
                 self.returned(entry)
             }
             Callee::Method { receiver, method } => {
-                match self.eval_receiver(module, env, language, receiver)? {
+                match self.eval_receiver(place, env, language, receiver)? {
                     Found::Type(ty) => {
                         if let Some(member) = self
                             .inherited(ty, |ty| self.type_methods.get(&ty)?.get(method).copied())
@@ -864,8 +952,7 @@ impl Binder {
                             return self.returned(member);
                         }
                         if language == Language::Kotlin
-                            && let Some(ext) =
-                                self.extension_for(module, Extended::Type(ty), method)
+                            && let Some(ext) = self.extension_for(place, Extended::Type(ty), method)
                         {
                             return self.returned(ext);
                         }
@@ -887,11 +974,11 @@ impl Binder {
         }
     }
 
-    /// What `expression` evaluates to, when it is a type or a module of the
+    /// What `expression` evaluates to, when it is a type or a place of the
     /// workspace.
     pub(super) fn eval_receiver(
         &self,
-        module: NodeId,
+        place: Place,
         env: &Env,
         language: Language,
         expression: &Recv,
@@ -919,13 +1006,15 @@ impl Binder {
                         return Some(Found::Type(ty));
                     }
                 }
-                let Some(entry) = self.resolve_path(module, segments) else {
-                    if let [name] = segments.as_slice() {
-                        return self
-                            .implicit_self_member_type(language, env, name)
-                            .map(Found::Type);
+                let Some(entry) = self.resolve_path(place, segments) else {
+                    if let [name] = segments.as_slice()
+                        && let Some(ty) = self.implicit_self_member_type(language, env, name)
+                    {
+                        return Some(Found::Type(ty));
                     }
-                    return None;
+                    return self
+                        .qualified_start(place, env, language, expression, &[])
+                        .map(|(found, _)| found);
                 };
                 let found = &self.entries[entry];
                 match found.kind {
@@ -934,57 +1023,123 @@ impl Binder {
                     _ => None,
                 }
             }
-            Recv::Chain { base, fields } => {
-                let mut current = self.eval_receiver(module, env, language, base)?;
-                let getter_properties = matches!(language, Language::Swift | Language::Kotlin);
-                for field in fields {
-                    current = match current {
-                        Found::Type(ty) => {
-                            let next = self
-                                .inherited(ty, |ty| {
-                                    let field = self.type_fields.get(&ty)?.get(field)?;
-                                    self.field_types.get(field).copied()
-                                })
-                                .or_else(|| {
-                                    let member = self.inherited(ty, |ty| {
-                                        self.type_methods.get(&ty)?.get(field).copied()
-                                    })?;
-                                    match self.entries[member].kind {
-                                        DefKind::Type => Some(self.resolve_alias(member)),
-                                        _ if getter_properties => {
-                                            self.return_types.get(&member).copied()
-                                        }
-                                        _ => None,
-                                    }
-                                })
-                                .or_else(|| {
-                                    (language == Language::Kotlin)
-                                        .then(|| {
-                                            self.extension_for(module, Extended::Type(ty), field)
-                                        })
-                                        .flatten()
-                                        .and_then(|ext| self.return_types.get(&ext).copied())
-                                })?;
-                            Found::Type(next)
-                        }
-                        Found::Module(node) => {
-                            let entry = self.module_member(node, field)?;
-                            let found = &self.entries[entry];
-                            match found.kind {
-                                DefKind::Type => Found::Type(entry),
-                                DefKind::Package | DefKind::Module => Found::Module(found.module?),
-                                _ => return None,
-                            }
-                        }
-                    };
-                }
-                Some(current)
-            }
+            Recv::Chain { base, fields } => self
+                .eval_receiver(place, env, language, base)
+                .and_then(|found| self.eval_fields(place, language, found, fields))
+                .or_else(|| {
+                    let (found, fields) =
+                        self.qualified_start(place, env, language, base, fields)?;
+                    self.eval_fields(place, language, found, fields)
+                }),
             Recv::Call(callee) => self
-                .callee_return(module, env, language, callee)
+                .callee_return(place, env, language, callee)
                 .map(Found::Type),
             Recv::Unknown => None,
         }
+    }
+
+    /// What the fields `fields` of `current` are, one after another.
+    fn eval_fields(
+        &self,
+        place: Place,
+        language: Language,
+        mut current: Found,
+        fields: &[String],
+    ) -> Option<Found> {
+        let getter_properties = matches!(language, Language::Swift | Language::Kotlin);
+        for field in fields {
+            current = match current {
+                Found::Type(ty) => {
+                    let next = self
+                        .inherited(ty, |ty| {
+                            let field = self.type_fields.get(&ty)?.get(field)?;
+                            self.field_types.get(field).copied()
+                        })
+                        .or_else(|| {
+                            let member = self.inherited(ty, |ty| {
+                                self.type_methods.get(&ty)?.get(field).copied()
+                            })?;
+                            match self.entries[member].kind {
+                                DefKind::Type => Some(self.resolve_alias(member)),
+                                _ if getter_properties => self.return_types.get(&member).copied(),
+                                _ => None,
+                            }
+                        })
+                        .or_else(|| {
+                            (language == Language::Kotlin)
+                                .then(|| self.extension_for(place, Extended::Type(ty), field))
+                                .flatten()
+                                .and_then(|ext| self.return_types.get(&ext).copied())
+                        })?;
+                    Found::Type(next)
+                }
+                Found::Module(node) => {
+                    let entry = self.module_member(node, field)?;
+                    let found = &self.entries[entry];
+                    match found.kind {
+                        DefKind::Type => Found::Type(entry),
+                        DefKind::Package | DefKind::Module => Found::Module(found.module?),
+                        _ => return None,
+                    }
+                }
+            };
+        }
+        Some(current)
+    }
+
+    /// Where a Java or Kotlin chain of fields on a name starts when the
+    /// name is a package's, as `p.a.Queue.LIMIT`: the type or package the
+    /// longest start of the chain names, and the fields after it. The
+    /// longest start, not the name alone, picks among the builds that
+    /// hold its first packages. A name the code can see as anything else
+    /// hides the package, as Java's obscuring rule has it, even when what
+    /// it names has no such field.
+    fn qualified_start<'f>(
+        &self,
+        place: Place,
+        env: &Env,
+        language: Language,
+        base: &Recv,
+        fields: &'f [String],
+    ) -> Option<(Found, &'f [String])> {
+        let Recv::Path(start) = base else {
+            return None;
+        };
+        let first = start.first()?;
+        if matches!(first.as_str(), "this" | "self" | "Self" | "super")
+            || env.contains_key(first)
+            || self.sees(place, first)
+            || self.implicit_self_member(language, env, first).is_some()
+        {
+            return None;
+        }
+        let path: Vec<String> = start.iter().chain(fields).cloned().collect();
+        (start.len()..=path.len()).rev().find_map(|end| {
+            let entry = self.resolve_qualified(place, &path[..end])?;
+            let found = match self.entries[entry].kind {
+                DefKind::Type => Found::Type(self.resolve_alias(entry)),
+                DefKind::Package | DefKind::Module => Found::Module(self.entries[entry].module?),
+                _ => return None,
+            };
+            Some((found, &fields[end - start.len()..]))
+        })
+    }
+
+    /// The unqualified member of `self` (Swift) or `this` (Java/Kotlin) a
+    /// name is, following supertypes, whether or not its type is known.
+    fn implicit_self_member(&self, language: Language, env: &Env, name: &str) -> Option<usize> {
+        let self_ty = match language {
+            Language::Swift => *env.get("self")?,
+            Language::Java | Language::Kotlin => *env.get("this")?,
+            _ => return None,
+        };
+        self.inherited(self_ty, |ty| {
+            self.type_fields
+                .get(&ty)
+                .and_then(|fields| fields.get(name))
+                .or_else(|| self.type_methods.get(&ty)?.get(name))
+                .copied()
+        })
     }
 
     /// The workspace type of an unqualified member of `self` (Swift) or `this`

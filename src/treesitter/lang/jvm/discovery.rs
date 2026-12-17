@@ -11,7 +11,9 @@ use ignore::WalkBuilder;
 use super::{BUILD_FILES, is_build, is_build_root};
 use crate::Error;
 use crate::tree::{NodeId, NodeKind};
-use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout, relative_path};
+use crate::treesitter::lang::{
+    DiscoveredFile, Language, WorkspaceLayout, read_source, read_text, relative_path,
+};
 
 /// Directories a build writes its output to. Discovery skips them when they sit
 /// in a build.
@@ -66,10 +68,9 @@ pub(in crate::treesitter::lang) fn discover(
                 package
             }
         };
-        // Read lossily, as lowering reads it, so a file that is not UTF-8
-        // keeps its package.
-        let bytes = fs::read(path).unwrap_or_default();
-        let source = String::from_utf8_lossy(&bytes);
+        // Read as lowering reads it, so a file that is not UTF-8 or starts
+        // with a byte-order mark keeps its package.
+        let source = read_source(path);
         let mut module = package;
         for segment in declared_package(&source) {
             module = layout.tree.child(module, NodeKind::Module, &segment);
@@ -187,7 +188,7 @@ fn build_name(root: &Path, build_dir: &Path) -> String {
             .then(|| {
                 ["settings.gradle.kts", "settings.gradle"]
                     .iter()
-                    .find_map(|file| fs::read_to_string(root.join(file)).ok())
+                    .find_map(|file| read_text(&root.join(file)).ok())
                     .and_then(|settings| root_project_name(&settings))
             })
             .flatten()

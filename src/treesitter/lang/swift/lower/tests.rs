@@ -119,6 +119,15 @@ extension Queue {
         .find(|d| d.name == "count" && d.def.kind == DefKind::Function)
         .expect("computed property count lowered as function");
     assert!(count.def.params.first().is_some_and(|p| p.receiver));
+    assert!(!count.def.constructor);
+
+    let init = lowered
+        .decls
+        .iter()
+        .find(|d| d.name == "init" && d.def.kind == DefKind::Function)
+        .expect("initializer");
+    assert!(init.def.constructor, "an initializer is a constructor");
+    assert!(init.def.params.iter().all(|p| !p.receiver));
 
     let push = lowered
         .decls
