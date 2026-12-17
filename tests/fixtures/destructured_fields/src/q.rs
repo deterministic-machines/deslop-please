@@ -14,3 +14,17 @@ impl Q {
     pub fn new() -> Q { Q { items: Vec::new(), count: 0, inner: Inner { n: 0 }, tag: 0, flag: false, log: Vec::new(), limit: 8 } }
     pub fn full(&self) -> bool { self.items.len() + self.count + self.inner.n as usize + self.log.len() >= self.limit }
 }
+
+/// Hands out its fields through getters that take `self` apart, and does no
+/// work of its own: what outside code does with them leaks nothing.
+pub struct R {
+    pub(crate) items: Vec<Item>,
+    pub(crate) count: usize,
+    limit: usize,
+}
+impl R {
+    pub fn new() -> R { R { items: Vec::new(), count: 0, limit: 8 } }
+    pub fn items(&self) -> &Vec<Item> { let Self { items, .. } = self; items }
+    pub fn count(&self) -> usize { let R { count, .. } = *self; count }
+    pub fn limit(&self) -> usize { let R { limit, .. } = self; *limit }
+}

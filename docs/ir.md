@@ -269,6 +269,11 @@ only holds its parts.
 - A macro is an `op` with its `!`, holding the arguments that parse as
   code. `vec!` builds a value and is an `other`. A method's turbofish
   holds the member and its types. A struct literal is a `new`.
+- A struct pattern borrows each field it names, `&mut` when written
+  `ref mut` and `&` otherwise, before what the field binds. The field is
+  one of the value the pattern takes apart when that value is a variable,
+  borrowed or dereferenced: `let Self { items, .. } = self` reads
+  `self.items`. Otherwise it is one of the type the pattern names.
 - An attribute holds its path, arguments or value as written. Conditional
   compilation leaves out inactive code. A trait's `impl` and its members
   carry the implemented type.
@@ -579,7 +584,7 @@ resolve it.
   a thing is defined (`std::sync::poison::mutex::Mutex`); a syntax-only one
   knows how it is imported (`std::sync::Mutex`). The tables will need both.
 - **Patterns.** A pattern's parts are kept, but not which part of the value
-  each name takes.
+  each name takes, except the fields a Rust struct pattern names.
 - **Macros.** A syntax-only producer reads a macro's arguments as code when
   they parse as such; what does not parse is read as far as it does.
 - **Visibility.** `exported` is one bit. How far a def can be seen

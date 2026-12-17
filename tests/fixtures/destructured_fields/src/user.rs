@@ -29,3 +29,8 @@ pub fn by_if_let(q: Option<&mut Q>) {
         log.push(Item { v: 2 });
     }
 }
+
+pub fn by_getters(r: &mut R) {
+    r.items.push(Item { v: 3 });
+    r.count += 1;
+}
