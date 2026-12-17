@@ -1466,4 +1466,65 @@ class Seen {
         assert_eq!(references(&program, hidden, n), 0);
         assert_eq!(references(&program, seen, n), 1);
     }
+
+    #[test]
+    fn a_package_two_other_builds_declare_the_class_of_names_nothing() {
+        let temp = TempWorkspace::new("java-qualified-two-builds");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        for build in ["one", "two"] {
+            write(root, &format!("{build}/build.gradle"), "");
+            write(
+                root,
+                &format!("{build}/src/main/java/p/q/Queue.java"),
+                "package p.q;\n\npublic class Queue {\n    public static final int LIMIT = 8;\n}\n",
+            );
+        }
+        write(
+            root,
+            "one/src/main/java/p/one/Own.java",
+            r#"
+package p.one;
+
+class Own {
+    int read() {
+        return p.q.Queue.LIMIT;
+    }
+}
+"#,
+        );
+        write(root, "app/build.gradle", "");
+        write(
+            root,
+            "app/src/main/java/p/app/Main.java",
+            r#"
+package p.app;
+
+class Main {
+    int read() {
+        return p.q.Queue.LIMIT;
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let limits: Vec<ItemId> = program
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.name == "Queue::LIMIT")
+            .map(|(index, _)| ItemId::new(index))
+            .collect();
+        assert_eq!(limits.len(), 2);
+        let main = item(&program, "Main::read", ItemKind::Function);
+        for &limit in &limits {
+            assert_eq!(references(&program, main, limit), 0);
+        }
+        let own = item(&program, "Own::read", ItemKind::Function);
+        let bound: usize = limits
+            .iter()
+            .map(|&limit| references(&program, own, limit))
+            .sum();
+        assert_eq!(bound, 1, "the importing file's own build wins");
+    }
 }

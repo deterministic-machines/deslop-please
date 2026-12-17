@@ -522,9 +522,10 @@ impl Binder {
     /// `p.a.Queue.LIMIT` does: the longest start of the path that is a
     /// package of a Java or Kotlin build, what that package declares next,
     /// and that def's members. A path of package names alone names the
-    /// package. Of the builds that hold the package, one that declares the
-    /// next segment wins, the build `place` is in first, as an import
-    /// chooses.
+    /// package. Of the builds that hold the package and declare the next
+    /// segment, the build of `place` wins, else the only other one, as an
+    /// import chooses; of several other builds none wins, and the path
+    /// names nothing.
     pub(super) fn resolve_qualified(&self, place: Place, segments: &[String]) -> Option<usize> {
         let module = place.module;
         if !matches!(
@@ -542,7 +543,7 @@ impl Binder {
         });
         for split in (1..=segments.len()).rev() {
             let (package, rest) = segments.split_at(split);
-            let found = builds
+            let found: Vec<(NodeId, usize)> = builds
                 .clone()
                 .filter_map(|build| {
                     let package = package.iter().try_fold(build, |module, segment| {
@@ -552,15 +553,18 @@ impl Binder {
                         Some(name) => *self.module_decls.get(&package)?.get(name)?,
                         None => *self.module_entries.get(&package)?,
                     };
-                    Some(((build != own, build), entry))
+                    Some((build, entry))
                 })
-                .min_by_key(|&(order, _)| order);
-            if let Some((_, entry)) = found {
-                return rest
-                    .iter()
-                    .skip(1)
-                    .try_fold(entry, |entry, member| self.member_any(entry, member));
-            }
+                .collect();
+            let entry = match (found.iter().find(|&&(build, _)| build == own), &found[..]) {
+                (Some(&(_, entry)), _) | (None, &[(_, entry)]) => entry,
+                (None, []) => continue,
+                (None, _) => return None,
+            };
+            return rest
+                .iter()
+                .skip(1)
+                .try_fold(entry, |entry, member| self.member_any(entry, member));
         }
         None
     }
