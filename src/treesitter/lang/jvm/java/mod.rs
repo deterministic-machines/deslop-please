@@ -533,10 +533,12 @@ class ZonesTest {
         LocalDate.now(Zones.FIXED);
     }
 
-    void unknown(Source source) {
+    void unknown(Source source, Object any) {
         var given = source.next();
         LocalDate.now(given);
         LocalDate.now(source.next());
+        LocalDate.now((Clock) any);
+        LocalDate.now((ZoneId) any); // real
     }
 }
 "#;

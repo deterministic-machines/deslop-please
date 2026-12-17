@@ -420,6 +420,14 @@ class ZonesTest {
         LocalDate.now(given)
         LocalDate.now(source.next())
     }
+
+    fun scopes(zone: Clock, flag: Boolean) {
+        if (flag) {
+            val zone = ZoneId.of("UTC")
+            LocalDate.now(zone) // real
+        }
+        LocalDate.now(zone)
+    }
 }
 "#;
         write(root, "src/test/kotlin/com/example/time/ZonesTest.kt", test);

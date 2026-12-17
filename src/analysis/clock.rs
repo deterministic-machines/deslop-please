@@ -7,7 +7,7 @@
 use super::code::{Code, Place};
 use super::lang::{self, is_callee};
 use super::{ClockUse, FileId, ItemId, Language, Program};
-use crate::ir::{Kind, Node, Type};
+use crate::ir::{DefKind, Kind, Node, Type};
 
 /// What a call does with time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +147,37 @@ const SWIFT: &[(&str, Clock)] = &[
     ("Foundation.Timer.scheduledTimer", Real),
 ];
 
+/// The calls of a table that can be handed the clock they read, and the
+/// types of a value that leave them reading the real one instead:
+/// `LocalDate.now(clock)` reads `clock`, `LocalDate.now(zone)` the real
+/// clock in `zone`.
+struct HandedAClock {
+    calls: &'static [&'static str],
+    real: &'static [&'static str],
+}
+
+const JVM_HANDED_A_CLOCK: HandedAClock = HandedAClock {
+    calls: &[
+        "java.time.Instant.now",
+        "java.time.LocalDate.now",
+        "java.time.LocalDateTime.now",
+        "java.time.LocalTime.now",
+        "java.time.OffsetDateTime.now",
+        "java.time.ZonedDateTime.now",
+    ],
+    real: &["java.time.ZoneId", "java.time.ZoneOffset"],
+};
+
+fn handed_a_clock(language: Language) -> &'static HandedAClock {
+    match language {
+        Language::Java | Language::Kotlin => &JVM_HANDED_A_CLOCK,
+        _ => &HandedAClock {
+            calls: &[],
+            real: &[],
+        },
+    }
+}
+
 fn keeping_time(language: Language) -> &'static [(&'static str, Clock)] {
     match language {
         Language::Rust => RUST,
@@ -248,18 +279,18 @@ fn calls<'w>(code: &Code<'w>, place: &Place<'w>) -> Vec<Found<'w>> {
             let call_args = is_callee(node, above)
                 .then(|| above.last().and_then(|call| call.children.get(1..)))
                 .flatten();
-            // `Instant.now(clock)` / `LocalDate.now(clock)` inject a `Clock`
-            // rather than reading the system clock. Only 0-arg `now()` or
-            // `now(ZoneId/ZoneOffset)` reads the real clock.
-            if matches!(language, Language::Java | Language::Kotlin)
-                && call.starts_with("java.time.")
-                && call.ends_with(".now")
+            // A call that can be handed a clock reads that clock instead of
+            // the real one, unless it is given none, or given a value the IR
+            // shows is of a type that leaves it on the real clock. A value
+            // whose type cannot be told is taken for a clock: a report on an
+            // injected clock costs more than a missed one.
+            let given = handed_a_clock(language);
+            if given.calls.contains(&call)
                 && let Some(args) = call_args
                 && !args.is_empty()
-                && (call == "java.time.Instant.now"
-                    || !args
-                        .iter()
-                        .any(|arg| holds_zone(code, Some(place), arg, BINDINGS)))
+                && !args
+                    .iter()
+                    .any(|arg| is_of(code, Some(place), arg, given.real, BINDINGS))
             {
                 return;
             }
@@ -333,52 +364,87 @@ fn starts_paused(annotation: &Node) -> bool {
         })
 }
 
-/// How many names a `java.time.*.now(arg)` argument is followed through to
-/// the value it is bound to.
+/// How many names a value is followed through to the value it is bound to.
 const BINDINGS: u8 = 8;
 
-/// Whether a JVM `java.time.*.now(arg)` argument holds a `ZoneId` or
-/// `ZoneOffset`, which still reads the real clock, rather than an injected
-/// `Clock`. A local, or a workspace constant or field, is known by the type
+/// Whether the value `node` is of one of `types`, as the IR tells it. A
+/// local, or a field or constant of the workspace, is known by the type
 /// written on it, or failing one by the value it is bound to; a call of a
-/// workspace function by the type it returns. What cannot be told is taken
-/// for a `Clock`. `place` holds the locals, and is `None` in the value of a
-/// workspace item.
-fn holds_zone(code: &Code<'_>, place: Option<&Place<'_>>, node: &Node, depth: u8) -> bool {
+/// workspace function by the type it returns; a value outside the workspace
+/// by the type it is a member of, as `ZoneId.of("UTC")` and `ZoneOffset.UTC`
+/// are. What cannot be told is of none. `place` holds the locals, and is
+/// `None` in the value of a workspace def.
+fn is_of(
+    code: &Code<'_>,
+    place: Option<&Place<'_>>,
+    node: &Node,
+    types: &[&str],
+    depth: u8,
+) -> bool {
     let Some(depth) = depth.checked_sub(1) else {
         return false;
     };
-    if node.kind == Kind::Local {
-        return match place.and_then(|place| binding(place, node)) {
-            Some((Some(ty), _)) => zone_type(ty),
-            Some((None, Some(value))) => holds_zone(code, place, value, depth),
-            _ => false,
-        };
+    match node.kind {
+        // A cast says the type; `!!` leaves it to the value.
+        Kind::View => {
+            return match &node.ty {
+                Some(ty) => names_type(ty, types),
+                None => node
+                    .children
+                    .first()
+                    .is_some_and(|value| is_of(code, place, value, types, depth)),
+            };
+        }
+        Kind::Local => {
+            return match place.and_then(|place| binding(place, node)) {
+                Some((Some(ty), _)) => names_type(ty, types),
+                Some((None, Some(value))) => is_of(code, place, value, types, depth),
+                _ => false,
+            };
+        }
+        _ => {}
     }
     let target = match node.kind {
         Kind::Call => node.children.first(),
         _ => Some(node),
     };
-    if let Some(item) = target.and_then(|target| code.index.item(target.symbol.as_deref())) {
+    let Some(target) = target else { return false };
+    if let Some(item) = code.index.item(target.symbol.as_deref()) {
         let def = code.index.def(item);
-        return match (&def.ty, &def.body) {
-            (Some(ty), _) => zone_type(ty),
-            (None, Some(value)) if node.kind != Kind::Call => holds_zone(code, None, value, depth),
+        let call = node.kind == Kind::Call;
+        return match (def.kind, &def.ty, &def.body) {
+            (DefKind::Function, Some(ty), _) if call => names_type(ty, types),
+            (DefKind::Field | DefKind::Constant, Some(ty), _) if !call => names_type(ty, types),
+            (DefKind::Field | DefKind::Constant, None, Some(value)) if !call => {
+                is_of(code, None, value, types, depth)
+            }
             _ => false,
         };
     }
-    zone_argument(node)
+    member_of(target, types)
 }
 
 /// What the local `node` names was declared with in `place`: the type written
 /// on it and the value it is bound to, from the last `let` of its name above
-/// it, or else from the parameter of its name.
+/// it in a scope around it, or else from the parameter of its name.
 fn binding<'w>(place: &Place<'w>, local: &Node) -> Option<(Option<&'w Type>, Option<&'w Node>)> {
     let name = local.name();
+    let mut scopes: Vec<&Node> = Vec::new();
+    for root in &place.nodes {
+        lang::walk(root, &mut |node, above| {
+            if std::ptr::eq(node, local) {
+                scopes = above.to_vec();
+            }
+        });
+    }
     let mut found = None;
     for root in &place.nodes {
-        lang::walk(root, &mut |node, _| {
-            if node.kind == Kind::Let && node.name() == name && node.line <= local.line {
+        lang::walk(root, &mut |node, above| {
+            let in_scope = above
+                .last()
+                .is_none_or(|parent| scopes.iter().any(|scope| std::ptr::eq(*scope, *parent)));
+            if node.kind == Kind::Let && node.name() == name && node.line <= local.line && in_scope
+            {
                 found = Some((node.ty.as_ref(), node.children.first()));
             }
         });
@@ -389,35 +455,33 @@ fn binding<'w>(place: &Place<'w>, local: &Node) -> Option<(Option<&'w Type>, Opt
     })
 }
 
-/// Whether a type is `ZoneId` or `ZoneOffset`.
-fn zone_type(ty: &Type) -> bool {
-    let name = ty.symbol.as_deref().unwrap_or(&ty.name);
-    matches!(parts(name).last(), Some("ZoneId" | "ZoneOffset"))
+/// Whether `ty` is one of `types`: by its symbol when the producer gave one,
+/// else by the last part of its name.
+fn names_type(ty: &Type, types: &[&str]) -> bool {
+    is_named(ty.symbol.as_deref(), &ty.name, types)
 }
 
-/// Whether a JVM `java.time.*.now(arg)` argument is obviously a `ZoneId` or
-/// `ZoneOffset` (which still reads the real clock) rather than an injected
-/// `Clock`.
-fn zone_argument(node: &Node) -> bool {
-    let target = match node.kind {
-        Kind::Call => node.children.first(),
-        _ => Some(node),
-    };
-    let Some(target) = target else { return false };
-    if let Some(symbol) = target.symbol.as_deref() {
-        let mut iter = parts(symbol);
-        if iter.any(|segment| matches!(segment, "ZoneId" | "ZoneOffset")) {
-            return true;
-        }
-    }
-    matches!(target.name(), "ZoneId" | "ZoneOffset")
-        || target.children.first().is_some_and(|base| {
-            matches!(base.name(), "ZoneId" | "ZoneOffset")
-                || base
-                    .symbol
-                    .as_deref()
-                    .is_some_and(|s| parts(s).any(|seg| matches!(seg, "ZoneId" | "ZoneOffset")))
-        })
+/// Whether a value from outside the workspace is a member of one of `types`:
+/// `ZoneId.of("UTC")`, `ZoneOffset.UTC`.
+fn member_of(target: &Node, types: &[&str]) -> bool {
+    let owner = target.symbol.as_deref().and_then(|symbol| {
+        let (owner, _) = symbol.rsplit_once(['.', ':', '/'])?;
+        Some(owner.trim_end_matches(':'))
+    });
+    owner.is_some_and(|owner| is_named(Some(owner), owner, types))
+        || target
+            .children
+            .first()
+            .is_some_and(|base| is_named(base.symbol.as_deref(), base.name(), types))
+}
+
+/// Whether what is written `name`, standing for `symbol` when known, is one
+/// of `types`.
+fn is_named(symbol: Option<&str>, name: &str, types: &[&str]) -> bool {
+    types.iter().any(|ty| match symbol {
+        Some(symbol) => parts(symbol).eq(parts(ty)),
+        None => parts(name).last() == parts(ty).last(),
+    })
 }
 
 /// Whether an argument is written as zero: `0`, `0.0`, `0u64`,
