@@ -533,17 +533,124 @@ fun onRing(ring: Ring) = ring.describe()
         let on_queue = item(&program, "onQueue", ItemKind::Function);
         assert_eq!(references(&program, on_queue, of_queue), 1);
         assert_eq!(references(&program, on_queue, of_player), 0);
-        // Nothing tells `Player` from `String` outside the workspace: the
-        // first declared of those extensions is taken.
+        // `player` is declared a `Player`, which tells its extension from
+        // the one of `String`.
         let on_player = item(&program, "onPlayer", ItemKind::Function);
         assert_eq!(references(&program, on_player, of_player), 1);
         assert_eq!(references(&program, on_player, of_queue), 0);
         assert_eq!(references(&program, on_player, of_string), 0);
-        // `Ring` has no extension of its own; it may still extend a library
-        // type, so it falls back the same way.
+        // `Ring` extends nothing outside the workspace, so no extension of
+        // a library type is called on it.
         let on_ring = item(&program, "onRing", ItemKind::Function);
         assert_eq!(references(&program, on_ring, of_queue), 0);
-        assert_eq!(references(&program, on_ring, of_player), 1);
+        assert_eq!(references(&program, on_ring, of_player), 0);
+        assert_eq!(references(&program, on_ring, of_string), 0);
+    }
+
+    #[test]
+    fn a_call_binds_an_extension_of_a_library_type_only_when_one_type_fits_its_receiver() {
+        let temp = TempWorkspace::new("kotlin-library-extension-guesses");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/p/a/Ext.kt",
+            r#"
+package p.a
+
+import org.bukkit.entity.Entity
+import org.bukkit.entity.Player
+
+class Widget {
+    fun render() {}
+}
+class Ring
+class Panel {
+    fun paint() {}
+}
+class Hero : Player()
+class Mob : Entity()
+
+fun Player.render() {}
+fun String.render() {}
+fun Player.paint() {}
+fun Player.only() {}
+fun Any.trace() {}
+fun Player.greet() {
+    this.render()
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/p/b/Use.kt",
+            r#"
+package p.b
+
+import org.bukkit.Bukkit
+import org.bukkit.entity.Player
+import p.a.*
+
+fun onPlayer(player: Player) = player.render()
+fun onText(text: String) = text.render()
+fun onUnknown() = Bukkit.getPlayer("a").render()
+fun onUnknownOnly() = Bukkit.getPlayer("a").only()
+fun onRing(ring: Ring) = ring.only()
+fun onRingTrace(ring: Ring) = ring.trace()
+fun onPanel(panel: Panel) = panel.paint()
+fun onHero(hero: Hero) = hero.only()
+fun onMob(mob: Mob) = mob.only()
+"#,
+        );
+        let program = build(root);
+        let all = |name: &str| -> Vec<ItemId> {
+            program
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.name == name && item.kind == ItemKind::Function)
+                .map(|(at, _)| ItemId::new(at))
+                .collect()
+        };
+        let [render_of_player, render_of_string] = all("render")[..] else {
+            panic!("two `render` extensions");
+        };
+        let calls = |caller: &str, target: ItemId| {
+            references(&program, item(&program, caller, ItemKind::Function), target)
+        };
+
+        // The type a value is declared with tells extensions of library
+        // types apart, `this` of an extension included.
+        assert_eq!(calls("onPlayer", render_of_player), 1);
+        assert_eq!(calls("onPlayer", render_of_string), 0);
+        assert_eq!(calls("onText", render_of_string), 1);
+        assert_eq!(calls("onText", render_of_player), 0);
+        assert_eq!(calls("greet", render_of_player), 1);
+        assert_eq!(calls("greet", render_of_string), 0);
+
+        // A value of a type not known may be a `Player`, a `String` or a
+        // `Widget`, whose own `render` would win: nothing is bound. With one
+        // extension of the name and no member of it, that one is.
+        let widget_render = item(&program, "Widget::render", ItemKind::Function);
+        for target in [render_of_player, render_of_string, widget_render] {
+            assert_eq!(calls("onUnknown", target), 0);
+        }
+        let only = item(&program, "only", ItemKind::Function);
+        assert_eq!(calls("onUnknownOnly", only), 1);
+
+        // A workspace type takes an extension of a library type only when it
+        // extends that type, or when the extension is of `Any`.
+        assert_eq!(calls("onRing", only), 0);
+        let trace = item(&program, "trace", ItemKind::Function);
+        assert_eq!(calls("onRingTrace", trace), 1);
+        assert_eq!(calls("onHero", only), 1);
+        assert_eq!(calls("onMob", only), 0);
+
+        // A member wins over an extension of the same name.
+        let panel_paint = item(&program, "Panel::paint", ItemKind::Function);
+        let paint = item(&program, "paint", ItemKind::Function);
+        assert_eq!(calls("onPanel", panel_paint), 1);
+        assert_eq!(calls("onPanel", paint), 0);
     }
 
     #[test]
