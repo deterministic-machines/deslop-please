@@ -201,6 +201,22 @@ fn a_well_formed_workspace_has_no_problems_and_a_broken_one_says_what_is_wrong()
 }
 
 #[test]
+fn only_a_function_can_be_a_constructor() {
+    let mut workspace = run_queue();
+    let field = workspace
+        .defs
+        .iter_mut()
+        .find(|def| def.kind == DefKind::Field)
+        .expect("the queue has a field");
+    field.constructor = true;
+    let symbol = field.symbol.clone();
+    assert_eq!(
+        validate(&workspace),
+        vec![format!("`{symbol}` is a constructor but no function")]
+    );
+}
+
+#[test]
 fn the_notation_shows_each_node_under_what_holds_it() {
     let printed = print(&run_queue());
     let full = printed
