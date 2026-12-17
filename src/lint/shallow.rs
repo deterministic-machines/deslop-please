@@ -18,8 +18,8 @@ use super::{
     Diagnostic, HELD_IN_MIND, Lint, Picture, counted, in_scope, listed, module_location,
     without_generics,
 };
+use crate::analysis::{ItemId, ItemKind, NodeId, NodeKind, Program, Tree};
 use crate::graph::{Graph, ThingId};
-use crate::model::{ItemId, ItemKind, Model, NodeId, NodeKind, Tree};
 
 /// What a module hides for each function it shows, at break-even. A module's
 /// interface is the cost of using it and what it hides is the benefit; *A
@@ -29,19 +29,19 @@ use crate::model::{ItemId, ItemKind, Model, NodeId, NodeKind, Tree};
 /// as much as it hides.
 const BREAK_EVEN: usize = 1;
 
-pub fn check(model: &Model, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnostic> {
-    let tree = &model.tree;
-    let judged = judged(tree);
+pub fn check(program: &Program, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnostic> {
+    let tree = &program.tree;
+    let judged = judged(program);
     let home =
         |item: ItemId| graph.thing_of[item.index()].map(|thing| graph.things[thing.index()].home);
     let working = |item: ItemId| {
-        let function = &model.items[item.index()];
+        let function = &program.items[item.index()];
         function.kind == ItemKind::Function
             && !function.trait_impl
-            && !model.wrappers.contains_key(&item)
+            && !program.wrappers.contains_key(&item)
     };
     let mut total: HashMap<NodeId, usize> = HashMap::new();
-    for index in 0..model.items.len() {
+    for index in 0..program.items.len() {
         let item = ItemId::new(index);
         if let Some(home) = home(item).filter(|_| working(item)) {
             for module in modules_around(tree, home).filter(|m| judged.contains(m)) {
@@ -54,7 +54,7 @@ pub fn check(model: &Model, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnos
         let Some(at) = home(usage.item).filter(|_| working(usage.item)) else {
             continue;
         };
-        let reference = &model.references[usage.reference];
+        let reference = &program.references[usage.reference];
         let user = usage
             .user
             .map_or(reference.from, |user| graph.things[user.index()].home);
@@ -67,7 +67,7 @@ pub fn check(model: &Model, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnos
             }
         }
     }
-    let known = types_known(model, graph);
+    let known = types_known(program, graph);
     let mut diagnostics = Vec::new();
     for module in judged {
         let total = total.get(&module).copied().unwrap_or(0);
@@ -75,7 +75,7 @@ pub fn check(model: &Model, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnos
             continue;
         };
         let hidden = total.saturating_sub(shown.len());
-        let (notes, long) = too_long(&lists(model, graph, &known, module, shown));
+        let (notes, long) = too_long(&lists(program, graph, &known, module, shown));
         let shallow =
             shown.len() > HELD_IN_MIND && !notes.is_empty() && hidden <= shown.len() * BREAK_EVEN;
         if shallow && in_scope(tree, scope, module) {
@@ -88,7 +88,7 @@ pub fn check(model: &Model, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnos
                     shown.len(),
                     counted(total, "function")
                 ),
-                location: module_location(model, module),
+                location: module_location(program, module),
                 notes,
                 picture: Picture::Lists {
                     shown: shown.len(),
@@ -102,8 +102,8 @@ pub fn check(model: &Model, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnos
 }
 
 /// The types each free function knows: those whose items its code uses.
-fn types_known(model: &Model, graph: &Graph) -> HashMap<ThingId, BTreeSet<ThingId>> {
-    let kind = |thing: ThingId| model.items[graph.things[thing.index()].item.index()].kind;
+fn types_known(program: &Program, graph: &Graph) -> HashMap<ThingId, BTreeSet<ThingId>> {
+    let kind = |thing: ThingId| program.items[graph.things[thing.index()].item.index()].kind;
     let mut known: HashMap<ThingId, BTreeSet<ThingId>> = HashMap::new();
     for usage in &graph.uses {
         if let (Some(user), Some(used)) = (usage.user, graph.thing_of[usage.item.index()])
@@ -121,14 +121,14 @@ fn types_known(model: &Model, graph: &Graph) -> HashMap<ThingId, BTreeSet<ThingI
 /// first. A method is on its type's list, and a free function on the list
 /// of each type of `module` it knows, or on its own if it knows none.
 fn lists(
-    model: &Model,
+    program: &Program,
     graph: &Graph,
     known: &HashMap<ThingId, BTreeSet<ThingId>>,
     module: NodeId,
     shown: &BTreeSet<ItemId>,
 ) -> Vec<(String, Vec<String>)> {
-    let name = |item: ItemId| without_generics(&model.items[item.index()].name);
-    let of_module = |ty: &ThingId| within(&model.tree, graph.things[ty.index()].home, module);
+    let name = |item: ItemId| without_generics(&program.items[item.index()].name);
+    let of_module = |ty: &ThingId| within(&program.tree, graph.things[ty.index()].home, module);
     let mut lists: BTreeMap<ThingId, Vec<String>> = BTreeMap::new();
     for &function in shown {
         let Some(thing) = graph.thing_of[function.index()] else {
@@ -179,24 +179,40 @@ fn too_long(lists: &[(String, Vec<String>)]) -> (Vec<String>, Vec<(String, usize
     (notes, long)
 }
 
-/// Every crate, and every non-test module with child modules.
-fn judged(tree: &Tree) -> BTreeSet<NodeId> {
-    let mut parents = BTreeSet::new();
+/// Every crate, and every non-test module with child modules. One that
+/// holds nothing but a single child that is judged shows what the child
+/// shows, as `com` and `example` do around `com.example.queue`, and is
+/// judged as it.
+fn judged(program: &Program) -> BTreeSet<NodeId> {
+    let tree = &program.tree;
+    let mut children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
     for id in tree.ids() {
         if let Some(parent) = tree.parent(id).filter(|_| !tree.is_test(id)) {
-            parents.insert(parent);
+            children.entry(parent).or_default().push(id);
         }
     }
-    tree.ids()
+    let judged: BTreeSet<NodeId> = tree
+        .ids()
         .filter(|&id| {
             !tree.is_test(id)
                 && match tree.node(id).kind {
                     NodeKind::Package => true,
-                    NodeKind::Module => parents.contains(&id),
+                    NodeKind::Module => children.contains_key(&id),
                     NodeKind::Workspace => false,
                 }
         })
-        .collect()
+        .collect();
+    let holders: BTreeSet<NodeId> = program
+        .items
+        .iter()
+        .filter(|item| item.kind != ItemKind::Module)
+        .map(|item| item.owner)
+        .collect();
+    let passes_on = |id: &NodeId| {
+        !holders.contains(id)
+            && matches!(children.get(id).map(Vec::as_slice), Some([only]) if judged.contains(only))
+    };
+    judged.iter().copied().filter(|id| !passes_on(id)).collect()
 }
 
 /// `node`, then the modules around it, up to its crate.
@@ -215,8 +231,8 @@ fn within(tree: &Tree, node: NodeId, module: NodeId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Wrapper;
-    use crate::model::tests::Sample;
+    use crate::analysis::Wrapper;
+    use crate::analysis::tests::Sample;
 
     /// `store`, with a child module, whose `Store` has `shown` methods that
     /// `app` calls and `hidden` that only `Store` calls.
@@ -275,21 +291,21 @@ mod tests {
     }
 
     fn named(sample: &Sample, name: &str) -> ItemId {
-        let items = &sample.model.items;
+        let items = &sample.program.items;
         ItemId::new(items.iter().position(|item| item.name == name).unwrap())
     }
 
     fn keys(sample: &Sample) -> Vec<String> {
-        let graph = Graph::new(&sample.model);
-        check(&sample.model, &graph, None)
+        let graph = Graph::new(&sample.program);
+        check(&sample.program, &graph, None)
             .into_iter()
             .map(|d| d.key)
             .collect()
     }
 
     fn notes(sample: &Sample) -> Vec<String> {
-        let graph = Graph::new(&sample.model);
-        let mut diagnostics = check(&sample.model, &graph, None);
+        let graph = Graph::new(&sample.program);
+        let mut diagnostics = check(&sample.program, &graph, None);
         assert_eq!(diagnostics.len(), 1);
         diagnostics.remove(0).notes
     }
@@ -298,9 +314,9 @@ mod tests {
     fn a_module_that_shows_more_than_it_hides_and_more_than_seven_is_shallow() {
         assert_eq!(keys(&store(8, 8)), ["p::store"]);
         let sample = store(8, 8);
-        let graph = Graph::new(&sample.model);
+        let graph = Graph::new(&sample.program);
         assert_eq!(
-            check(&sample.model, &graph, None)[0].picture,
+            check(&sample.program, &graph, None)[0].picture,
             Picture::Lists {
                 shown: 8,
                 hidden: 8,
@@ -309,6 +325,27 @@ mod tests {
         );
         assert_eq!(keys(&store(8, 9)), Vec::<String>::new());
         assert_eq!(keys(&store(7, 0)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_module_that_holds_only_one_judged_module_is_judged_as_it() {
+        let mut sample = Sample::new();
+        let (store, app) = (sample.module("com::example::store"), sample.module("app"));
+        sample.module("com::example::store::table");
+        let ty = sample.item(store, "Store", ItemKind::Type);
+        let run = sample.item(app, "run", ItemKind::Function);
+        for i in 0..8 {
+            let method = sample.member(ty, store, &format!("Store::m{i}"), ItemKind::Function);
+            sample.refer(run, method);
+        }
+        assert_eq!(keys(&sample), ["p::com::example::store"]);
+        let com = sample.module("com");
+        sample.item(com, "Shared", ItemKind::Type);
+        assert_eq!(
+            keys(&sample),
+            ["p::com", "p::com::example::store"],
+            "`com` holds a type of its own"
+        );
     }
 
     #[test]
@@ -399,14 +436,14 @@ mod tests {
                 target,
                 fields: Vec::new(),
             };
-            sample.model.wrappers.insert(forwarder, wrapper);
+            sample.program.wrappers.insert(forwarder, wrapper);
         }
         // A method written in `app` is still the store's.
         let moved = sample.member(ty, app, "Store::moved", ItemKind::Function);
         let run = ItemId::new(1);
         sample.refer(run, moved);
-        let graph = Graph::new(&sample.model);
-        let diagnostics = check(&sample.model, &graph, None);
+        let graph = Graph::new(&sample.program);
+        let diagnostics = check(&sample.program, &graph, None);
         assert_eq!(
             diagnostics[0].message,
             "`p::store` is shallow: it shows 9 of its 17 functions"

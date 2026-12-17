@@ -1,0 +1,695 @@
+//! What a name written in a module names. A module's scope has three
+//! layers: what it declares, what it imports (names, modules imported whole,
+//! and globs), and the packages of the workspace. Re-exports are followed to
+//! a fixpoint, so a chain of `pub use` names the def it starts from.
+//!
+//! A Java or Kotlin file's imports are its own, not its package's, and they
+//! come in the language's order: a name imported alone shadows a class of
+//! the file's package, even when it names something outside the workspace,
+//! and that class shadows one a star import brings in.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::ir::DefKind;
+use crate::language::Language;
+use crate::tree::NodeId;
+use crate::treesitter::lang::{LanguageFrontend, ResolvedImport};
+use crate::treesitter::lowered::{Import, ImportKind, Lowered};
+
+use super::{Binder, Target};
+
+/// Where a name is written: the module, and the file whose own imports it
+/// sees.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Place {
+    pub module: NodeId,
+    pub file: usize,
+}
+
+/// What one Java or Kotlin file imports.
+#[derive(Debug, Default)]
+pub(super) struct FileImports {
+    /// Names imported alone, by the name code uses for them.
+    named: HashMap<String, usize>,
+    /// Every name code uses for what it imports alone, whether the
+    /// workspace has it or not.
+    alone: HashSet<String>,
+    /// Members of classes a star import brings in.
+    starred: HashMap<String, usize>,
+    /// Modules whose exports a star import brings in.
+    globs: Vec<NodeId>,
+}
+
+/// One import, kept between passes so re-exports can reach a fixpoint.
+struct Edge {
+    from: NodeId,
+    /// The file it binds names in alone, in Java and Kotlin.
+    file: Option<usize>,
+    target: NodeId,
+    binding: Binding,
+    reexport: bool,
+    /// It names a default export.
+    default: bool,
+}
+
+/// An import of a member of the class `class` of `target`, reached through
+/// `path`, or, `glob`, of every member of what `path` reaches. It is bound
+/// once types know their members.
+pub(super) struct MemberImport {
+    from: NodeId,
+    file: Option<usize>,
+    target: NodeId,
+    class: String,
+    path: Vec<String>,
+    alias: Option<String>,
+    glob: bool,
+}
+
+enum Binding {
+    Named { name: String, alias: Option<String> },
+    Default { alias: String },
+    Namespace { alias: String },
+    Glob,
+}
+
+impl Edge {
+    fn for_import(
+        from: NodeId,
+        file: Option<usize>,
+        import: &Import,
+        resolved: ResolvedImport,
+    ) -> Option<Self> {
+        let ResolvedImport::Module {
+            module,
+            item_name,
+            is_default,
+            is_glob,
+        } = resolved
+        else {
+            return None;
+        };
+        let binding = if is_glob {
+            Binding::Glob
+        } else if is_default {
+            let alias = match &import.kind {
+                ImportKind::Default { alias } | ImportKind::Namespace { alias } => alias.clone(),
+                ImportKind::Named { name, alias } => alias.clone().unwrap_or_else(|| name.clone()),
+                ImportKind::Glob | ImportKind::SideEffect => return None,
+            };
+            Binding::Default { alias }
+        } else {
+            match (&import.kind, item_name) {
+                (ImportKind::Named { name, alias }, Some(resolved)) => Binding::Named {
+                    alias: alias
+                        .clone()
+                        .or_else(|| (*name != resolved).then(|| name.clone())),
+                    name: resolved,
+                },
+                (ImportKind::Named { name, alias }, None) => Binding::Namespace {
+                    alias: alias.clone().unwrap_or_else(|| name.clone()),
+                },
+                (ImportKind::Default { alias }, _) => Binding::Default {
+                    alias: alias.clone(),
+                },
+                (ImportKind::Namespace { alias }, Some(resolved)) => Binding::Named {
+                    alias: (*alias != resolved).then(|| alias.clone()),
+                    name: resolved,
+                },
+                (ImportKind::Namespace { alias }, None) => Binding::Namespace {
+                    alias: alias.clone(),
+                },
+                (ImportKind::Glob, _) => Binding::Glob,
+                (ImportKind::SideEffect, _) => return None,
+            }
+        };
+        Some(Self {
+            from,
+            file,
+            target: module,
+            binding,
+            reexport: import.reexport,
+            default: is_default,
+        })
+    }
+}
+
+impl Binder {
+    /// Follow every import through its file's frontend, then re-exports to a
+    /// fixpoint, then bind what each module imports.
+    pub(super) fn resolve_imports(
+        &mut self,
+        files: &[Lowered],
+        frontends: &[&dyn LanguageFrontend],
+    ) {
+        let mut edges = Vec::new();
+        let mut unbound = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            let Some(discovered) = self.files[index].discovered else {
+                continue;
+            };
+            let found = &self.layout.files[discovered];
+            let Some(frontend) = frontends
+                .iter()
+                .find(|frontend| frontend.language() == found.language)
+            else {
+                continue;
+            };
+            let own = matches!(file.language, Language::Java | Language::Kotlin).then_some(index);
+            for import in &file.imports {
+                if own.is_some()
+                    && let ImportKind::Named { name, alias } = &import.kind
+                {
+                    let key = alias.as_ref().unwrap_or(name).clone();
+                    self.files[index].imports.alone.insert(key);
+                }
+                let from = self.scope_of(index, import.scope);
+                let Some(resolved) = frontend.bind_import(&self.layout, found, from, import) else {
+                    unbound.push((*frontend, discovered, from, own, import));
+                    continue;
+                };
+                if let ResolvedImport::Member {
+                    module,
+                    class,
+                    path,
+                    is_glob,
+                } = resolved
+                {
+                    let alias = match &import.kind {
+                        ImportKind::Named { alias, .. } => alias.clone(),
+                        _ => None,
+                    };
+                    self.member_imports.push(MemberImport {
+                        from,
+                        file: own,
+                        target: module,
+                        class,
+                        path,
+                        alias,
+                        glob: is_glob,
+                    });
+                    continue;
+                }
+                edges.extend(Edge::for_import(from, own, import, resolved));
+            }
+        }
+        self.follow_reexports(&edges);
+        self.bind_imports(&edges);
+
+        // A path may cross a name another import binds, which is known only
+        // once imports are bound. Each round binds what the last one made
+        // reachable, so a chain of aliases of any length ends bound, and a
+        // round that binds nothing more, as in a cycle, ends the walk.
+        loop {
+            let before = edges.len();
+            unbound.retain(|&(frontend, file, from, own, import)| {
+                let through = |module, name: &str| self.module_through(from, module, name);
+                let resolved = frontend.bind_import_through(
+                    &self.layout,
+                    &self.layout.files[file],
+                    from,
+                    import,
+                    &through,
+                );
+                let edge =
+                    resolved.and_then(|resolved| Edge::for_import(from, own, import, resolved));
+                let bound = edge.is_some();
+                edges.extend(edge);
+                !bound
+            });
+            if edges.len() == before {
+                break;
+            }
+            self.follow_reexports(&edges);
+            self.bind_imports(&edges);
+        }
+    }
+
+    /// The module `name` reaches in `module`, for a path written in `from`:
+    /// what `module` exports, or, when `from` is inside `module`, what it
+    /// imports privately too, as Rust lets a child module write
+    /// `use crate::parts::Holder` through its crate's private `use`.
+    fn module_through(&self, from: NodeId, module: NodeId, name: &str) -> Option<NodeId> {
+        if let Some(entry) = self.exported(module, name, false) {
+            return self.entries[entry].module;
+        }
+        if !self.tree.is_within(from, module) {
+            return None;
+        }
+        match self.lookup_direct(module, name)? {
+            Target::Module(node) => Some(node),
+            Target::Entry(entry) => self.entries[entry].module,
+        }
+    }
+
+    /// Re-export names to the def they start from, a bounded number of
+    /// rounds so that no chain loops forever.
+    fn follow_reexports(&mut self, edges: &[Edge]) {
+        let base_exports = self.local_exports.clone();
+        let base_defaults = self.module_default.clone();
+        for _ in 0..16 {
+            let mut exports = base_exports.clone();
+            let mut defaults = base_defaults.clone();
+            for edge in edges.iter().filter(|edge| edge.reexport) {
+                match &edge.binding {
+                    Binding::Named { name, alias } => {
+                        if let Some(entry) = self.exported(edge.target, name, edge.default) {
+                            let exported = alias.clone().unwrap_or_else(|| name.clone());
+                            exports
+                                .entry(edge.from)
+                                .or_default()
+                                .insert(exported, entry);
+                        }
+                    }
+                    Binding::Default { alias } => {
+                        if let Some(&entry) = self.module_default.get(&edge.target) {
+                            defaults.insert(edge.from, entry);
+                            exports
+                                .entry(edge.from)
+                                .or_default()
+                                .entry(alias.clone())
+                                .or_insert(entry);
+                        }
+                    }
+                    Binding::Glob => {
+                        if let Some(source) = self.module_exports.get(&edge.target) {
+                            let destination = exports.entry(edge.from).or_default();
+                            for (name, entry) in source {
+                                destination.entry(name.clone()).or_insert(*entry);
+                            }
+                        }
+                    }
+                    Binding::Namespace { alias } => {
+                        if let Some(&entry) = self.module_entries.get(&edge.target) {
+                            exports
+                                .entry(edge.from)
+                                .or_default()
+                                .insert(alias.clone(), entry);
+                        }
+                    }
+                }
+            }
+            let converged = exports == self.module_exports && defaults == self.module_default;
+            self.module_exports = exports;
+            self.module_default = defaults;
+            if converged {
+                break;
+            }
+        }
+    }
+
+    /// Bind the names code in each module can write: named and default
+    /// imports as defs, namespaces as modules, globs as scopes. Named imports
+    /// run to a fixpoint, so a module can `use super::Name` for what its
+    /// parent declares or imports privately.
+    fn bind_imports(&mut self, edges: &[Edge]) {
+        for edge in edges {
+            match &edge.binding {
+                Binding::Default { alias } => {
+                    if let Some(&entry) = self.module_default.get(&edge.target) {
+                        self.module_imports
+                            .entry(edge.from)
+                            .or_default()
+                            .insert(alias.clone(), entry);
+                    }
+                }
+                Binding::Namespace { alias } => {
+                    self.module_namespaces
+                        .entry(edge.from)
+                        .or_default()
+                        .insert(alias.clone(), edge.target);
+                }
+                Binding::Glob => {
+                    let globs = match edge.file {
+                        Some(file) => &mut self.files[file].imports.globs,
+                        None => self.module_globs.entry(edge.from).or_default(),
+                    };
+                    if !globs.contains(&edge.target) {
+                        globs.push(edge.target);
+                    }
+                }
+                Binding::Named { .. } => {}
+            }
+        }
+        for _ in 0..8 {
+            let mut changed = false;
+            for edge in edges {
+                let Binding::Named { name, alias } = &edge.binding else {
+                    continue;
+                };
+                let Some(entry) = self.visible(edge.from, edge.target, name, edge.default) else {
+                    continue;
+                };
+                let key = alias.clone().unwrap_or_else(|| name.clone());
+                let imports = self.named_imports(edge.from, edge.file);
+                if imports.get(&key) != Some(&entry) {
+                    imports.insert(key, entry);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// Bind each import of a member of a class: the member `path` reaches,
+    /// or, for a glob, every member of it. Kotlin reaches a companion's
+    /// members through the companion's name, `Channel.Factory.CONFLATED`,
+    /// and they are the class's own, so a name the class does not have is
+    /// passed over on the way.
+    pub(super) fn bind_member_imports(&mut self) {
+        for import in std::mem::take(&mut self.member_imports) {
+            let Some(mut entry) = self.visible(import.from, import.target, &import.class, false)
+            else {
+                continue;
+            };
+            let mut found = true;
+            for (at, segment) in import.path.iter().enumerate() {
+                match self.member_any(entry, segment) {
+                    Some(member) => entry = member,
+                    None if at + 1 < import.path.len() => {}
+                    None => found = false,
+                }
+            }
+            if !found {
+                continue;
+            }
+            if !import.glob {
+                let key = import
+                    .alias
+                    .or_else(|| import.path.last().cloned())
+                    .unwrap_or(import.class);
+                self.named_imports(import.from, import.file)
+                    .insert(key, entry);
+                continue;
+            }
+            let imports = match import.file {
+                Some(file) => &mut self.files[file].imports.starred,
+                None => self.module_imports.entry(import.from).or_default(),
+            };
+            for members in [&self.type_fields, &self.type_methods, &self.type_variants] {
+                for (name, &member) in members.get(&entry).into_iter().flatten() {
+                    imports.entry(name.clone()).or_insert(member);
+                }
+            }
+        }
+    }
+
+    /// The names imported alone into the file `file`, in Java and Kotlin,
+    /// or else into the module `from`.
+    fn named_imports(&mut self, from: NodeId, file: Option<usize>) -> &mut HashMap<String, usize> {
+        match file {
+            Some(file) => &mut self.files[file].imports.named,
+            None => self.module_imports.entry(from).or_default(),
+        }
+    }
+
+    /// What `name` is imported as at `place`: by an import of its own file,
+    /// or else of its module, a name imported alone before a star import's.
+    pub(super) fn imported(&self, place: Place, name: &str) -> Option<usize> {
+        let file = &self.files[place.file].imports;
+        file.named
+            .get(name)
+            .or_else(|| {
+                self.module_imports
+                    .get(&place.module)
+                    .and_then(|imports| imports.get(name))
+            })
+            .or_else(|| file.starred.get(name))
+            .copied()
+    }
+
+    /// The modules star imports put in scope at `place`: its file's, then
+    /// its module's.
+    pub(super) fn globs(&self, place: Place) -> impl Iterator<Item = NodeId> + '_ {
+        let module = self.module_globs.get(&place.module).into_iter().flatten();
+        self.files[place.file]
+            .imports
+            .globs
+            .iter()
+            .chain(module)
+            .copied()
+    }
+
+    /// A def of `target` that code in `from` can name: an exported one, or
+    /// any it declares or imports when `target` is around `from`.
+    fn visible(&self, from: NodeId, target: NodeId, name: &str, default: bool) -> Option<usize> {
+        self.exported(target, name, default).or_else(|| {
+            if !self.tree.is_within(from, target) {
+                return None;
+            }
+            self.module_decls
+                .get(&target)
+                .and_then(|decls| decls.get(name))
+                .or_else(|| {
+                    self.module_imports
+                        .get(&target)
+                        .and_then(|imports| imports.get(name))
+                })
+                .copied()
+        })
+    }
+
+    fn exported(&self, module: NodeId, name: &str, default: bool) -> Option<usize> {
+        if default || name == "default" {
+            return self.module_default.get(&module).copied();
+        }
+        self.module_exports
+            .get(&module)
+            .and_then(|exports| exports.get(name))
+            .copied()
+    }
+
+    /// The def a path written at `place` names. A path that ends at a
+    /// module names the module.
+    pub(super) fn resolve_path(&self, place: Place, segments: &[String]) -> Option<usize> {
+        let (first, rest) = segments.split_first()?;
+        let mut target = self.lookup_name(place, first)?;
+        let mut entry = match target {
+            Target::Module(_) => None,
+            Target::Entry(entry) => Some(entry),
+        };
+        for segment in rest {
+            match entry {
+                None => {
+                    let Target::Module(node) = target else {
+                        return None;
+                    };
+                    let relative = match segment.as_str() {
+                        "super" => self.tree.parent(node).map(Target::Module),
+                        "self" => Some(Target::Module(node)),
+                        "crate" => Some(Target::Module(self.package_root(node))),
+                        _ => None,
+                    };
+                    if let Some(next) = relative {
+                        target = next;
+                        continue;
+                    }
+                    match self.lookup_direct(node, segment)? {
+                        Target::Module(next) => {
+                            target = Target::Module(next);
+                            entry = None;
+                        }
+                        Target::Entry(next) => entry = Some(next),
+                    }
+                }
+                Some(current) => entry = Some(self.member_any(current, segment)?),
+            }
+        }
+        match entry {
+            Some(entry) => Some(entry),
+            None => match target {
+                Target::Module(node) => self.module_entries.get(&node).copied(),
+                Target::Entry(_) => None,
+            },
+        }
+    }
+
+    /// A single name as code at `place` sees it: what its file imports
+    /// alone, which is nothing of the workspace when the import names
+    /// something outside it, what its module declares, imports, holds and
+    /// globs, what its file's star imports bring in, or a package of the
+    /// workspace.
+    fn lookup_name(&self, place: Place, name: &str) -> Option<Target> {
+        let module = place.module;
+        match name {
+            "crate" => return Some(Target::Module(self.package_root(module))),
+            "self" => return Some(Target::Module(module)),
+            "super" => return self.tree.parent(module).map(Target::Module),
+            _ => {}
+        }
+        let file = &self.files[place.file].imports;
+        if let Some(&entry) = file.named.get(name) {
+            return Some(Target::Entry(entry));
+        }
+        // What the file imports alone from outside the workspace is nothing
+        // of it, though its package or a star import has the name.
+        if file.alone.contains(name) {
+            return None;
+        }
+        if let Some(target) = self.lookup_direct(module, name) {
+            return Some(target);
+        }
+        let starred = file.starred.get(name).copied().or_else(|| {
+            file.globs
+                .iter()
+                .find_map(|glob| self.module_exports.get(glob)?.get(name).copied())
+        });
+        if let Some(entry) = starred {
+            return Some(Target::Entry(entry));
+        }
+        if self.tree.node(module).language == Some(Language::Swift)
+            && let Some(&entry) = self
+                .package_decls
+                .get(&self.package_root(module))
+                .and_then(|decls| decls.get(name))
+        {
+            return Some(Target::Entry(entry));
+        }
+        self.package_names
+            .get(name)
+            .map(|&node| Target::Module(node))
+    }
+
+    /// A name in one module only, not in those around it.
+    pub(super) fn lookup_direct(&self, module: NodeId, name: &str) -> Option<Target> {
+        if let Some(&node) = self
+            .module_namespaces
+            .get(&module)
+            .and_then(|names| names.get(name))
+        {
+            return Some(Target::Module(node));
+        }
+        if let Some(&entry) = self
+            .module_decls
+            .get(&module)
+            .and_then(|decls| decls.get(name))
+        {
+            return Some(Target::Entry(entry));
+        }
+        if let Some(&entry) = self
+            .module_imports
+            .get(&module)
+            .and_then(|imports| imports.get(name))
+        {
+            return Some(Target::Entry(entry));
+        }
+        if let Some(node) = self.tree.find_child_by_name(module, name) {
+            return Some(Target::Module(node));
+        }
+        let swift_test =
+            self.tree.node(module).language == Some(Language::Swift) && self.tree.is_test(module);
+        for glob in self
+            .module_globs
+            .get(&module)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            if let Some(&entry) = self
+                .module_exports
+                .get(glob)
+                .and_then(|exports| exports.get(name))
+            {
+                return Some(Target::Entry(entry));
+            }
+            if swift_test
+                && let Some(&entry) = self
+                    .package_decls
+                    .get(glob)
+                    .and_then(|decls| decls.get(name))
+            {
+                return Some(Target::Entry(entry));
+            }
+        }
+        None
+    }
+
+    pub(super) fn package_root(&self, module: NodeId) -> NodeId {
+        self.tree
+            .package_of(module)
+            .unwrap_or_else(|| self.tree.root())
+    }
+
+    pub(super) fn member_any(&self, entry: usize, name: &str) -> Option<usize> {
+        let current = &self.entries[entry];
+        if current.is_module() {
+            let module = current.module?;
+            return match self.lookup_direct(module, name)? {
+                Target::Entry(found) => Some(found),
+                Target::Module(child) => self.module_entries.get(&child).copied(),
+            };
+        }
+        if current.kind != DefKind::Type {
+            return None;
+        }
+        let find = |members: &std::collections::HashMap<
+            usize,
+            std::collections::HashMap<String, usize>,
+        >| {
+            members
+                .get(&entry)
+                .and_then(|members| members.get(name))
+                .copied()
+        };
+        find(&self.type_variants)
+            .or_else(|| find(&self.type_methods))
+            .or_else(|| find(&self.type_fields))
+    }
+
+    /// Resolve a Swift nested type or static constant starting from `start_ty`
+    /// (or any enclosing `DefKind::Type`), walking remaining path segments.
+    pub(super) fn resolve_nested_from(
+        &self,
+        start_ty: usize,
+        segments: &[String],
+    ) -> Option<usize> {
+        let (first, rest) = segments.split_first()?;
+        let mut enclosing = Some(start_ty);
+        let mut hit = None;
+        for _ in 0..16 {
+            let Some(ty) = enclosing else { break };
+            if let Some(&member) = self.type_methods.get(&ty).and_then(|m| m.get(first))
+                && matches!(self.entries[member].kind, DefKind::Type | DefKind::Constant)
+            {
+                hit = Some(member);
+                break;
+            }
+            enclosing = self.entries[ty]
+                .parent
+                .filter(|&parent| self.entries[parent].kind == DefKind::Type);
+        }
+        let mut current = hit?;
+        for segment in rest {
+            current = self.member_any(current, segment)?;
+        }
+        Some(current)
+    }
+
+    /// A member named through a module imported whole or a module's path.
+    pub(super) fn module_member(&self, module: NodeId, member: &str) -> Option<usize> {
+        if let Some(&entry) = self
+            .module_exports
+            .get(&module)
+            .and_then(|exports| exports.get(member))
+        {
+            return Some(entry);
+        }
+        if self.tree.node(module).language == Some(Language::Swift)
+            && let Some(&entry) = self
+                .package_decls
+                .get(&module)
+                .and_then(|decls| decls.get(member))
+        {
+            return Some(entry);
+        }
+        if member == "default"
+            && let Some(&entry) = self.module_default.get(&module)
+        {
+            return Some(entry);
+        }
+        match self.lookup_direct(module, member)? {
+            Target::Entry(entry) => Some(entry),
+            Target::Module(node) => self.module_entries.get(&node).copied(),
+        }
+    }
+}

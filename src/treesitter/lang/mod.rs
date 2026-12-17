@@ -1,8 +1,10 @@
 //! Language frontend abstraction and workspace layout discovery types.
 
 pub mod go;
+pub(crate) mod jvm;
 pub mod python;
 pub mod rust;
+pub mod swift;
 pub mod typescript;
 
 use std::collections::{HashMap, HashSet};
@@ -10,11 +12,9 @@ use std::path::PathBuf;
 
 use crate::Error;
 use crate::configuration::Configuration;
-use crate::model::NodeId;
-use crate::model::Tree;
-use crate::treesitter::summary::{FileSummary, RawImport};
-
-pub use crate::model::Language;
+pub use crate::language::Language;
+use crate::tree::{NodeId, Tree};
+use crate::treesitter::lowered::{Import, Lowered};
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredFile {
@@ -76,10 +76,19 @@ pub enum ResolvedImport {
         /// True when wildcard glob import (`use a::*`, `export * from './a'`).
         is_glob: bool,
     },
+    /// Names a member of a class of `module`: a Java static import, or a
+    /// Kotlin import of what a class holds. `path` leads from the class to
+    /// the member, or, `is_glob`, to the class whose members it all names.
+    Member {
+        module: NodeId,
+        class: String,
+        path: Vec<String>,
+        is_glob: bool,
+    },
 }
 
-/// Language frontend trait implemented by the Rust, TypeScript, Go and Python
-/// frontends.
+/// Language frontend trait implemented by the Rust, TypeScript, Go, Python,
+/// Swift, Java and Kotlin frontends.
 pub trait LanguageFrontend: Sync {
     fn language(&self) -> Language;
 
@@ -94,57 +103,57 @@ pub trait LanguageFrontend: Sync {
         layout: &mut WorkspaceLayout,
     ) -> Result<(), Error>;
 
-    /// Parse a single source file with Tree-sitter and extract its `FileSummary`.
-    fn extract_file(
+    /// A file lowered to the IR.
+    fn lower_file(
         &self,
         file: &DiscoveredFile,
         source: &str,
         configuration: &Configuration,
-    ) -> FileSummary;
+    ) -> Lowered;
 
-    /// Resolve a `RawImport` written in `from_module` (inside `from_file`) to a workspace target.
-    fn resolve_import(
+    /// What a lowered `import`, written in `from_module` inside `from_file`,
+    /// names in the workspace.
+    fn bind_import(
         &self,
         layout: &WorkspaceLayout,
         from_file: &DiscoveredFile,
         from_module: NodeId,
-        import: &RawImport,
+        import: &Import,
     ) -> Option<ResolvedImport>;
+
+    /// What `import` names when its path may cross a name another import
+    /// binds, for an import `bind_import` left unbound. `through(module,
+    /// name)` is the module `name` reaches in `module`, as far as the
+    /// imports bound so far tell. A language whose paths cannot cross an
+    /// import names nothing more.
+    fn bind_import_through(
+        &self,
+        layout: &WorkspaceLayout,
+        from_file: &DiscoveredFile,
+        from_module: NodeId,
+        import: &Import,
+        through: &dyn Fn(NodeId, &str) -> Option<NodeId>,
+    ) -> Option<ResolvedImport> {
+        let _ = (layout, from_file, from_module, import, through);
+        None
+    }
 }
 
-/// The last argument `callee` is called with, when it is called: a call's
-/// `function` and `arguments` fields, as every grammar here names them.
-pub(crate) fn last_argument(callee: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
-    let call = callee.parent()?;
-    if call.child_by_field_name("function")?.id() != callee.id() {
-        return None;
+/// A path relative to `base`, `/`-separated, with `.` components removed.
+/// Empty when `path` is not under `base` or climbs out with `..`.
+pub(crate) fn relative_path(base: &std::path::Path, path: &std::path::Path) -> String {
+    let Ok(relative) = path.strip_prefix(base) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            std::path::Component::CurDir => {}
+            _ => return String::new(),
+        }
     }
-    let arguments = call.child_by_field_name("arguments")?;
-    let mut cursor = arguments.walk();
-    arguments
-        .named_children(&mut cursor)
-        .filter(|argument| !argument.kind().contains("comment"))
-        .last()
-}
-
-/// Whether an argument is written as zero, in any of the languages: `0`,
-/// `0.0`, `0u64`, `Duration::ZERO`, or a call of one such, as
-/// `Duration::from_millis(0)` is.
-pub(crate) fn written_zero(text: &str) -> bool {
-    let text = text.trim();
-    if text == "ZERO" || text.ends_with("::ZERO") || text.ends_with(".ZERO") {
-        return true;
-    }
-    if let Some((_, inner)) = text.strip_suffix(')').and_then(|call| call.split_once('(')) {
-        return written_zero(inner);
-    }
-    // A number's digits end where its suffix starts: `0u64`, `0.0f32`, `0n`.
-    let digits = text
-        .split(|c: char| c.is_ascii_alphabetic())
-        .next()
-        .unwrap_or_default()
-        .replace('_', "");
-    digits.contains('0') && digits.chars().all(|c| c == '0' || c == '.')
+    parts.join("/")
 }
 
 /// Whether `/`-separated `relative` matches any glob pattern (`*`, `?`, `**`).
@@ -240,36 +249,26 @@ impl Drop for TempWorkspace {
     }
 }
 
+/// What the lints read of the workspace at `root`, as `frontend` alone
+/// lowers it.
 #[cfg(test)]
-mod tests {
-    use super::written_zero;
-
-    #[test]
-    fn a_wait_of_zero_is_written_as_a_zero_or_a_call_of_one() {
-        for zero in [
-            "0",
-            "0.0",
-            "0u64",
-            "0_000",
-            ".0",
-            "Duration::ZERO",
-            "std::time::Duration::ZERO",
-            "Duration::from_millis(0)",
-            "Duration::from_secs_f64(0.0)",
-        ] {
-            assert!(written_zero(zero), "{zero}");
-        }
-        for more in [
-            "10",
-            "0.5",
-            "1e-3",
-            "period",
-            "Duration::from_millis(10)",
-            "10 * time.Millisecond",
-            "() => {}",
-            "done",
-        ] {
-            assert!(!written_zero(more), "{more}");
-        }
-    }
+pub(crate) fn program_of(
+    root: &std::path::Path,
+    frontend: &dyn LanguageFrontend,
+    configuration: &Configuration,
+) -> crate::analysis::Program {
+    let mut layout = WorkspaceLayout::new(root.to_path_buf());
+    frontend
+        .discover(root, configuration, &mut layout)
+        .expect("discovery succeeds");
+    let lowered = layout
+        .files
+        .iter()
+        .map(|file| {
+            let source = std::fs::read_to_string(&file.abs_path).expect("read source");
+            frontend.lower_file(file, &source, configuration)
+        })
+        .collect();
+    let workspace = crate::treesitter::bind::bind(layout, lowered, &[frontend]);
+    crate::analysis::analyze(&workspace)
 }

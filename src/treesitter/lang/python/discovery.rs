@@ -9,9 +9,9 @@ use ignore::WalkBuilder;
 use toml::Value;
 
 use crate::Error;
-use crate::model::NodeKind;
+use crate::tree::NodeKind;
 use crate::treesitter::lang::{
-    DiscoveredFile, Language, WorkspaceLayout, matches_any_exclude, matches_any_glob,
+    DiscoveredFile, Language, WorkspaceLayout, matches_any_exclude, matches_any_glob, relative_path,
 };
 
 /// Directories never descended into, whatever `.gitignore` says.
@@ -349,25 +349,9 @@ fn is_skipped_directory(path: &Path) -> bool {
             .any(|suffix| name.ends_with(suffix))
 }
 
-/// A path relative to `base`, `/`-separated, with `.` components removed.
-fn relative_path(base: &Path, path: &Path) -> String {
-    let Ok(relative) = path.strip_prefix(base) else {
-        return String::new();
-    };
-    let mut parts = Vec::new();
-    for component in relative.components() {
-        match component {
-            std::path::Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
-            std::path::Component::CurDir => {}
-            _ => return String::new(),
-        }
-    }
-    parts.join("/")
-}
-
 /// The module node a workspace-relative path resolved to, if any.
 #[cfg(test)]
-fn module_of(layout: &WorkspaceLayout, path: &str) -> crate::model::NodeId {
+fn module_of(layout: &WorkspaceLayout, path: &str) -> crate::tree::NodeId {
     *layout
         .file_to_module
         .get(path)

@@ -1,17 +1,16 @@
-//! In-process workspace loader: a Cargo, TypeScript/JavaScript, Go, or Python
-//! workspace is read with `toml`, `serde_json`, and `tree-sitter` alone — no
-//! external compiler, language server, or toolchain subprocess — and resolved
-//! into a [`Model`].
+//! In-process workspace loader: a Cargo, TypeScript/JavaScript, Go, Python,
+//! Swift, or Maven/Gradle (Java, Kotlin) workspace is read with `toml`,
+//! `serde_json`, and `tree-sitter` alone — no external compiler, language
+//! server, or toolchain subprocess — and lowered to the IR.
 //!
 //! The pipeline has three stages: discovery walks the manifests and package or
-//! module declarations into a module tree, extraction parses every file into a
-//! [`summary::FileSummary`] in parallel, and resolution turns the summaries
-//! into items, references and wrappers.
+//! module declarations into a module tree, lowering parses every file into its
+//! defs and their code in parallel, and binding puts the symbols each name
+//! stands for in the IR.
 
+mod bind;
 mod lang;
-mod query;
-mod resolve;
-mod summary;
+mod lowered;
 
 use std::path::{Path, PathBuf};
 
@@ -19,30 +18,75 @@ use rayon::prelude::*;
 
 use crate::Error;
 use crate::configuration::Configuration;
-use crate::model::Model;
 use crate::treesitter::lang::Language;
 use crate::treesitter::lang::go::GoFrontend;
+use crate::treesitter::lang::jvm::JvmFrontend;
 use crate::treesitter::lang::python::PythonFrontend;
 use crate::treesitter::lang::rust::RustFrontend;
+use crate::treesitter::lang::swift::SwiftFrontend;
 use crate::treesitter::lang::typescript::TypeScriptFrontend;
-use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout};
+use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout, jvm};
 
-/// Build the model of the workspace whose root is above `start`, out of the
-/// languages in `languages`: every language it has, if that is empty.
-///
-/// The frontends read the manifests and sources themselves: nothing here
-/// runs a subprocess, so analysis works without any toolchain on `PATH`.
-pub fn build(
+/// The IR of the workspace whose root is above `start`, out of the languages
+/// in `languages`: every language it has, if that is empty.
+pub fn ir(
     start: &Path,
     configuration: &Configuration,
     languages: &[Language],
-) -> Result<Model, Error> {
+) -> Result<crate::ir::Workspace, Error> {
+    load(start, configuration, languages, |layout, frontends| {
+        // Lowering goes a level down for each level a file's syntax nests,
+        // and generated code nests thousands deep: `a + b + ...`.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .stack_size(STACK)
+            .build()
+            .map_err(|e| Error::new(format!("cannot start the threads that read files: {e}")))?;
+        let lowered = pool.install(|| {
+            layout
+                .files
+                .par_iter()
+                .map(|file| {
+                    // A file that is not valid UTF-8 is read lossily, not dropped
+                    // as empty: a decode error must not cost it its diagnostics.
+                    let bytes = std::fs::read(&file.abs_path).unwrap_or_default();
+                    let source = String::from_utf8_lossy(&bytes);
+                    frontend_of(frontends, file.language).lower_file(file, &source, configuration)
+                })
+                .collect()
+        });
+        Ok(bind::bind(layout, lowered, frontends))
+    })?
+}
+
+/// The stack each thread that reads files gets, and the one that binds
+/// and lints them: room for deeply nested generated expressions. Only the
+/// pages a thread touches take memory.
+pub(crate) const STACK: usize = 32 << 20;
+
+/// The number of lines of `source`, blank and comment lines too.
+pub(crate) fn line_count(source: &str) -> usize {
+    source.lines().count()
+}
+
+/// Discover the workspace whose root is above `start`, out of the languages
+/// in `languages`, every language it has if that is empty, and hand its
+/// layout and frontends to `then`.
+fn load<T>(
+    start: &Path,
+    configuration: &Configuration,
+    languages: &[Language],
+    then: impl FnOnce(WorkspaceLayout, &[&dyn LanguageFrontend]) -> T,
+) -> Result<T, Error> {
     let root = workspace_root(start);
     let rust = RustFrontend;
     let typescript = TypeScriptFrontend::new();
     let go = GoFrontend;
     let python = PythonFrontend;
-    let all: [&dyn LanguageFrontend; 4] = [&rust, &typescript, &go, &python];
+    let swift = SwiftFrontend;
+    let java = JvmFrontend::new(Language::Java);
+    let kotlin = JvmFrontend::new(Language::Kotlin);
+    let all: [&dyn LanguageFrontend; 7] =
+        [&rust, &typescript, &go, &python, &swift, &java, &kotlin];
     let frontends: Vec<&dyn LanguageFrontend> = all
         .into_iter()
         .filter(|frontend| {
@@ -52,7 +96,7 @@ pub fn build(
         .collect();
     if frontends.is_empty() {
         let asked = if languages.is_empty() {
-            "Rust, TypeScript, Go or Python".to_owned()
+            "Rust, TypeScript, Go, Python, Swift, Java or Kotlin".to_owned()
         } else {
             languages
                 .iter()
@@ -69,16 +113,7 @@ pub fn build(
     for frontend in &frontends {
         frontend.discover(&root, configuration, &mut layout)?;
     }
-    // Stage 2: every file is parsed on its own, so the files run in parallel.
-    let summaries = layout
-        .files
-        .par_iter()
-        .map(|file| {
-            let source = std::fs::read_to_string(&file.abs_path).unwrap_or_default();
-            frontend_of(&frontends, file.language).extract_file(file, &source, configuration)
-        })
-        .collect();
-    Ok(resolve::build_model(layout, summaries, &frontends))
+    Ok(then(layout, &frontends))
 }
 
 /// The frontend that reads `language`, which every discovered file is in.
@@ -95,7 +130,8 @@ fn frontend_of<'a>(
 /// The workspace root above `start`: the nearest directory holding a manifest,
 /// promoted to its enclosing workspace root of the same ecosystem (`[workspace]`
 /// in `Cargo.toml`, `pnpm-workspace.yaml` / `"workspaces"` in `package.json`,
-/// `go.work`, or `[tool.uv.workspace]` in `pyproject.toml`).
+/// `go.work`, `[tool.uv.workspace]` in `pyproject.toml`, or a Gradle settings
+/// file or a `pom.xml` with `<modules>`, the outermost one).
 fn workspace_root(start: &Path) -> PathBuf {
     for directory in start.ancestors() {
         if directory.join("Cargo.toml").is_file() {
@@ -136,8 +172,30 @@ fn workspace_root(start: &Path) -> PathBuf {
                 .find(|above| declares_uv_workspace(&above.join("pyproject.toml")))
                 .map_or_else(|| directory.to_path_buf(), Path::to_path_buf);
         }
+        if directory.join("Package.swift").is_file() || has_xcode_project(directory) {
+            return directory.to_path_buf();
+        }
+        if jvm::is_build(directory) || jvm::is_build_root(directory) {
+            return directory
+                .ancestors()
+                .filter(|above| jvm::is_build_root(above))
+                .last()
+                .map_or_else(|| directory.to_path_buf(), Path::to_path_buf);
+        }
     }
     start.to_path_buf()
+}
+
+/// Whether `directory` holds an Xcode `.xcodeproj` or `.xcworkspace` bundle.
+fn has_xcode_project(directory: &Path) -> bool {
+    std::fs::read_dir(directory).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                (name.ends_with(".xcodeproj") || name.ends_with(".xcworkspace"))
+                    && entry.path().is_dir()
+            })
+        })
+    })
 }
 
 /// Whether `manifest` declares a Cargo `[workspace]`.

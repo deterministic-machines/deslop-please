@@ -13,13 +13,13 @@ use super::{
     Diagnostic, HELD_IN_MIND, Lint, Location, Picture, clickable, counted, in_scope, listed,
     separator, without_generics,
 };
-use crate::model::{ClockUse, FileId, ItemId, Model, NodeId};
+use crate::analysis::{ClockUse, FileId, ItemId, NodeId, Program};
 
-pub fn check(model: &Model, scope: Option<NodeId>) -> Vec<Diagnostic> {
+pub fn check(program: &Program, scope: Option<NodeId>) -> Vec<Diagnostic> {
     let mut tests: BTreeMap<(FileId, Option<ItemId>), Vec<&ClockUse>> = BTreeMap::new();
-    for clock in &model.clock_uses {
-        let module = model.files[clock.file.index()].module;
-        if in_scope(&model.tree, scope, module) {
+    for clock in &program.clock_uses {
+        let module = program.files[clock.file.index()].module;
+        if in_scope(&program.tree, scope, module) {
             tests
                 .entry((clock.file, clock.holder))
                 .or_default()
@@ -28,24 +28,24 @@ pub fn check(model: &Model, scope: Option<NodeId>) -> Vec<Diagnostic> {
     }
     tests
         .into_iter()
-        .map(|((file, holder), uses)| report(model, file, holder, uses))
+        .map(|((file, holder), uses)| report(program, file, holder, uses))
         .collect()
 }
 
 /// The report of the test `holder` in `file`, by its `uses` of the clock.
 fn report(
-    model: &Model,
+    program: &Program,
     file: FileId,
     holder: Option<ItemId>,
     mut uses: Vec<&ClockUse>,
 ) -> Diagnostic {
-    let path = &model.files[file.index()].path;
+    let path = &program.files[file.index()].path;
     let test = match holder {
         Some(item) => {
-            let item = &model.items[item.index()];
-            let separator = separator(&model.tree, item.owner);
+            let item = &program.items[item.index()];
+            let separator = separator(&program.tree, item.owner);
             let name = without_generics(&item.name);
-            format!("{}{separator}{name}", model.tree.display(item.owner))
+            format!("{}{separator}{name}", program.tree.display(item.owner))
         }
         None => path.clone(),
     };

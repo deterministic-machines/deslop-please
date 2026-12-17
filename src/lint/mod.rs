@@ -13,8 +13,8 @@ mod tangles;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::analysis::{ItemId, Language, NodeId, NodeKind, Program, Reference, Tree};
 use crate::graph::{Graph, ThingId};
-use crate::model::{ItemId, Language, Model, NodeId, NodeKind, Reference, Tree};
 
 /// What a reader can hold in mind at once: seven (Miller, "The Magical Number
 /// Seven, Plus or Minus Two", 1956). The members of a tangle cannot be learned
@@ -131,21 +131,21 @@ pub struct Step {
     pub uses: String,
 }
 
-/// Every lint over `model`, optionally only where `scope`, a crate or module, is concerned.
-pub fn check(model: &Model, scope: Option<NodeId>) -> Vec<Diagnostic> {
-    let graph = Graph::new(model);
-    let mut diagnostics = cycles::check(model, scope);
-    diagnostics.extend(tangles::check(model, &graph, scope));
-    diagnostics.extend(leaks::check(model, &graph, scope));
-    diagnostics.extend(shallow::check(model, &graph, scope));
-    diagnostics.extend(layout::check(model, scope));
-    diagnostics.extend(clocks::check(model, scope));
+/// Every lint over `program`, optionally only where `scope`, a crate or module, is concerned.
+pub fn check(program: &Program, scope: Option<NodeId>) -> Vec<Diagnostic> {
+    let graph = Graph::new(program);
+    let mut diagnostics = cycles::check(program, scope);
+    diagnostics.extend(tangles::check(program, &graph, scope));
+    diagnostics.extend(leaks::check(program, &graph, scope));
+    diagnostics.extend(shallow::check(program, &graph, scope));
+    diagnostics.extend(layout::check(program, scope));
+    diagnostics.extend(clocks::check(program, scope));
     diagnostics.sort_by(|a, b| a.lint.cmp(&b.lint).then_with(|| a.key.cmp(&b.key)));
     diagnostics
 }
 
-pub fn resolve_node(model: &Model, query: &str) -> Option<NodeId> {
-    let tree = &model.tree;
+pub fn resolve_node(program: &Program, query: &str) -> Option<NodeId> {
+    let tree = &program.tree;
     let normalized = query.replace('-', "_");
     tree.ids().find(|&id| {
         tree.node(id).kind != NodeKind::Workspace
@@ -168,10 +168,10 @@ struct Tie {
 impl Tie {
     /// Adds `reference`, which is to `item` or to a wrapper of it, written in
     /// `module`.
-    fn add(&mut self, model: &Model, item: ItemId, reference: &Reference, module: NodeId) {
+    fn add(&mut self, program: &Program, item: ItemId, reference: &Reference, module: NodeId) {
         self.items.insert(item);
         self.holders.extend(reference.holder);
-        let path = &model.files[reference.file.index()].path;
+        let path = &program.files[reference.file.index()].path;
         let site = (path.clone(), reference.line);
         let first = self.written.entry(module).or_insert_with(|| site.clone());
         if site < *first {
@@ -195,7 +195,7 @@ impl Tie {
 
     /// `src/kinds.rs:2:1: `kinds` uses `socket` by 1 item: LIMIT`, and the
     /// first site in each other module it is written in.
-    fn note(&self, model: &Model, verb: &str, (user, used): &(String, String)) -> String {
+    fn note(&self, program: &Program, verb: &str, (user, used): &(String, String)) -> String {
         let site = self.site();
         let firsts: BTreeSet<&(String, u32)> = self.written.values().collect();
         let elsewhere: Vec<String> = firsts
@@ -217,15 +217,15 @@ impl Tie {
             "{}: `{user}` {verb} `{used}` by {}: {}{also}",
             clickable(&site),
             counted(self.items.len(), "item"),
-            listed(&names(model, &self.items))
+            listed(&names(program, &self.items))
         )
     }
 
     /// The step of a circle from `member`, whose code it is in: what it
     /// uses of the next, and the item whose code does, when that is one.
-    fn step(&self, model: &Model, member: &str) -> Step {
-        let items = grouped(&names(model, &self.items));
-        let uses = match &names(model, &self.holders)[..] {
+    fn step(&self, program: &Program, member: &str) -> Step {
+        let items = grouped(&names(program, &self.items));
+        let uses = match &names(program, &self.holders)[..] {
             [holder] => format!("{holder} uses {items}"),
             _ => format!("uses {items}"),
         };
@@ -259,10 +259,10 @@ fn grouped(names: &[String]) -> String {
     listed(&written)
 }
 
-fn names(model: &Model, items: &BTreeSet<ItemId>) -> Vec<String> {
+fn names(program: &Program, items: &BTreeSet<ItemId>) -> Vec<String> {
     items
         .iter()
-        .map(|item| without_generics(&model.items[item.index()].name))
+        .map(|item| without_generics(&program.items[item.index()].name))
         .collect()
 }
 
@@ -272,7 +272,7 @@ fn names(model: &Model, items: &BTreeSet<ItemId>) -> Vec<String> {
 /// cheapest. The ties of fewest items come first: they are the cheapest to
 /// cut.
 fn circle_report(
-    model: &Model,
+    program: &Program,
     verb: &str,
     noun: &str,
     members: usize,
@@ -282,7 +282,7 @@ fn circle_report(
     let mut notes: Vec<String> = ties
         .iter()
         .take(HELD_IN_MIND)
-        .map(|(names, tie)| tie.note(model, verb, names))
+        .map(|(names, tie)| tie.note(program, verb, names))
         .collect();
     if ties.len() > HELD_IN_MIND {
         notes.push(format!(
@@ -295,7 +295,7 @@ fn circle_report(
         .iter()
         .map(|&at| {
             let ((user, _), tie) = &ties[at];
-            tie.step(model, user)
+            tie.step(program, user)
         })
         .collect();
     let left_out: Vec<String> = [
@@ -354,11 +354,11 @@ fn separator(tree: &Tree, module: NodeId) -> &'static str {
 
 /// `my_crate::kinds::Ready`, `app/src/queue/Queue`: where a thing is
 /// defined, and its name there.
-fn full_name(model: &Model, graph: &Graph, thing: ThingId) -> String {
+fn full_name(program: &Program, graph: &Graph, thing: ThingId) -> String {
     let thing = &graph.things[thing.index()];
-    let name = without_generics(&model.items[thing.item.index()].name);
-    let separator = separator(&model.tree, thing.home);
-    format!("{}{separator}{name}", model.tree.display(thing.home))
+    let name = without_generics(&program.items[thing.item.index()].name);
+    let separator = separator(&program.tree, thing.home);
+    format!("{}{separator}{name}", program.tree.display(thing.home))
 }
 
 /// `a, b, c, +2 more`: at most [`HELD_IN_MIND`] of `names`.
@@ -402,8 +402,8 @@ fn without_generics(name: &str) -> String {
 }
 
 /// The first line of `module`'s primary non-test file, if it has one.
-fn module_location(model: &Model, module: NodeId) -> Option<Location> {
-    model
+fn module_location(program: &Program, module: NodeId) -> Option<Location> {
+    program
         .files
         .iter()
         .filter(|file| !file.test && file.module == module)

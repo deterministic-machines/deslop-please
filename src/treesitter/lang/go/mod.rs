@@ -1,5 +1,5 @@
 //! Go frontend: `go.work`/`go.mod` module discovery, package-based import
-//! resolution, and Tree-sitter extraction into the language-agnostic IR.
+//! resolution, and lowering by Tree-sitter into the IR.
 //!
 //! A Go package is a directory: every `.go` file directly in it shares one
 //! `Module` node, and each subdirectory is a nested module under it, so
@@ -7,19 +7,18 @@
 //! another.
 
 mod discovery;
-mod extract;
-mod resolve;
-mod syntax;
+mod imports;
+mod lower;
 
 use std::path::Path;
 
 use crate::Error;
 use crate::configuration::Configuration;
-use crate::model::NodeId;
+use crate::tree::NodeId;
 use crate::treesitter::lang::{
     DiscoveredFile, Language, LanguageFrontend, ResolvedImport, WorkspaceLayout,
 };
-use crate::treesitter::summary::{FileSummary, RawImport};
+use crate::treesitter::lowered::{Import, Lowered};
 
 /// Go frontend.
 pub struct GoFrontend;
@@ -42,23 +41,23 @@ impl LanguageFrontend for GoFrontend {
         discovery::discover(root, layout)
     }
 
-    fn extract_file(
+    fn lower_file(
         &self,
         file: &DiscoveredFile,
         source: &str,
         _configuration: &Configuration,
-    ) -> FileSummary {
-        extract::summarize(file, source)
+    ) -> Lowered {
+        lower::lower(file, source)
     }
 
-    fn resolve_import(
+    fn bind_import(
         &self,
         layout: &WorkspaceLayout,
         _from_file: &DiscoveredFile,
         _from_module: NodeId,
-        import: &RawImport,
+        import: &Import,
     ) -> Option<ResolvedImport> {
-        resolve::resolve_import(layout, import)
+        imports::bind_import(layout, import)
     }
 }
 
@@ -73,11 +72,10 @@ mod tests {
     use std::path::Path;
 
     use super::GoFrontend;
+    use crate::analysis::{ItemId, ItemKind, NodeKind, Program, Wrapper};
     use crate::configuration::Configuration;
     use crate::lint::{self, Lint};
-    use crate::model::{ItemId, ItemKind, Model, NodeKind, Wrapper};
-    use crate::treesitter::lang::{LanguageFrontend, TempWorkspace, WorkspaceLayout};
-    use crate::treesitter::resolve::build_model;
+    use crate::treesitter::lang::{TempWorkspace, program_of};
 
     fn write(root: &Path, relative: &str, contents: &str) {
         let path = root.join(relative);
@@ -87,25 +85,12 @@ mod tests {
         fs::write(&path, contents).expect("write fixture file");
     }
 
-    fn build(root: &Path) -> Model {
-        let frontend = GoFrontend;
-        let mut layout = WorkspaceLayout::new(root.to_path_buf());
-        frontend
-            .discover(root, &Configuration::default(), &mut layout)
-            .expect("discovery succeeds");
-        let summaries: Vec<_> = layout
-            .files
-            .iter()
-            .map(|file| {
-                let source = fs::read_to_string(&file.abs_path).expect("read source");
-                frontend.extract_file(file, &source, &Configuration::default())
-            })
-            .collect();
-        build_model(layout, summaries, &[&frontend])
+    fn build(root: &Path) -> Program {
+        program_of(root, &GoFrontend, &Configuration::default())
     }
 
-    fn item(model: &Model, name: &str, kind: ItemKind) -> ItemId {
-        model
+    fn item(program: &Program, name: &str, kind: ItemKind) -> ItemId {
+        program
             .items
             .iter()
             .position(|item| item.name == name && item.kind == kind)
@@ -113,9 +98,9 @@ mod tests {
             .unwrap_or_else(|| panic!("no {kind:?} item `{name}`"))
     }
 
-    fn member(model: &Model, parent: ItemId, name: &str) -> ItemId {
+    fn member(program: &Program, parent: ItemId, name: &str) -> ItemId {
         let suffix = format!("::{name}");
-        model
+        program
             .items
             .iter()
             .position(|item| item.parent == Some(parent) && item.name.ends_with(&suffix))
@@ -233,11 +218,11 @@ func Build() {
     #[test]
     fn a_go_workspace_resolves_into_a_model() {
         let temp = shop();
-        let model = build(temp.path());
+        let program = build(temp.path());
 
         // One module per directory, shared by the package's files.
         let module_of = |path: &str| {
-            model
+            program
                 .files
                 .iter()
                 .find(|file| file.path == path)
@@ -246,33 +231,35 @@ func Build() {
         };
         assert_eq!(module_of("queue/queue.go"), module_of("queue/methods.go"));
         assert_eq!(
-            model.tree.display(module_of("queue/queue.go")),
+            program.tree.display(module_of("queue/queue.go")),
             "example.com/shop/queue"
         );
         assert_eq!(
-            model.tree.display(module_of("app/app.go")),
+            program.tree.display(module_of("app/app.go")),
             "example.com/shop/app"
         );
         assert_eq!(
-            model.tree.node(module_of("queue/queue.go")).kind,
+            program.tree.node(module_of("queue/queue.go")).kind,
             NodeKind::Module
         );
         assert_eq!(
-            model.items[item(&model, "Queue", ItemKind::Type).index()].kind,
+            program.items[item(&program, "Queue", ItemKind::Type).index()].kind,
             ItemKind::Type
         );
 
         // Methods declared in another file of the package belong to the type.
-        let queue = item(&model, "Queue", ItemKind::Type);
-        let queue_push = item(&model, "Queue::Push", ItemKind::Function);
-        assert_eq!(model.items[queue_push.index()].parent, Some(queue));
-        assert!(model.items[queue_push.index()].takes_self);
-        assert!(model.items[item(&model, "Queue::Full", ItemKind::Function).index()].takes_self);
-        let drain = item(&model, "Queue::Drain", ItemKind::Function);
-        let items = member(&model, queue, "Items");
+        let queue = item(&program, "Queue", ItemKind::Type);
+        let queue_push = item(&program, "Queue::Push", ItemKind::Function);
+        assert_eq!(program.items[queue_push.index()].parent, Some(queue));
+        assert!(program.items[queue_push.index()].takes_self);
+        assert!(
+            program.items[item(&program, "Queue::Full", ItemKind::Function).index()].takes_self
+        );
+        let drain = item(&program, "Queue::Drain", ItemKind::Function);
+        let items = member(&program, queue, "Items");
 
         // The getter hands out the slice itself, so it lends the field.
-        match model.wrappers.get(&drain) {
+        match program.wrappers.get(&drain) {
             Some(Wrapper::Accessor { lent, copied, .. }) => {
                 assert_eq!(lent, &[items]);
                 assert!(copied.is_empty());
@@ -281,10 +268,13 @@ func Build() {
         }
 
         // A method that only calls another one on its own field forwards to it.
-        let scheduler = item(&model, "Scheduler", ItemKind::Type);
-        let scheduler_queue = member(&model, scheduler, "queue");
+        let scheduler = item(&program, "Scheduler", ItemKind::Type);
+        let scheduler_queue = member(&program, scheduler, "queue");
         for (name, target) in [("Scheduler::Push", queue_push), ("Scheduler::Drain", drain)] {
-            match model.wrappers.get(&item(&model, name, ItemKind::Function)) {
+            match program
+                .wrappers
+                .get(&item(&program, name, ItemKind::Function))
+            {
                 Some(Wrapper::Forwarder { target: at, fields }) => {
                     assert_eq!(*at, target, "`{name}` forwards");
                     assert_eq!(fields, &[scheduler_queue]);
@@ -295,8 +285,8 @@ func Build() {
 
         // `q := queue.NewQueue(1); q.Push(...)` uses the local type env, and
         // `q2, err := ...` keeps `q2` because the error result is dropped.
-        let build = item(&model, "Build", ItemKind::Function);
-        let pushes: Vec<&crate::model::Reference> = model
+        let build = item(&program, "Build", ItemKind::Function);
+        let pushes: Vec<&crate::analysis::Reference> = program
             .references
             .iter()
             .filter(|reference| {
@@ -306,40 +296,40 @@ func Build() {
         assert_eq!(pushes.len(), 2, "both locals call `Queue::Push`");
 
         // A write to a field reaches into it.
-        let write = model
+        let write = program
             .references
             .iter()
             .find(|reference| {
                 reference.item == items
                     && reference.holder
-                        == Some(item(&model, "Scheduler::Reset", ItemKind::Function))
+                        == Some(item(&program, "Scheduler::Reset", ItemKind::Function))
             })
             .expect("`Scheduler::Reset` writes `Queue::Items`");
         assert!(!write.copies);
 
         // Composite literals name their type, wherever they are written.
-        let composite = model.references.iter().any(|reference| {
-            reference.item == item(&model, "Item", ItemKind::Type)
+        let composite = program.references.iter().any(|reference| {
+            reference.item == item(&program, "Item", ItemKind::Type)
                 && reference.holder == Some(build)
         });
         assert!(composite, "a composite literal names its type");
 
         // `_test.go` files are test code, and so are their references.
-        let test = model
+        let test = program
             .files
             .iter()
             .find(|file| file.path == "queue/queue_test.go")
             .expect("the test file is discovered");
         assert!(test.test);
         assert!(
-            model.references.iter().any(|reference| {
-                model.files[reference.file.index()].path == "queue/queue_test.go"
+            program.references.iter().any(|reference| {
+                program.files[reference.file.index()].path == "queue/queue_test.go"
                     && reference.item == queue_push
                     && reference.test
             }),
             "the test's `Push` call is test code"
         );
-        assert!(!model.tree.node(module_of("queue/queue.go")).test);
+        assert!(!program.tree.node(module_of("queue/queue.go")).test);
     }
 
     #[test]
@@ -374,24 +364,24 @@ func Save(entry store.Entry) {
 "#,
         );
 
-        let model = build(root);
-        let packages: Vec<&str> = model
+        let program = build(root);
+        let packages: Vec<&str> = program
             .tree
             .ids()
-            .filter(|&id| model.tree.node(id).kind == NodeKind::Package)
-            .map(|id| model.tree.node(id).name.as_str())
+            .filter(|&id| program.tree.node(id).kind == NodeKind::Package)
+            .map(|id| program.tree.node(id).name.as_str())
             .collect();
         assert_eq!(packages, ["example.com/core", "example.com/api"]);
-        let entry = item(&model, "Entry", ItemKind::Type);
-        let key = member(&model, entry, "Key");
-        let save = item(&model, "Save", ItemKind::Function);
-        let read = model
+        let entry = item(&program, "Entry", ItemKind::Type);
+        let key = member(&program, entry, "Key");
+        let save = item(&program, "Save", ItemKind::Function);
+        let read = program
             .references
             .iter()
             .find(|reference| reference.item == key && reference.holder == Some(save))
             .expect("`entry.Key` resolves to the field of the other module");
         assert!(read.copies, "reading a string copies it");
-        let entry_ref = model
+        let entry_ref = program
             .references
             .iter()
             .find(|reference| reference.item == entry && reference.holder == Some(save))
@@ -428,16 +418,16 @@ type Queue struct {
 }
 "#,
         );
-        let model = build(root);
-        let buffer = item(&model, "Buffer", ItemKind::Type);
+        let program = build(root);
+        let buffer = item(&program, "Buffer", ItemKind::Type);
         assert_eq!(
-            model.tree.display(model.items[buffer.index()].owner),
+            program.tree.display(program.items[buffer.index()].owner),
             "example.com/shop/queue/internal/ring"
         );
-        let queue = item(&model, "Queue", ItemKind::Type);
-        let field = member(&model, queue, "buffer");
+        let queue = item(&program, "Queue", ItemKind::Type);
+        let field = member(&program, queue, "buffer");
         assert!(
-            model
+            program
                 .references
                 .iter()
                 .any(|reference| reference.item == buffer && reference.holder == Some(field)),
@@ -556,8 +546,8 @@ func Run(r *ring.Ring) {
 }
 "#,
         );
-        let model = build(root);
-        let diagnostics = lint::check(&model, None);
+        let program = build(root);
+        let diagnostics = lint::check(&program, None);
         let keys = |lint: Lint| -> Vec<String> {
             let mut keys: Vec<String> = diagnostics
                 .iter()
@@ -679,16 +669,16 @@ func Use(s *store.Service, m map[string]int, dst []string) []string {
 }
 "#,
         );
-        let model = build(root);
-        let service = item(&model, "Service", ItemKind::Type);
-        let cfg_field = member(&model, service, "Cfg");
-        let count_field = member(&model, service, "Count");
-        let events_field = member(&model, service, "Events");
+        let program = build(root);
+        let service = item(&program, "Service", ItemKind::Type);
+        let cfg_field = member(&program, service, "Cfg");
+        let count_field = member(&program, service, "Count");
+        let events_field = member(&program, service, "Events");
 
         // Returning a value struct copies it; returning `&s.Count` or a channel lends it.
-        match model
+        match program
             .wrappers
-            .get(&item(&model, "Service::Config", ItemKind::Function))
+            .get(&item(&program, "Service::Config", ItemKind::Function))
         {
             Some(Wrapper::Accessor { lent, copied, .. }) => {
                 assert!(lent.is_empty(), "value struct is copied, not lent");
@@ -696,9 +686,9 @@ func Use(s *store.Service, m map[string]int, dst []string) []string {
             }
             other => panic!("Service::Config should be a copying accessor: {other:?}"),
         }
-        match model
+        match program
             .wrappers
-            .get(&item(&model, "Service::CountPtr", ItemKind::Function))
+            .get(&item(&program, "Service::CountPtr", ItemKind::Function))
         {
             Some(Wrapper::Accessor { lent, to_read, .. }) => {
                 assert_eq!(lent, &[count_field]);
@@ -706,9 +696,9 @@ func Use(s *store.Service, m map[string]int, dst []string) []string {
             }
             other => panic!("Service::CountPtr should lend s.Count: {other:?}"),
         }
-        match model
+        match program
             .wrappers
-            .get(&item(&model, "Service::Stream", ItemKind::Function))
+            .get(&item(&program, "Service::Stream", ItemKind::Function))
         {
             Some(Wrapper::Accessor { lent, to_read, .. }) => {
                 assert_eq!(lent, &[events_field]);
@@ -718,13 +708,15 @@ func Use(s *store.Service, m map[string]int, dst []string) []string {
         }
         // Writing a non-param field (`s.dirty = true`) disqualifies an accessor.
         assert!(
-            !model
-                .wrappers
-                .contains_key(&item(&model, "Service::DirtyEvents", ItemKind::Function)),
+            !program.wrappers.contains_key(&item(
+                &program,
+                "Service::DirtyEvents",
+                ItemKind::Function
+            )),
             "mutating s.dirty = true is not a pure accessor"
         );
 
-        let diagnostics = lint::check(&model, None);
+        let diagnostics = lint::check(&program, None);
         let mut leak_keys: Vec<String> = diagnostics
             .iter()
             .filter(|d| d.lint == Lint::FieldLeak)
@@ -947,8 +939,8 @@ func Adopt() *Registry {
 }
 "#,
         );
-        let model = build(root);
-        let diagnostics = lint::check(&model, None);
+        let program = build(root);
+        let diagnostics = lint::check(&program, None);
         let mut leaks: Vec<&str> = diagnostics
             .iter()
             .filter(|diagnostic| diagnostic.lint == Lint::FieldLeak)

@@ -5,16 +5,17 @@
 //! part. Then each of its fields that an outsider writes, borrows, indexes or
 //! calls a method on, directly or through a getter or setter, is known
 //! outside it. Reading a value is no leak, with or without a getter: a copy
-//! of a field, or a borrow of plain data. Whoever reads a value depends on
-//! what it is, not on how the struct keeps it. Neither is calling a method
-//! that passes the call on to a field, whose callers never see the field.
-//! Its insiders are its own definition and methods, wherever their `impl`
-//! blocks are, and the things in its tangle. Go has no constructors, so a
-//! function of its package that returns a new value of it is one: where it
-//! fills that value, through a local it made the value in and returns, it is
-//! an insider too. Fields that syntax-only analysis cannot prove are kept
-//! inside their type (`may_escape`) do not count as kept, though they can
-//! still be reported as leaks when another field is kept.
+//! of a field, a borrow of plain data, or a call on an enum's constant, which
+//! no field keeps. Whoever reads a value depends on what it is, not on how
+//! the struct keeps it. Neither is calling a method that passes the call on
+//! to a field, whose callers never see the field. Its insiders are its own
+//! definition and methods, wherever their `impl` blocks are, and the things
+//! in its tangle. Go has no constructors, so a function of its package that
+//! returns a new value of it is one: where it fills that value, through a
+//! local it made the value in and returns, it is an insider too. Fields that
+//! syntax-only analysis cannot prove are kept inside their type
+//! (`may_escape`) do not count as kept, though they can still be reported as
+//! leaks when another field is kept.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -22,27 +23,34 @@ use super::{
     Diagnostic, HELD_IN_MIND, Lint, Location, Picture, clickable, counted, in_scope, listed,
     separator, without_generics,
 };
+use crate::analysis::{ItemId, ItemKind, NodeId, Program};
 use crate::graph::{Graph, ThingId, Use};
-use crate::model::{ItemId, ItemKind, Model, NodeId};
 
-pub fn check(model: &Model, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnostic> {
-    let mut fields: BTreeMap<ThingId, Vec<ItemId>> = BTreeMap::new();
-    for (index, item) in model.items.iter().enumerate() {
-        let of_struct = item
+pub fn check(program: &Program, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnostic> {
+    // The fields of each type, with the thing the type is part of: a type
+    // nested in another keeps its own fields, and the code of the type
+    // around it is inside.
+    let mut fields: BTreeMap<ItemId, (ThingId, Vec<ItemId>)> = BTreeMap::new();
+    for (index, item) in program.items.iter().enumerate() {
+        let owner = item
             .parent
-            .is_some_and(|parent| model.items[parent.index()].kind == ItemKind::Type);
+            .filter(|parent| program.items[parent.index()].kind == ItemKind::Type);
         if item.kind == ItemKind::Field
-            && of_struct
             && !item.holds_nothing
+            && let Some(owner) = owner
             && let Some(thing) = graph.thing_of[index]
         {
-            fields.entry(thing).or_default().push(ItemId::new(index));
+            fields
+                .entry(owner)
+                .or_insert_with(|| (thing, Vec::new()))
+                .1
+                .push(ItemId::new(index));
         }
     }
     let mut outside: HashMap<ItemId, Vec<&Use>> = HashMap::new();
-    let mut working: HashSet<ThingId> = HashSet::new();
+    let mut working: HashSet<ItemId> = HashSet::new();
     for usage in &graph.uses {
-        let field = &model.items[usage.item.index()];
+        let field = &program.items[usage.item.index()];
         let Some(owner) =
             graph.thing_of[usage.item.index()].filter(|_| field.kind == ItemKind::Field)
         else {
@@ -52,20 +60,25 @@ pub fn check(model: &Model, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnos
         let insider = usage.user.is_some_and(|user| {
             user == owner
                 || (tangle.is_some() && graph.tangle_of[user.index()] == tangle)
-                || model.references[usage.reference].fresh
+                || program.references[usage.reference].fresh
         });
         if !insider {
             outside.entry(usage.item).or_default().push(usage);
-        } else if usage.user == Some(owner) && works(model, usage) {
-            working.insert(owner);
+        } else if usage.user == Some(owner)
+            && works(program, usage)
+            && let Some(declaring_type) = field
+                .parent
+                .filter(|parent| program.items[parent.index()].kind == ItemKind::Type)
+        {
+            working.insert(declaring_type);
         }
     }
     let mut diagnostics = Vec::new();
-    for (thing, fields) in fields {
+    for (owner_type, (thing, fields)) in fields {
         let kept = fields
             .iter()
-            .any(|field| !model.items[field.index()].may_escape && !outside.contains_key(field));
-        if !kept || !working.contains(&thing) {
+            .any(|field| !program.items[field.index()].may_escape && !outside.contains_key(field));
+        if !kept || !working.contains(&owner_type) {
             continue;
         }
         for &field in &fields {
@@ -80,13 +93,19 @@ pub fn check(model: &Model, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnos
                 continue;
             }
             let home = graph.things[thing.index()].home;
-            let concerned = in_scope(&model.tree, scope, home)
+            let concerned = in_scope(&program.tree, scope, home)
                 || uses.iter().any(|usage| {
-                    in_scope(&model.tree, scope, model.references[usage.reference].from)
+                    in_scope(
+                        &program.tree,
+                        scope,
+                        program.references[usage.reference].from,
+                    )
                 });
             if concerned {
-                let others = others(model, field, &fields, &outside);
-                diagnostics.push(diagnostic(model, graph, thing, field, &uses, others));
+                let others = others(program, field, &fields, &outside);
+                diagnostics.push(diagnostic(
+                    program, graph, owner_type, thing, field, &uses, others,
+                ));
             }
         }
     }
@@ -95,17 +114,17 @@ pub fn check(model: &Model, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnos
 
 /// Whether `usage` is by a method with a `self` parameter: one that works on
 /// its type's fields.
-fn works(model: &Model, usage: &Use) -> bool {
-    model.references[usage.reference]
+fn works(program: &Program, usage: &Use) -> bool {
+    program.references[usage.reference]
         .holder
-        .map(|holder| &model.items[holder.index()])
+        .map(|holder| &program.items[holder.index()])
         .is_some_and(|holder| holder.kind == ItemKind::Function && holder.takes_self)
 }
 
 /// What a picture of a leak of `field` says of the other `fields` of its
 /// type: those that are known outside too, and those it keeps.
 fn others(
-    model: &Model,
+    program: &Program,
     field: ItemId,
     fields: &[ItemId],
     outside: &HashMap<ItemId, Vec<&Use>>,
@@ -113,10 +132,12 @@ fn others(
     let (mut known, mut kept) = (Vec::new(), Vec::new());
     for &other in fields.iter().filter(|&&other| other != field) {
         match outside.get(&other) {
-            None if !model.items[other.index()].may_escape => kept.push(bare_name(model, other)),
+            None if !program.items[other.index()].may_escape => {
+                kept.push(bare_name(program, other))
+            }
             None => {}
             Some(uses) if uses.iter().any(|usage| !usage.copies) => {
-                known.push(bare_name(model, other));
+                known.push(bare_name(program, other));
             }
             Some(_) => {}
         }
@@ -132,27 +153,28 @@ fn others(
 }
 
 /// `items` for `RunQueue::items`.
-fn bare_name(model: &Model, field: ItemId) -> String {
-    let name = &model.items[field.index()].name;
+fn bare_name(program: &Program, field: ItemId) -> String {
+    let name = &program.items[field.index()].name;
     name.rsplit("::").next().unwrap_or(name).to_owned()
 }
 
 fn diagnostic(
-    model: &Model,
+    program: &Program,
     graph: &Graph,
+    owner_type: ItemId,
     thing: ThingId,
     field: ItemId,
     uses: &[&Use],
     others: Vec<String>,
 ) -> Diagnostic {
-    let tree = &model.tree;
+    let tree = &program.tree;
     let mut sites: BTreeMap<Location, String> = BTreeMap::new();
     let mut places: BTreeMap<NodeId, BTreeSet<Location>> = BTreeMap::new();
     for usage in uses {
-        let reference = &model.references[usage.reference];
+        let reference = &program.references[usage.reference];
         let user = match reference.holder {
             Some(holder) => {
-                let holder = &model.items[holder.index()];
+                let holder = &program.items[holder.index()];
                 format!(
                     "{}{}{}",
                     tree.display(holder.owner),
@@ -163,19 +185,19 @@ fn diagnostic(
             None => tree.display(reference.from),
         };
         let through = usage.through.map_or(String::new(), |wrapper| {
-            let name = without_generics(&model.items[wrapper.index()].name);
+            let name = without_generics(&program.items[wrapper.index()].name);
             format!(", through `{name}`")
         });
         let at = Location {
-            file: model.files[reference.file.index()].path.clone(),
+            file: program.files[reference.file.index()].path.clone(),
             line: reference.line,
         };
         places.entry(reference.from).or_default().insert(at.clone());
         sites.entry(at).or_insert(format!("`{user}`{through}"));
     }
     let owner = &graph.things[thing.index()];
-    let type_name = without_generics(&model.items[owner.item.index()].name);
-    let field_name = &model.items[field.index()].name;
+    let type_name = without_generics(&program.items[owner_type.index()].name);
+    let field_name = &program.items[field.index()].name;
     let mut notes: Vec<String> = sites
         .iter()
         .take(HELD_IN_MIND)
@@ -212,7 +234,7 @@ fn diagnostic(
         notes,
         picture: Picture::Spread {
             owner: format!("{home}{separator}{type_name}"),
-            field: bare_name(model, field),
+            field: bare_name(program, field),
             modules,
             others,
         },
@@ -222,7 +244,7 @@ fn diagnostic(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::tests::Sample;
+    use crate::analysis::tests::Sample;
 
     /// `RunQueue { items, head, limit }` in `queue`, whose `full(&self)`
     /// reads every field, and a scheduler in `sched` that reads `items`.
@@ -239,7 +261,7 @@ mod tests {
             )
         });
         let full = sample.member(run_queue, queue, "RunQueue::full", ItemKind::Function);
-        sample.model.items[full.index()].takes_self = true;
+        sample.program.items[full.index()].takes_self = true;
         for field in [items, head, limit] {
             sample.refer(full, field);
         }
@@ -249,8 +271,8 @@ mod tests {
     }
 
     fn keys(sample: &Sample) -> Vec<String> {
-        let graph = Graph::new(&sample.model);
-        let mut keys: Vec<String> = check(&sample.model, &graph, None)
+        let graph = Graph::new(&sample.program);
+        let mut keys: Vec<String> = check(&sample.program, &graph, None)
             .into_iter()
             .map(|d| d.key)
             .collect();
@@ -262,9 +284,9 @@ mod tests {
     fn a_field_an_outsider_uses_leaks_from_a_struct_that_guards_its_others() {
         let (sample, _, _) = queue();
         assert_eq!(keys(&sample), ["p::queue::RunQueue::items"]);
-        let graph = Graph::new(&sample.model);
+        let graph = Graph::new(&sample.program);
         assert_eq!(
-            check(&sample.model, &graph, None)[0].picture,
+            check(&sample.program, &graph, None)[0].picture,
             Picture::Spread {
                 owner: "p::queue::RunQueue".into(),
                 field: "items".into(),
@@ -277,16 +299,16 @@ mod tests {
     #[test]
     fn a_getter_is_seen_through_and_free_code_in_the_same_file_is_an_outsider() {
         let (mut sample, admit, head) = queue();
-        let queue = sample.model.items[head.index()].owner;
-        let run_queue = sample.model.items[head.index()].parent.unwrap();
+        let queue = sample.program.items[head.index()].owner;
+        let run_queue = sample.program.items[head.index()].parent.unwrap();
         let getter = sample.member(run_queue, queue, "RunQueue::head", ItemKind::Function);
         sample.refer(getter, head);
-        let hands_out = |copies: bool| crate::model::Wrapper::Accessor {
+        let hands_out = |copies: bool| crate::analysis::Wrapper::Accessor {
             lent: if copies { vec![] } else { vec![head] },
             copied: if copies { vec![head] } else { vec![] },
             to_read: true,
         };
-        sample.model.wrappers.insert(getter, hands_out(false));
+        sample.program.wrappers.insert(getter, hands_out(false));
         let drained = sample.item(queue, "drained", ItemKind::Function);
         sample.refer(drained, getter);
         sample.refer(admit, getter);
@@ -295,24 +317,24 @@ mod tests {
             ["p::queue::RunQueue::head", "p::queue::RunQueue::items"]
         );
         // `fn head(&self) -> usize { self.head }` hands out a copy.
-        sample.model.wrappers.insert(getter, hands_out(true));
+        sample.program.wrappers.insert(getter, hands_out(true));
         assert_eq!(keys(&sample), ["p::queue::RunQueue::items"]);
     }
 
     #[test]
     fn a_borrow_a_getter_lends_is_no_leak_where_its_caller_only_reads_it() {
         let (mut sample, admit, head) = queue();
-        let queue = sample.model.items[head.index()].owner;
-        let run_queue = sample.model.items[head.index()].parent.unwrap();
+        let queue = sample.program.items[head.index()].owner;
+        let run_queue = sample.program.items[head.index()].parent.unwrap();
         // `fn head(&self) -> &Head { &self.head }`
         let getter = sample.member(run_queue, queue, "RunQueue::head", ItemKind::Function);
         sample.refer(getter, head);
-        let lends = crate::model::Wrapper::Accessor {
+        let lends = crate::analysis::Wrapper::Accessor {
             lent: vec![head],
             copied: vec![],
             to_read: true,
         };
-        sample.model.wrappers.insert(getter, lends);
+        sample.program.wrappers.insert(getter, lends);
         // `*queue.head()`
         sample.read(admit, getter);
         assert_eq!(keys(&sample), ["p::queue::RunQueue::items"]);
@@ -339,10 +361,10 @@ mod tests {
         let (mut sample, admit, head) = queue();
         let limit = ItemId::new(head.index() + 1);
         sample.refer(admit, head);
-        let queue = sample.model.items[head.index()].owner;
-        let run_queue = sample.model.items[head.index()].parent.unwrap();
+        let queue = sample.program.items[head.index()].owner;
+        let run_queue = sample.program.items[head.index()].parent.unwrap();
         let marker = sample.member(run_queue, queue, "RunQueue::_owner", ItemKind::Field);
-        sample.model.items[marker.index()].holds_nothing = true;
+        sample.program.items[marker.index()].holds_nothing = true;
         assert_eq!(
             keys(&sample),
             ["p::queue::RunQueue::head", "p::queue::RunQueue::items"]
@@ -359,7 +381,7 @@ mod tests {
         sample.refer(admit, limit);
         assert_eq!(keys(&sample), Vec::<String>::new());
         let (mut sample, _, _) = queue();
-        for item in &mut sample.model.items {
+        for item in &mut sample.program.items {
             item.takes_self = false;
         }
         assert_eq!(keys(&sample), Vec::<String>::new());

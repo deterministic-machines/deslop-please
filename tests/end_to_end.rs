@@ -1,5 +1,5 @@
 //! End-to-end tests of `deslop-please` on small workspaces across Rust,
-//! TypeScript/JavaScript, Go, and Python.
+//! TypeScript/JavaScript, Go, Python, Swift, Java and Kotlin.
 //!
 //! A fixture family is a base workspace in `tests/fixtures/<family>` and its
 //! variants in `tests/variants/<family>/<variant>`, each holding only the files
@@ -253,17 +253,41 @@ fn a_leaked_field_leaks_however_it_is_reached_and_not_once_the_type_does_the_wor
         "field-leak runqueue::queue::ring::RunQueue::head",
         "field-leak runqueue::queue::ring::RunQueue::items",
     ];
-    for variant in ["getters", "let_getters", "pasted", "tuple_getter"] {
+    for variant in [
+        "getters",
+        "let_getters",
+        "pasted",
+        "tuple_getter",
+        "trait_getters",
+    ] {
         assert_eq!(
             variant_keys("field_leak", Some(variant)),
             leaked,
             "{variant}"
         );
     }
+    // A getter written for a trait hands out its type's field like one
+    // written in the type's own `impl`, and the note names the impl.
+    let trait_getters = run(
+        &workspace("field_leak", Some("trait_getters"), "field_leak_trait"),
+        &[],
+    );
+    assert!(trait_getters.stdout.contains(
+        "= note: src/sched/policy.rs:7:1: `runqueue::sched::policy::admit`, \
+         through `<RunQueue as View>::items_mut`"
+    ));
     // `all_pub` has no private field that syntax-only analysis can prove is
     // kept (preventing false positives on all-`pub` DTOs); the rest either move
-    // work into the type, forward through a field, or only read a value.
-    for variant in ["all_pub", "real", "passed_on", "read", "lent_read"] {
+    // work into the type, forward through a field, only read a value, or reach
+    // the fields only through a trait bound, which names no type.
+    for variant in [
+        "all_pub",
+        "real",
+        "passed_on",
+        "read",
+        "lent_read",
+        "trait_bound",
+    ] {
         assert_eq!(
             variant_keys("field_leak", Some(variant)),
             Vec::<String>::new(),
@@ -878,6 +902,39 @@ fn a_target_features_or_rustflags_bring_in_the_code_behind_their_cfg() {
 }
 
 #[test]
+fn a_field_reached_through_a_slice_or_an_array_leaks_like_one_reached_through_the_element() {
+    let workspace = workspace("slice_receivers", None, "slice-receivers");
+    assert_eq!(
+        keys(&workspace),
+        [
+            "field-leak fx::q::Q::count",
+            "field-leak fx::q::Q::inner",
+            "field-leak fx::q::Q::items",
+            "field-leak fx::q::Q::tag",
+        ]
+    );
+}
+
+#[test]
+fn a_path_dependency_inside_the_workspace_is_a_member_unless_it_is_excluded() {
+    let workspace = workspace("implicit_members", None, "implicit-members");
+    assert_eq!(
+        keys(&workspace),
+        [
+            "module-cycle deep::left,deep::right",
+            "module-cycle inner::left,inner::right",
+            "module-cycle shared::left,shared::right",
+        ]
+    );
+}
+
+#[test]
+fn a_getter_that_hands_out_a_slice_of_a_field_is_an_accessor_not_a_user_of_it() {
+    let workspace = workspace("slice_getters", None, "slice-getters");
+    assert_eq!(keys(&workspace), ["field-leak fx::q::Q::tag"]);
+}
+
+#[test]
 fn a_typescript_workspace_reports_its_cycles_tangles_and_leaks() {
     let workspace = workspace("typescript", None, "typescript");
     let result = run(&workspace, &[]);
@@ -916,6 +973,73 @@ fn a_typescript_workspace_reports_its_cycles_tangles_and_leaks() {
             "tangle web/src/clock/tick,web/src/queue/ring/Ring",
         ]
     );
+}
+
+#[test]
+fn a_typescript_config_that_cannot_be_loaded_is_warned_about_and_its_files_still_checked() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("unresolved-tsconfig");
+    if root.exists() {
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    let app = root.join("app");
+    std::fs::create_dir_all(app.join("src/a")).unwrap();
+    std::fs::create_dir_all(app.join("src/b")).unwrap();
+    std::fs::create_dir_all(root.join("healthy")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"private":true,"workspaces":["app","healthy"]}"#,
+    )
+    .unwrap();
+    std::fs::write(app.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(root.join("healthy/package.json"), r#"{"name":"healthy"}"#).unwrap();
+    std::fs::write(root.join("healthy/index.ts"), "export const version = 1;").unwrap();
+    std::fs::write(
+        app.join("src/a/a.ts"),
+        "import { b } from '../b/b'; export const a = (): number => b() + 1;",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/b/b.ts"),
+        "import { a } from '../a/a'; export const b = (): number => a() - 1;",
+    )
+    .unwrap();
+
+    let check = || run(&root, &["--lang", "ts"]);
+    let config = app.join("tsconfig.json");
+    for missing in ["./missing.json", "@scope/config/tsconfig"] {
+        std::fs::write(
+            &config,
+            format!(r#"{{"extends":"{missing}","include":["src/**/*"]}}"#),
+        )
+        .unwrap();
+        // As on a fresh checkout, with no `node_modules` to resolve from.
+        let unloaded = check();
+        assert_eq!(unloaded.code, Some(1), "{}", unloaded.stderr);
+        assert!(unloaded.stdout.contains("error[module-cycle]"));
+        let warnings: Vec<&str> = unloaded
+            .stderr
+            .lines()
+            .filter(|line| line.contains("warning: cannot load the TypeScript config of `app/src/"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{}", unloaded.stderr);
+        assert!(warnings[0].contains(missing.trim_start_matches("./")));
+    }
+
+    std::fs::write(app.join("base.json"), "{}").unwrap();
+    std::fs::write(
+        &config,
+        r#"{"extends":"./base.json","include":["src/**/*"]}"#,
+    )
+    .unwrap();
+    let cycle = check();
+    assert_eq!(cycle.code, Some(1));
+    assert!(cycle.stdout.contains("error[module-cycle]"));
+    assert!(!cycle.stderr.contains("warning"), "{}", cycle.stderr);
+
+    std::fs::write(app.join("src/b/b.ts"), "export const b = (): number => 0;").unwrap();
+    let clean = check();
+    assert_eq!(clean.code, Some(0));
+    assert!(clean.stdout.contains("deslop-please: ok"));
 }
 
 #[test]
@@ -996,6 +1120,21 @@ fn a_go_workspace_reports_a_field_leak_and_a_tangle_and_skips_test_files() {
 }
 
 #[test]
+fn a_go_file_that_is_not_utf8_keeps_its_diagnostics() {
+    let workspace = workspace("go", None, "go-invalid-utf8");
+    let expected = keys(&workspace);
+    assert_eq!(expected.len(), 2);
+
+    let path = workspace.join("app/app.go");
+    let mut source = std::fs::read(&path).unwrap();
+    source.extend_from_slice(b"\n// caf\xe9\n");
+    std::fs::write(&path, source).unwrap();
+
+    // A file that a decoder rejects is read lossily, so it still reports.
+    assert_eq!(keys(&workspace), expected);
+}
+
+#[test]
 fn a_python_workspace_reports_its_cycle_tangle_property_leak_and_skips_test_files() {
     let workspace = workspace("python", None, "python");
     let result = run(&workspace, &[]);
@@ -1039,6 +1178,115 @@ fn a_python_workspace_reports_its_cycle_tangle_property_leak_and_skips_test_file
             "tangle app.a.Alpha,app.b.Beta",
         ]
     );
+}
+
+#[test]
+fn a_java_and_kotlin_build_is_one_workspace_whose_languages_use_each_other() {
+    let cycle = "module-cycle demo.com.example.a,demo.com.example.b";
+    let tangle = "tangle demo.com.example.a.Alpha,demo.com.example.b.Beta";
+    let leak = "field-leak demo.com.example.queue.Queue::items";
+    let kotlin_clock = "time-in-test demo.com.example.app.AppTest::clearsTheQueue";
+    let java_clock = "time-in-test demo.com.example.queue.QueueTest::fillsUp";
+    let workspace = workspace("jvm", None, "jvm");
+    let result = run(&workspace, &[]);
+    assert_eq!(result.code, Some(1));
+    // A Kotlin class and a Java class import each other.
+    assert!(result.stdout.contains(
+        "error[module-cycle]: 2 modules in `demo.com.example` use each other in a circle"
+    ));
+    // Kotlin code writes the list a Java getter hands out.
+    assert!(result.stdout.contains(
+        "error[field-leak]: `Queue::items` is known outside `Queue`: 1 place in 1 module"
+    ));
+    assert!(result.stdout.contains(
+        "    demo.com.example.queue.Queue\n\
+         \x20     items ◀━━━ 1  demo.com.example.app\n\
+         \x20     kept: limit\n"
+    ));
+    // The tests write it too, but test code never counts.
+    assert!(!result.stdout.contains("AppTest.kt:8"), "{}", result.stdout);
+    assert!(
+        !result.stdout.contains("QueueTest.java:7"),
+        "{}",
+        result.stdout
+    );
+    let mut all = vec![leak, cycle, tangle, kotlin_clock, java_clock];
+    all.sort_unstable();
+    assert_eq!(keys(&workspace), all);
+    assert_eq!(
+        configured_keys(&workspace, &["--lang", "java"]),
+        [java_clock]
+    );
+    assert_eq!(
+        configured_keys(&workspace, &["--lang", "kt"]),
+        [kotlin_clock]
+    );
+}
+
+#[test]
+fn an_import_of_a_class_several_builds_declare_takes_the_importing_build_or_none() {
+    // `backend` and `frontend` each declare `com.example.service.Application`.
+    // `frontend` writes its own; `tools` declares none, so its import could
+    // mean either, and binds to nothing rather than to a guess.
+    let workspace = workspace("jvm_builds", None, "jvm_builds");
+    let result = run(&workspace, &[]);
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(
+        result.stdout.contains(
+            "    frontend.com.example.service.Application\n\
+             \x20     items ◀━━━ 1  frontend.com.example.engine\n"
+        ),
+        "{}",
+        result.stdout
+    );
+    assert!(!result.stdout.contains("backend"), "{}", result.stdout);
+    assert!(!result.stdout.contains("Cli.java"), "{}", result.stdout);
+    assert_eq!(
+        keys(&workspace),
+        ["field-leak frontend.com.example.service.Application::items"]
+    );
+}
+
+#[test]
+fn an_expression_nested_thousands_deep_is_read_to_its_end() {
+    let workspace = workspace("jvm", None, "jvm_deep");
+    // A thread's own stack ends about a thousand levels down.
+    let terms = vec!["1"; 5_000].join(" + ");
+    let java = workspace.join("src/main/java/com/example/b/Deep.java");
+    std::fs::write(
+        &java,
+        format!(
+            "package com.example.b;\n\nclass Deep {{\n    int sum() {{ return {terms}; }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    let kotlin = workspace.join("src/main/kotlin/com/example/a/Deep.kt");
+    std::fs::write(
+        &kotlin,
+        format!("package com.example.a\n\nfun sum(): Int = {terms}\n"),
+    )
+    .unwrap();
+    let result = run(&workspace, &[]);
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(result.stdout.contains("error[module-cycle]"));
+}
+
+#[test]
+fn a_member_no_one_can_place_may_be_the_field_however_it_is_reached() {
+    // `RunQueue` keeps `_limit` to itself, so handing out `items` is a leak.
+    let leak = "field-leak app.queue.ring.RunQueue::items";
+    let untouched = workspace("python", None, "python_unplaced_untouched");
+    assert!(keys(&untouched).iter().any(|key| key == leak));
+    // Code that reads a `_limit` from a value of unknown type may be reading
+    // the field: through a local or through a subscript alike.
+    for (name, read) in [("local", "queue._limit"), ("subscript", "queue[0]._limit")] {
+        let workspace = workspace("python", None, &format!("python_unplaced_{name}"));
+        let consumer = workspace.join("app/consumer.py");
+        let mut source = std::fs::read_to_string(&consumer).unwrap();
+        source.push_str(&format!("\n\ndef first_limit(queue):\n    return {read}\n"));
+        std::fs::write(consumer, source).unwrap();
+        assert!(!keys(&workspace).iter().any(|key| key == leak), "{read}");
+    }
 }
 
 #[test]
@@ -1237,6 +1485,40 @@ fn a_test_that_waits_on_or_reads_the_real_clock_is_reported_in_every_language() 
 }
 
 #[test]
+fn a_typescript_fake_clock_stays_in_its_callback_or_setup_suite() {
+    let workspace = workspace("typescript", None, "fake-clock-callback");
+    write(
+        &workspace,
+        "src/fake-clock.test.ts",
+        r#"import { beforeEach as setup, describe, test, vi } from 'vitest';
+test('local fake timer', () => { vi.useFakeTimers(); setTimeout(() => {}, 20); }); test('real clock', () => { Date.now(); });
+describe('fake timers for this suite', () => {
+    setup(() => { vi.useFakeTimers(); });
+    test('suite fake timer', () => { setTimeout(() => {}, 30); });
+});
+test('an independent timer', () => { setInterval(() => {}, 40); });
+"#,
+    );
+    let run = run(&workspace, &["--json"]);
+    let report: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    let clocks: Vec<_> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|diagnostic| diagnostic["lint"] == "time-in-test")
+        .collect();
+    assert_eq!(clocks.len(), 1);
+    assert_eq!(clocks[0]["file"], "src/fake-clock.test.ts");
+    assert_eq!(
+        clocks[0]["notes"],
+        serde_json::json!([
+            "src/fake-clock.test.ts:2:1: `Date.now`",
+            "src/fake-clock.test.ts:7:1: `setInterval`",
+        ])
+    );
+}
+
+#[test]
 fn outside_a_workspace_or_with_a_missing_language_reports_error() {
     let empty = std::env::temp_dir().join(format!("{TOOL}-not-a-workspace-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
@@ -1246,7 +1528,7 @@ fn outside_a_workspace_or_with_a_missing_language_reports_error() {
     assert!(
         outside
             .stderr
-            .contains("no Rust, TypeScript, Go or Python workspace found"),
+            .contains("no Rust, TypeScript, Go, Python, Swift, Java or Kotlin workspace found"),
         "{}",
         outside.stderr
     );
@@ -1266,5 +1548,138 @@ fn outside_a_workspace_or_with_a_missing_language_reports_error() {
         unknown.stderr.contains("'cobol' is not a language"),
         "{}",
         unknown.stderr
+    );
+}
+
+#[test]
+fn swift_workspace_reports_field_leaks_and_time_in_test_without_spawning_swift() {
+    let swift = workspace("swift", None, "swift-end-to-end");
+    let result = run_without_path(&swift, &["--lang", "swift"]);
+    assert_eq!(result.code, Some(1), "stderr: {}", result.stderr);
+    assert_eq!(
+        keys(&swift),
+        [
+            "field-leak Core/Queue/Queue::buffer",
+            "field-leak Core/Queue/Queue::items",
+            "time-in-test ShopTests/ShopTests::testPushWaits",
+        ]
+    );
+}
+
+#[test]
+fn xcode_project_fallback_lints_swift_directories_end_to_end() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("swift-xcode-end-to-end");
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    std::fs::create_dir_all(dir.join("Demo.xcodeproj")).unwrap();
+    std::fs::write(
+        dir.join("Demo.xcodeproj/project.pbxproj"),
+        "// !$*UTF8*$!\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("Demo/Alpha")).unwrap();
+    std::fs::create_dir_all(dir.join("Demo/Beta")).unwrap();
+    std::fs::write(
+        dir.join("Demo/Alpha/Alpha.swift"),
+        "struct Alpha { let beta: Beta }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("Demo/Beta/Beta.swift"),
+        "struct Beta { let alpha: Alpha }\n",
+    )
+    .unwrap();
+
+    let result = run_without_path(&dir, &[]);
+    assert_eq!(result.code, Some(1), "stderr: {}", result.stderr);
+    assert_eq!(
+        keys(&dir),
+        [
+            "module-cycle Demo/Alpha,Demo/Beta",
+            "tangle Demo/Alpha/Alpha,Demo/Beta/Beta",
+        ]
+    );
+}
+
+#[test]
+fn features_that_a_dependent_requests_enable_the_code_behind_them() {
+    let workspace = workspace("requested_features", None, "requested_features");
+    assert_eq!(
+        keys(&workspace),
+        ["module-cycle a::p,a::q", "module-cycle a::x,a::y",]
+    );
+}
+
+#[test]
+fn features_that_a_dependent_requests_for_another_target_stay_off() {
+    let workspace = workspace(
+        "requested_features",
+        Some("target_tables"),
+        "requested_features-target_tables",
+    );
+    assert_eq!(
+        configured_keys(&workspace, &["--target", "x86_64-unknown-linux-gnu"]),
+        ["module-cycle a::p,a::q"]
+    );
+    assert_eq!(
+        configured_keys(&workspace, &["--target", "x86_64-pc-windows-msvc"]),
+        ["module-cycle a::x,a::y"]
+    );
+}
+
+#[test]
+fn resolver_1_unifies_the_features_that_a_dependent_requests_for_every_target() {
+    let workspace = workspace(
+        "requested_features",
+        Some("target_tables_resolver_1"),
+        "requested_features-target_tables_resolver_1",
+    );
+    assert_eq!(
+        configured_keys(&workspace, &["--target", "x86_64-unknown-linux-gnu"]),
+        ["module-cycle a::p,a::q", "module-cycle a::x,a::y"]
+    );
+}
+
+#[test]
+fn features_requested_of_a_registry_crate_do_not_reach_a_member_of_the_same_name() {
+    assert_eq!(
+        variant_keys("requested_features", Some("registry_namesake")),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn features_requested_of_a_crate_that_a_patch_points_at_a_member_reach_that_member() {
+    assert_eq!(
+        variant_keys("requested_features", Some("patched_namesake")),
+        ["module-cycle a::p,a::q", "module-cycle a::x,a::y"]
+    );
+}
+
+#[test]
+fn a_feature_named_like_an_optional_dependency_that_dep_names_does_not_turn_it_on() {
+    let workspace = workspace(
+        "requested_features",
+        Some("dep_prefix"),
+        "requested_features-dep_prefix",
+    );
+    assert_eq!(keys(&workspace), Vec::<String>::new());
+    assert_eq!(
+        configured_keys(&workspace, &["--features", "internal"]),
+        ["module-cycle a::x,a::y"]
+    );
+}
+
+#[test]
+fn a_path_dependency_for_another_target_is_a_member_all_the_same() {
+    assert_eq!(
+        variant_keys("implicit_members", Some("target_table")),
+        [
+            "module-cycle deep::left,deep::right",
+            "module-cycle inner::left,inner::right",
+            "module-cycle native::left,native::right",
+            "module-cycle shared::left,shared::right",
+        ]
     );
 }

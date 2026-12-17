@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{
     Diagnostic, HELD_IN_MIND, Lint, Tie, circle_report, counted, full_name, in_scope, listed,
 };
+use crate::analysis::{NodeId, Program};
 use crate::graph::{Graph, ThingId};
-use crate::model::{Model, NodeId};
 
 #[derive(Default)]
 struct Written {
@@ -18,7 +18,7 @@ struct Written {
     ties: BTreeMap<(ThingId, ThingId), Tie>,
 }
 
-pub fn check(model: &Model, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnostic> {
+pub fn check(program: &Program, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnostic> {
     let mut written: Vec<Written> = graph
         .tangles
         .iter()
@@ -40,47 +40,55 @@ pub fn check(model: &Model, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnos
         else {
             continue;
         };
-        let reference = &model.references[usage.reference];
+        let reference = &program.references[usage.reference];
         let written = &mut written[tangle.index()];
         written.modules.insert(reference.from);
         let tie = written.ties.entry((user, used)).or_default();
-        tie.add(model, usage.item, reference, reference.from);
+        tie.add(program, usage.item, reference, reference.from);
     }
     let mut diagnostics = Vec::new();
     for (index, written) in written.into_iter().enumerate() {
         let members = &graph.tangles[index];
         let concerned = members
             .iter()
-            .any(|&member| in_scope(&model.tree, scope, graph.things[member.index()].home));
+            .any(|&member| in_scope(&program.tree, scope, graph.things[member.index()].home));
         let modules = written.modules.len();
         if concerned && (modules > 1 || members.len() > HELD_IN_MIND) {
-            diagnostics.push(diagnostic(model, graph, members, written));
+            diagnostics.push(diagnostic(program, graph, members, written));
         }
     }
     diagnostics
 }
 
-fn diagnostic(model: &Model, graph: &Graph, members: &[ThingId], written: Written) -> Diagnostic {
+fn diagnostic(
+    program: &Program,
+    graph: &Graph,
+    members: &[ThingId],
+    written: Written,
+) -> Diagnostic {
     let mut names: Vec<String> = members
         .iter()
-        .map(|&member| full_name(model, graph, member))
+        .map(|&member| full_name(program, graph, member))
         .collect();
     names.sort();
     let ties = written
         .ties
         .iter()
         .map(|(&(user, used), tie)| {
-            let names = (full_name(model, graph, user), full_name(model, graph, used));
+            let names = (
+                full_name(program, graph, user),
+                full_name(program, graph, used),
+            );
             (names, tie)
         })
         .collect();
-    let (location, ties, picture) = circle_report(model, "knows", "thing", members.len(), ties);
+    let (location, ties, picture) = circle_report(program, "knows", "thing", members.len(), ties);
     let mut notes = vec![format!("members: {}", listed(&names))];
     if written.modules.len() > 1 {
         let mut modules: Vec<String> = written
             .modules
             .iter()
-            .map(|&module| model.tree.display(module))
+            .map(|&module| program.tree.display(module))
             .collect();
         modules.sort();
         notes.push(format!("written in: {}", listed(&modules)));
@@ -90,7 +98,7 @@ fn diagnostic(model: &Model, graph: &Graph, members: &[ThingId], written: Writte
     let message = match written.modules.iter().collect::<Vec<_>>()[..] {
         [only] => format!(
             "{count} things know each other in a circle, all in `{}`",
-            model.tree.display(*only)
+            program.tree.display(*only)
         ),
         _ => format!(
             "{count} things know each other in a circle, across {}",
@@ -110,13 +118,13 @@ fn diagnostic(model: &Model, graph: &Graph, members: &[ThingId], written: Writte
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::tests::Sample;
+    use crate::analysis::{ItemId, ItemKind};
     use crate::lint::Picture;
-    use crate::model::tests::Sample;
-    use crate::model::{ItemId, ItemKind};
 
     fn keys(sample: &Sample) -> Vec<String> {
-        let graph = Graph::new(&sample.model);
-        check(&sample.model, &graph, None)
+        let graph = Graph::new(&sample.program);
+        check(&sample.program, &graph, None)
             .into_iter()
             .map(|d| d.key)
             .collect()
@@ -171,8 +179,8 @@ mod tests {
         sample.refer(c, a);
         sample.refer(b_run, a);
         sample.refer(b_run, a_x);
-        let graph = Graph::new(&sample.model);
-        let diagnostics = check(&sample.model, &graph, None);
+        let graph = Graph::new(&sample.program);
+        let diagnostics = check(&sample.program, &graph, None);
         let Picture::Circle { steps, rest } = &diagnostics[0].picture else {
             panic!("a tangle draws a circle");
         };
@@ -203,8 +211,8 @@ mod tests {
         let fire = sample.member(timers, elsewhere, "Timers::fire", ItemKind::Function);
         sample.refer(spawn, timers);
         sample.refer(fire, tasks);
-        let graph = Graph::new(&sample.model);
-        let diagnostics = check(&sample.model, &graph, None);
+        let graph = Graph::new(&sample.program);
+        let diagnostics = check(&sample.program, &graph, None);
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(
             diagnostics[0].message,
@@ -228,8 +236,8 @@ mod tests {
         sample.refer(scan_bytes, scanned);
         sample.refer(scan_file, records);
         sample.refer(scanned, wal_tail);
-        let graph = Graph::new(&sample.model);
-        let notes = &check(&sample.model, &graph, None)[0].notes;
+        let graph = Graph::new(&sample.program);
+        let notes = &check(&sample.program, &graph, None)[0].notes;
         assert_eq!(notes[1], "written in: p::tail, p::writer");
         assert!(
             notes[3].ends_with("; also at src/writer.rs:2:1"),

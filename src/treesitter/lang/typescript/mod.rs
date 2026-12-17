@@ -1,32 +1,38 @@
 //! TypeScript/JavaScript frontend: workspace discovery, `oxc_resolver` import
-//! resolution, and Tree-sitter extraction into the language-agnostic IR.
+//! resolution, and lowering by Tree-sitter into the IR.
 
 mod discovery;
-mod extract;
-mod resolve;
-mod syntax;
+mod imports;
+mod lower;
 
 use std::path::Path;
 
 use oxc_resolver::{ResolveOptions, Resolver, TsconfigDiscovery};
 
-use crate::Error;
 use crate::configuration::Configuration;
-use crate::model::NodeId;
+use crate::tree::NodeId;
 use crate::treesitter::lang::{
     DiscoveredFile, Language, LanguageFrontend, ResolvedImport, WorkspaceLayout,
 };
-use crate::treesitter::summary::{FileSummary, RawImport};
+use crate::treesitter::lowered::{Import, Lowered};
+use crate::{Error, TOOL};
 
 /// TypeScript and JavaScript frontend.
 pub struct TypeScriptFrontend {
     resolver: Resolver,
+    /// The resolver for a file whose tsconfig cannot be loaded: relative and
+    /// package imports still name the same file without the config.
+    without_tsconfig: Resolver,
 }
 
 impl TypeScriptFrontend {
     pub fn new() -> Self {
         Self {
             resolver: Resolver::new(resolve_options()),
+            without_tsconfig: Resolver::new(ResolveOptions {
+                tsconfig: None,
+                ..resolve_options()
+            }),
         }
     }
 }
@@ -59,26 +65,52 @@ impl LanguageFrontend for TypeScriptFrontend {
         _configuration: &Configuration,
         layout: &mut WorkspaceLayout,
     ) -> Result<(), Error> {
-        discovery::discover(root, layout)
+        let first = layout.files.len();
+        discovery::discover(root, layout)?;
+        // A tsconfig that cannot be loaded, most often one that `extends` a
+        // package not installed because `node_modules` is absent, is
+        // reported and not fatal: the tool reads no dependency anywhere else
+        // either, and its files' imports still resolve without the config.
+        let mut reported = std::collections::HashSet::new();
+        for file in &layout.files[first..] {
+            if let Err(error) = self.resolver.find_tsconfig(&file.abs_path) {
+                let error = error.to_string();
+                if reported.insert(error.clone()) {
+                    eprintln!(
+                        "{TOOL}: warning: cannot load the TypeScript config of `{}`: {error}; \
+                         its imports are resolved without it",
+                        file.rel_path
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
-    fn extract_file(
+    fn lower_file(
         &self,
         file: &DiscoveredFile,
         source: &str,
         _configuration: &Configuration,
-    ) -> FileSummary {
-        extract::summarize(file, source)
+    ) -> Lowered {
+        let name = file.rel_path.rsplit('/').next().unwrap_or("");
+        lower::lower(file, source, is_tsx_file(name))
     }
 
-    fn resolve_import(
+    fn bind_import(
         &self,
         layout: &WorkspaceLayout,
         from_file: &DiscoveredFile,
         _from_module: NodeId,
-        import: &RawImport,
+        import: &Import,
     ) -> Option<ResolvedImport> {
-        resolve::resolve_import(&self.resolver, layout, from_file, import)
+        imports::bind_import(
+            &self.resolver,
+            &self.without_tsconfig,
+            layout,
+            from_file,
+            import,
+        )
     }
 }
 
@@ -145,10 +177,9 @@ mod tests {
     use std::path::Path;
 
     use super::{TempWorkspace, TypeScriptFrontend};
+    use crate::analysis::{ItemKind, Wrapper};
     use crate::configuration::Configuration;
-    use crate::model::{ItemKind, Wrapper};
-    use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout};
-    use crate::treesitter::resolve::build_model;
+    use crate::treesitter::lang::program_of;
 
     fn write(root: &Path, relative: &str, contents: &str) {
         let path = root.join(relative);
@@ -160,7 +191,7 @@ mod tests {
 
     #[test]
     fn a_typescript_workspace_resolves_into_a_model() {
-        let temp = TempWorkspace::new("model");
+        let temp = TempWorkspace::new("program");
         let root = temp.path();
         write(root, "package.json", r#"{"name":"app"}"#);
         write(
@@ -212,33 +243,20 @@ export function run(queue: Queue, item: Item): void {
 "#,
         );
 
-        let frontend = TypeScriptFrontend::new();
-        let mut layout = WorkspaceLayout::new(root.to_path_buf());
-        frontend
-            .discover(root, &Configuration::default(), &mut layout)
-            .expect("discovery succeeds");
-        assert_eq!(layout.files.len(), 3);
-        let summaries: Vec<_> = layout
-            .files
-            .iter()
-            .map(|file| {
-                let source = fs::read_to_string(&file.abs_path).expect("read source");
-                frontend.extract_file(file, &source, &Configuration::default())
-            })
-            .collect();
-        let model = build_model(layout, summaries, &[&frontend]);
+        let program = program_of(root, &TypeScriptFrontend::new(), &Configuration::default());
+        assert_eq!(program.files.len(), 3);
 
         let item = |name: &str, kind: ItemKind| {
-            model
+            program
                 .items
                 .iter()
                 .position(|item| item.name == name && item.kind == kind)
                 .unwrap_or_else(|| panic!("no `{name}` item"))
         };
-        let queue_id = crate::model::ItemId::new(item("Queue", ItemKind::Type));
-        let ring_id = crate::model::ItemId::new(item("Ring", ItemKind::Type));
-        let push_id = crate::model::ItemId::new(item("push", ItemKind::Function));
-        let ring_push = model
+        let queue_id = crate::analysis::ItemId::new(item("Queue", ItemKind::Type));
+        let ring_id = crate::analysis::ItemId::new(item("Ring", ItemKind::Type));
+        let push_id = crate::analysis::ItemId::new(item("push", ItemKind::Function));
+        let ring_push = program
             .items
             .iter()
             .enumerate()
@@ -247,52 +265,52 @@ export function run(queue: Queue, item: Item): void {
                     && item.kind == ItemKind::Function
                     && item.parent == Some(ring_id)
             })
-            .map(|(index, _)| crate::model::ItemId::new(index))
+            .map(|(index, _)| crate::analysis::ItemId::new(index))
             .expect("Ring::push");
-        assert_eq!(model.items[push_id.index()].parent, Some(queue_id));
+        assert_eq!(program.items[push_id.index()].parent, Some(queue_id));
 
         // `this.ring.push(item)` forwards to `Ring::push` on the `ring` field.
-        match model.wrappers.get(&push_id) {
+        match program.wrappers.get(&push_id) {
             Some(Wrapper::Forwarder { target, fields }) => {
                 assert_eq!(*target, ring_push);
                 assert_eq!(fields.len(), 1);
-                let ring_field = model
+                let ring_field = program
                     .items
                     .iter()
                     .position(|item| item.name == "Queue::ring" && item.parent == Some(queue_id))
                     .expect("Queue.ring");
-                assert_eq!(fields[0], crate::model::ItemId::new(ring_field));
+                assert_eq!(fields[0], crate::analysis::ItemId::new(ring_field));
             }
             other => panic!("Queue::push is no forwarder: {other:?}"),
         }
 
         // The getter hands out a primitive field, so it is an accessor that copies.
-        let getter = model
+        let getter = program
             .items
             .iter()
             .position(|item| item.name == "headValue" && item.parent == Some(queue_id))
             .expect("Queue.headValue");
-        let head_field = model
+        let head_field = program
             .items
             .iter()
             .position(|item| item.name == "Queue::head" && item.parent == Some(queue_id))
             .expect("Queue.head");
-        match model.wrappers.get(&crate::model::ItemId::new(getter)) {
+        match program.wrappers.get(&crate::analysis::ItemId::new(getter)) {
             Some(Wrapper::Accessor {
                 copied,
                 lent,
                 to_read,
             }) => {
-                assert_eq!(copied, &[crate::model::ItemId::new(head_field)]);
+                assert_eq!(copied, &[crate::analysis::ItemId::new(head_field)]);
                 assert!(lent.is_empty());
-                assert!(to_read);
+                assert!(!to_read);
             }
             other => panic!("Queue.headValue is no accessor: {other:?}"),
         }
 
         // `queue.push(item)` in app.ts reaches the class through its import.
         assert!(
-            model
+            program
                 .references
                 .iter()
                 .any(|reference| reference.item == push_id && !reference.copies),
