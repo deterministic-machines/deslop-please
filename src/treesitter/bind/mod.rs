@@ -123,6 +123,9 @@ struct Binder {
     field_types: HashMap<usize, usize>,
     /// What a type alias (`type A = B`) stands for.
     type_aliases: HashMap<usize, usize>,
+    /// The aliases that stand for what their type holds (`type Qs = [Q]`
+    /// stands for `Q`), not for that type itself.
+    holding_aliases: HashSet<usize>,
     /// `Self` for what is written in an `impl` block.
     self_types: HashMap<usize, usize>,
     /// The workspace type a function returns.
@@ -167,6 +170,7 @@ impl Binder {
             type_methods: HashMap::new(),
             field_types: HashMap::new(),
             type_aliases: HashMap::new(),
+            holding_aliases: HashSet::new(),
             self_types: HashMap::new(),
             return_types: HashMap::new(),
             return_tuple_types: HashMap::new(),

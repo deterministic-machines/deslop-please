@@ -380,6 +380,9 @@ impl Binder {
                     && target != entry
                 {
                     self.type_aliases.insert(entry, target);
+                    if self.resolve_written_entry(module, &ty, None) != Some(target) {
+                        self.holding_aliases.insert(entry);
+                    }
                 }
             }
         }
@@ -558,8 +561,17 @@ impl Binder {
     }
 
     /// Follow type aliases to what they stand for, never in a loop.
-    pub(super) fn resolve_alias(&self, mut entry: usize) -> usize {
+    pub(super) fn resolve_alias(&self, entry: usize) -> usize {
+        self.follow_aliases(entry, true)
+    }
+
+    /// Follow type aliases, through those that stand for what their type
+    /// holds only when `through_holders`.
+    fn follow_aliases(&self, mut entry: usize, through_holders: bool) -> usize {
         for _ in 0..16 {
+            if !through_holders && self.holding_aliases.contains(&entry) {
+                break;
+            }
             match self.type_aliases.get(&entry) {
                 Some(&target) if target != entry => entry = target,
                 _ => break,
@@ -570,7 +582,8 @@ impl Binder {
 
     /// Resolve `ty` directly without peeling holder wrappers (`Option<T>`,
     /// `Array<T>`), used for `impl` / `extension` targets so `extension [Item]`
-    /// does not attach to `Item`.
+    /// does not attach to `Item`. An alias that holds a type is not followed
+    /// either: `impl Sum for Qs` with `type Qs = [Q]` is not written for `Q`.
     pub(super) fn resolve_written_direct(
         &self,
         module: NodeId,
@@ -578,7 +591,7 @@ impl Binder {
         self_type: Option<usize>,
     ) -> Option<usize> {
         self.resolve_written_entry(module, ty, self_type)
-            .map(|entry| self.resolve_alias(entry))
+            .map(|entry| self.follow_aliases(entry, false))
     }
 
     fn resolve_written_raw(
