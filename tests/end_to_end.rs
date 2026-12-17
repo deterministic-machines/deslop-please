@@ -1391,3 +1391,63 @@ fn features_that_a_dependent_requests_enable_the_code_behind_them() {
         ["module-cycle a::p,a::q", "module-cycle a::x,a::y",]
     );
 }
+
+#[test]
+fn features_that_a_dependent_requests_for_another_target_stay_off() {
+    let workspace = workspace(
+        "requested_features",
+        Some("target_tables"),
+        "requested_features-target_tables",
+    );
+    assert_eq!(
+        configured_keys(&workspace, &["--target", "x86_64-unknown-linux-gnu"]),
+        ["module-cycle a::p,a::q"]
+    );
+    assert_eq!(
+        configured_keys(&workspace, &["--target", "x86_64-pc-windows-msvc"]),
+        ["module-cycle a::x,a::y"]
+    );
+}
+
+#[test]
+fn resolver_1_unifies_the_features_that_a_dependent_requests_for_every_target() {
+    let workspace = workspace(
+        "requested_features",
+        Some("target_tables_resolver_1"),
+        "requested_features-target_tables_resolver_1",
+    );
+    assert_eq!(
+        configured_keys(&workspace, &["--target", "x86_64-unknown-linux-gnu"]),
+        ["module-cycle a::p,a::q", "module-cycle a::x,a::y"]
+    );
+}
+
+#[test]
+fn features_requested_of_a_registry_crate_do_not_reach_a_member_of_the_same_name() {
+    assert_eq!(
+        variant_keys("requested_features", Some("registry_namesake")),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn features_requested_of_a_crate_that_a_patch_points_at_a_member_reach_that_member() {
+    assert_eq!(
+        variant_keys("requested_features", Some("patched_namesake")),
+        ["module-cycle a::p,a::q", "module-cycle a::x,a::y"]
+    );
+}
+
+#[test]
+fn a_feature_named_like_an_optional_dependency_that_dep_names_does_not_turn_it_on() {
+    let workspace = workspace(
+        "requested_features",
+        Some("dep_prefix"),
+        "requested_features-dep_prefix",
+    );
+    assert_eq!(keys(&workspace), Vec::<String>::new());
+    assert_eq!(
+        configured_keys(&workspace, &["--features", "internal"]),
+        ["module-cycle a::x,a::y"]
+    );
+}

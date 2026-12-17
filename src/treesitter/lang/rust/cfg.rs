@@ -190,6 +190,31 @@ impl CfgContext {
         }
     }
 
+    /// Whether a manifest's `[target.<key>]` tables apply to the checked
+    /// target: `key` is a `cfg(..)` predicate or a target triple. With no
+    /// `--target`, a triple applies when it names the host's OS,
+    /// architecture and environment.
+    pub(crate) fn selects_target(&self, cargo: &Configuration, key: &str) -> bool {
+        let key = key.trim();
+        if let Some(predicate) = key
+            .strip_prefix("cfg(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            return self.eval(predicate).normal;
+        }
+        if let Some(triple) = cargo.target_triple() {
+            return triple == key;
+        }
+        let mut named = Configuration::default();
+        if named.target(key).is_err() {
+            return false;
+        }
+        let other = CfgContext::new(&named, BTreeSet::new());
+        other.target_os == self.target_os
+            && other.target_arch == self.target_arch
+            && other.target_env == self.target_env
+    }
+
     /// Evaluate the argument text of one `cfg(..)` attribute.
     pub(crate) fn eval(&self, args: &str) -> Cfg {
         let mut parser = Predicates {
