@@ -14,6 +14,8 @@ mod tests {
     use crate::language::Language;
     use crate::treesitter::lang::{TempWorkspace, program_of};
 
+    mod lambdas;
+
     fn write(root: &Path, relative: &str, contents: &str) {
         let path = root.join(relative);
         if let Some(parent) = path.parent() {

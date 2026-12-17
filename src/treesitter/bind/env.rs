@@ -21,6 +21,10 @@ use super::types::written;
 /// A local's name, and the workspace type it holds.
 pub(super) type Env = HashMap<String, usize>;
 
+/// The def's own `this`, under a name no local has, once a Kotlin lambda's
+/// receiver is `this`.
+pub(super) const OWN_THIS: &str = "this@";
+
 /// A local's name, and the last name of the type outside the workspace it
 /// is declared with.
 pub(super) type Outside = HashMap<String, String>;
@@ -189,6 +193,10 @@ impl Reader<'_> {
                 Recv::Path(self.segments(node.name()))
             }
             (Language::Swift, Kind::Name) => Recv::Local(node.name().to_owned()),
+            // `this@Queue` is the instance of the class or extension it names.
+            (Language::Kotlin, Kind::Local) if node.name() == "this" && node.ty.is_some() => {
+                Recv::Path(self.segments(node.ty.as_ref().map_or("", |ty| ty.name.as_str())))
+            }
             (_, Kind::Local) if node.name() == "self" => Recv::SelfValue,
             (Language::Rust, Kind::Name) => Recv::Path(self.segments(node.name())),
             (_, Kind::Local) => Recv::Local(node.name().to_owned()),
@@ -609,24 +617,7 @@ impl Binder {
 
     fn init_type(&self, reader: Reader<'_>, place: Place, env: &Env, init: &Init) -> Option<usize> {
         match init {
-            Init::Value(node) => match reader.value(node)? {
-                Value::Struct(path) => self.type_from_path(place, env, &path),
-                Value::Call(callee) => self.callee_return(place, env, reader.language, &callee),
-                Value::Chain { base, fields } => {
-                    let chain = Recv::Chain {
-                        base: Box::new(base),
-                        fields,
-                    };
-                    match self.eval_receiver(place, env, reader.language, &chain)? {
-                        Found::Type(ty) => Some(ty),
-                        Found::Module(_) => None,
-                    }
-                }
-                Value::Var(name) => env
-                    .get(&name)
-                    .copied()
-                    .or_else(|| self.implicit_self_member_type(reader.language, env, &name)),
-            },
+            Init::Value(node) => self.value_type(reader, place, env, node),
             Init::TupleElement { call, index } => {
                 let Value::Call(callee) = reader.value(call)? else {
                     return None;
@@ -650,6 +641,34 @@ impl Binder {
                 let field = self.type_fields.get(&variant)?.get(&index.to_string())?;
                 self.field_types.get(field).copied()
             }
+        }
+    }
+
+    /// The workspace type the value `node` evaluates to.
+    pub(super) fn value_type(
+        &self,
+        reader: Reader<'_>,
+        place: Place,
+        env: &Env,
+        node: &ir::Node,
+    ) -> Option<usize> {
+        match reader.value(node)? {
+            Value::Struct(path) => self.type_from_path(place, env, &path),
+            Value::Call(callee) => self.callee_return(place, env, reader.language, &callee),
+            Value::Chain { base, fields } => {
+                let chain = Recv::Chain {
+                    base: Box::new(base),
+                    fields,
+                };
+                match self.eval_receiver(place, env, reader.language, &chain)? {
+                    Found::Type(ty) => Some(ty),
+                    Found::Module(_) => None,
+                }
+            }
+            Value::Var(name) => env
+                .get(&name)
+                .copied()
+                .or_else(|| self.implicit_self_member_type(reader.language, env, &name)),
         }
     }
 
@@ -788,6 +807,15 @@ impl Binder {
                 one_receiver(levels.iter().flat_map(visible))
             }
         }
+    }
+
+    /// Whether `entry` is a Kotlin extension.
+    pub(super) fn is_extension(&self, entry: usize) -> bool {
+        let found = &self.entries[entry];
+        self.module_extensions
+            .get(&found.owner)
+            .and_then(|names| names.get(&found.name))
+            .is_some_and(|extensions| extensions.iter().any(|ext| ext.entry == entry))
     }
 
     /// Whether workspace type `ty`, or one of its workspace supertypes,
@@ -947,6 +975,11 @@ impl Binder {
     ) -> Option<usize> {
         match callee {
             Callee::Path(segments) => {
+                if let [name] = segments.as_slice()
+                    && let Some(ty) = self.implicit_self_call_type(language, env, name)
+                {
+                    return Some(ty);
+                }
                 let entry = self.resolve_path_in_env(place, env, segments)?;
                 self.returned(entry)
             }
@@ -1133,35 +1166,66 @@ impl Binder {
     }
 
     /// The unqualified member of `self` (Swift) or `this` (Java/Kotlin) a
-    /// name is, following supertypes, whether or not its type is known.
+    /// name is, following supertypes, whether or not its type is known; in
+    /// a Kotlin lambda whose receiver lacks it, of the def's own `this`.
     fn implicit_self_member(&self, language: Language, env: &Env, name: &str) -> Option<usize> {
-        let self_ty = match language {
-            Language::Swift => *env.get("self")?,
-            Language::Java | Language::Kotlin => *env.get("this")?,
+        let receivers = match language {
+            Language::Swift => [env.get("self"), None],
+            Language::Java | Language::Kotlin => [env.get("this"), env.get(OWN_THIS)],
             _ => return None,
         };
-        self.inherited(self_ty, |ty| {
-            self.type_fields
-                .get(&ty)
-                .and_then(|fields| fields.get(name))
-                .or_else(|| self.type_methods.get(&ty)?.get(name))
-                .copied()
+        receivers.into_iter().flatten().find_map(|&self_ty| {
+            self.inherited(self_ty, |ty| {
+                self.type_fields
+                    .get(&ty)
+                    .and_then(|fields| fields.get(name))
+                    .or_else(|| self.type_methods.get(&ty)?.get(name))
+                    .copied()
+            })
         })
     }
 
     /// The workspace type of an unqualified member of `self` (Swift) or `this`
-    /// (Java/Kotlin), following supertypes.
+    /// (Java/Kotlin), following supertypes; in a Kotlin lambda whose receiver
+    /// lacks it, of the def's own `this`.
     fn implicit_self_member_type(
         &self,
         language: Language,
         env: &Env,
         name: &str,
     ) -> Option<usize> {
-        let self_ty = match language {
-            Language::Swift => *env.get("self")?,
-            Language::Java | Language::Kotlin => *env.get("this")?,
+        let receivers = match language {
+            Language::Swift => [env.get("self"), None],
+            Language::Java | Language::Kotlin => [env.get("this"), env.get(OWN_THIS)],
             _ => return None,
         };
+        receivers
+            .into_iter()
+            .flatten()
+            .find_map(|&receiver| self.member_type(language, receiver, name))
+    }
+
+    /// The workspace type a method of `this` called bare returns in Kotlin,
+    /// which a lambda leaves a name; in a lambda whose receiver lacks it, a
+    /// method of the def's own `this`.
+    fn implicit_self_call_type(&self, language: Language, env: &Env, name: &str) -> Option<usize> {
+        if language != Language::Kotlin {
+            return None;
+        }
+        [env.get("this"), env.get(OWN_THIS)]
+            .into_iter()
+            .flatten()
+            .find_map(|&receiver| {
+                let method = self.inherited(receiver, |ty| {
+                    self.type_methods.get(&ty)?.get(name).copied()
+                })?;
+                self.returned(method)
+            })
+    }
+
+    /// The workspace type of the member `name` of `self_ty`, following
+    /// supertypes.
+    fn member_type(&self, language: Language, self_ty: usize, name: &str) -> Option<usize> {
         if let Some(ty) = self.inherited(self_ty, |ty| {
             let field = self.type_fields.get(&ty)?.get(name)?;
             self.field_types.get(field).copied()

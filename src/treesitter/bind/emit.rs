@@ -16,6 +16,7 @@ use crate::treesitter::lowered::{ASK, Import, ImportKind, InlineModule, Lowered,
 
 use super::Binder;
 use super::env::{Env, Extended, Found, Outside, Reader, Recv};
+use super::lambda::Lambda;
 use super::scope::Place;
 
 /// Where the code being bound is written.
@@ -32,6 +33,14 @@ struct Site<'a> {
     /// Inside a Java or Kotlin instance method, constructor, extension,
     /// field initializer, or type initializer block with an implicit `this`.
     jvm_implicit_this: bool,
+    /// The type of the def's own `this`, when it has one.
+    this: Option<usize>,
+    /// The type the def is written in, whose Kotlin member extensions are
+    /// in scope in it.
+    class: Option<usize>,
+    /// The receivers of the Kotlin lambdas around the code, innermost
+    /// first: each a workspace type, or `None` when it is unknown.
+    receivers: &'a [Option<usize>],
     imports: &'a [Import],
     inline_modules: &'a [InlineModule],
 }
@@ -158,6 +167,9 @@ impl Binder {
                 reader,
                 swift_implicit_self,
                 jvm_implicit_this,
+                this: env.get("this").copied(),
+                class: self.entries[self.files[index].decls[at]].parent,
+                receivers: &[],
                 imports,
                 inline_modules,
             };
@@ -196,6 +208,9 @@ impl Binder {
                 reader: file_reader,
                 swift_implicit_self: false,
                 jvm_implicit_this: false,
+                this: None,
+                class: None,
+                receivers: &[],
                 imports,
                 inline_modules,
             };
@@ -231,6 +246,10 @@ impl Binder {
         args: Option<usize>,
         new: Option<&str>,
     ) {
+        if site.reader.language == Language::Kotlin && node.kind == Kind::Closure {
+            self.bind_closure(site, node, &Lambda::default());
+            return;
+        }
         let callee = args.is_some();
         // In Swift, Java and Kotlin, bind a `Field`'s receiver child first so
         // implicit `self`/`this` bases (`items.add(x)`) are rewritten to
@@ -279,22 +298,26 @@ impl Binder {
                     return;
                 }
             }
-            // Java and Kotlin allow bare access to inherited members and to
-            // members of a Kotlin extension receiver. Materialize fields and
-            // methods as `Field(name, [Local("this")])` so `place_access` and
-            // receiver chains treat them identically to direct class members.
-            if site.jvm_implicit_this
+            // Java and Kotlin allow bare access to inherited members, to
+            // members of a Kotlin extension receiver and of a lambda's
+            // receiver. Materialize fields and methods as
+            // `Field(name, [Local("this")])` so `place_access` and receiver
+            // chains treat them identically to direct class members. A
+            // Kotlin extension called bare stays a name. Kotlin's lowering
+            // writes a local in scope as one, so a name is none.
+            if matches!(site.reader.language, Language::Java | Language::Kotlin)
                 && node.kind == Kind::Name
                 && !node.name().contains('.')
-                && !site.env.contains_key(node.name())
-                && let Some(entry) = self.implicit_member(site, node.name(), callee)
+                && (site.reader.language == Language::Kotlin || !site.env.contains_key(node.name()))
+                && let Some((entry, receiver)) = self.implicit_member(site, node.name(), callee)
             {
                 let kind = self.entries[entry].kind;
-                if matches!(kind, DefKind::Field | DefKind::Function) {
+                if matches!(kind, DefKind::Field | DefKind::Function) && !self.is_extension(entry) {
                     node.kind = Kind::Field;
                     if node.children.is_empty() {
-                        node.children
-                            .push(ir::Node::named(Kind::Local, node.line, "this"));
+                        let mut this = ir::Node::named(Kind::Local, node.line, "this");
+                        this.ty = receiver.map(|ty| self.named(ty, node.line));
+                        node.children.push(this);
                     }
                 }
                 node.symbol = self
@@ -350,10 +373,7 @@ impl Binder {
                 }
                 _ => {
                     let path = site.reader.segments(node.name());
-                    match self
-                        .implicit_extension(site, &path)
-                        .or_else(|| self.path_ref(site.place, site.env, &path))
-                    {
+                    match self.path_ref(site.place, site.env, &path) {
                         Some(entry) => self
                             .overload(entry, args)
                             .map(|entry| self.entries[entry].symbol.clone()),
@@ -369,35 +389,136 @@ impl Binder {
             let kind = node.kind;
             let name = node.name.clone();
             let given = node.children.len().saturating_sub(1);
-            for (at, child) in node.children.iter_mut().enumerate() {
-                let new = (kind == Kind::New).then_some(name.as_deref()).flatten();
-                let args = (kind == Kind::Call && at == 0).then_some(given);
-                self.bind_node(site, child, args, new);
+            for at in 0..node.children.len() {
+                // A lambda passed to a Kotlin call takes what its callee,
+                // bound before it, says; one a typed local holds, what the
+                // local's function type says.
+                let lambda = (site.reader.language == Language::Kotlin
+                    && node.children[at].kind == Kind::Closure)
+                    .then(|| match kind {
+                        Kind::Call if at > 0 => {
+                            Some(self.lambda(site.place, site.env, site.reader, &node.children, at))
+                        }
+                        Kind::Let => node
+                            .ty
+                            .as_ref()
+                            .and_then(|ty| self.lambda_type(site.place, ty)),
+                        _ => None,
+                    })
+                    .flatten();
+                let child = &mut node.children[at];
+                match lambda {
+                    Some(lambda) => self.bind_closure(site, child, &lambda),
+                    None => {
+                        let new = (kind == Kind::New).then_some(name.as_deref()).flatten();
+                        let args = (kind == Kind::Call && at == 0).then_some(given);
+                        self.bind_node(site, child, args, new);
+                    }
+                }
             }
         }
     }
 
-    /// The member of `this` that a bare name in Java or Kotlin is, before
-    /// anything of its module: one a class has from its supertypes, or one
-    /// of the type a Kotlin extension extends. A member the class declares
-    /// itself its lowering already writes on `this`.
-    fn implicit_member(&self, site: &Site<'_>, name: &str, callee: bool) -> Option<usize> {
-        if !site.jvm_implicit_this {
-            return None;
+    /// Bind a Kotlin lambda, which takes what `lambda` says, in a scope of
+    /// its own.
+    fn bind_closure(&self, site: &Site<'_>, node: &mut ir::Node, lambda: &Lambda) {
+        let receivers: Vec<Option<usize>> = lambda
+            .receiver
+            .into_iter()
+            .chain(site.receivers.iter().copied())
+            .collect();
+        // Past a receiver of unknown type the def's own `this` is out of
+        // reach: that receiver may have any member.
+        let own = site.this.filter(|_| !receivers.contains(&None));
+        let env = self.lambda_env(site.place, site.env, site.reader, own, node, lambda);
+        // A lambda's receiver is its `this`, not the value of a type outside
+        // the workspace an extension's `this` is.
+        let mut outside = None;
+        if lambda.receiver.is_some() && site.outside.contains_key("this") {
+            let mut without = site.outside.clone();
+            without.remove("this");
+            outside = Some(without);
         }
-        self.member_of_type(*site.env.get("this")?, name, callee)
+        let inner = Site {
+            env: &env,
+            outside: outside.as_ref().unwrap_or(site.outside),
+            receivers: &receivers,
+            cpp: None,
+            ..*site
+        };
+        if let Some(ty) = &mut node.ty {
+            self.bind_type(&inner, ty);
+        }
+        for child in &mut node.children {
+            self.bind_node(&inner, child, None, None);
+        }
     }
 
-    /// A Kotlin extension called bare on the implicit `this` receiver.
-    fn implicit_extension(&self, site: &Site<'_>, path: &[String]) -> Option<usize> {
-        if site.reader.language != Language::Kotlin || !site.jvm_implicit_this {
-            return None;
-        }
-        let [name] = path else {
-            return None;
+    /// The member of an implicit receiver that a bare name in Java or
+    /// Kotlin is, before anything of its module, the innermost receiver
+    /// first: each Kotlin lambda's around the code, then the def's own
+    /// `this`. A member is one the type has from its supertypes too, or a
+    /// Kotlin extension of it; a member the class declares itself its
+    /// lowering already writes on `this`, out of a lambda. A receiver of
+    /// unknown type ends the search: it may have the member, so a name
+    /// past it names nothing rather than a guess. A member the code may
+    /// not see, of a receiver that is not its own `this`, names
+    /// nothing when a receiver around has the name too: which one the code
+    /// sees is unknown. With the member comes the type of the receiver that
+    /// has it, unless that is the innermost, which `this` is.
+    fn implicit_member(
+        &self,
+        site: &Site<'_>,
+        name: &str,
+        callee: bool,
+    ) -> Option<(usize, Option<usize>)> {
+        // The search ends at a receiver of unknown type, which may have it.
+        let known = site.receivers.iter().map_while(|&receiver| receiver);
+        let own = site.jvm_implicit_this && site.receivers.iter().all(Option::is_some);
+        let receivers: Vec<usize> = known.chain(site.this.filter(|_| own)).collect();
+        let member = |ty: usize| {
+            self.member_of_type(ty, name, callee).or_else(|| {
+                (site.reader.language == Language::Kotlin)
+                    .then(|| self.extension_for(site.place, Extended::Type(ty), name))
+                    .flatten()
+                    .filter(|&extension| self.extension_in_scope(site, extension, &receivers))
+            })
         };
-        let &this_ty = site.env.get("this")?;
-        self.extension_for(site.place, Extended::Type(this_ty), name)
+        let innermost = site.receivers.first().copied().unwrap_or(site.this);
+        for (depth, &ty) in receivers.iter().enumerate() {
+            let Some(found) = member(ty) else {
+                continue;
+            };
+            let hidden = !self.entries[found].exported && self.entries[found].parent != site.this;
+            if hidden
+                && receivers[depth + 1..]
+                    .iter()
+                    .any(|&outer| member(outer).is_some_and(|other| other != found))
+            {
+                return None;
+            }
+            return Some((found, (Some(ty) != innermost).then_some(ty)));
+        }
+        None
+    }
+
+    /// Whether a Kotlin extension is in scope at `site` with these
+    /// receivers around: one declared in a class only where an instance of
+    /// the class is one, or in the class.
+    fn extension_in_scope(&self, site: &Site<'_>, extension: usize, receivers: &[usize]) -> bool {
+        self.entries[extension].parent.is_none_or(|owner| {
+            receivers.iter().copied().chain(site.class).any(|receiver| {
+                self.inherited(receiver, |ty| (ty == owner).then_some(ty))
+                    .is_some()
+            })
+        })
+    }
+
+    /// The type `ty` as Kotlin code names it, carried by the `this` of a
+    /// receiver around the innermost: `local this` of `Queue.Inner` is
+    /// `this@Inner`.
+    fn named(&self, ty: usize, line: u32) -> ir::Type {
+        ir::Type::new(self.entries[ty].name.replace("::", "."), line)
     }
 
     /// The Kotlin extension in scope at `site` that a call on `receiver`
