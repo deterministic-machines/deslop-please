@@ -278,6 +278,166 @@ fn namespace_imports_reach_the_exported_item() {
 }
 
 #[test]
+fn rust_import_paths_follow_reexported_modules_and_crate_aliases() {
+    let program = program_with(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"app\", \"facade\", \"store\"]\n",
+            ),
+            (
+                "store/Cargo.toml",
+                "[package]\nname = \"store\"\nversion = \"0.1.0\"\n",
+            ),
+            ("store/src/lib.rs", "pub mod containers;\n"),
+            (
+                "store/src/containers.rs",
+                "pub struct Bag { pub size: usize }\n",
+            ),
+            (
+                "facade/Cargo.toml",
+                "[package]\nname = \"facade\"\nversion = \"0.1.0\"\n[dependencies]\nstore = { path = \"../store\" }\n",
+            ),
+            (
+                "facade/src/lib.rs",
+                "pub use store as engine;\npub use store::containers as items;\npub use crate::engine::containers as published;\n",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nfacade = { path = \"../facade\" }\n",
+            ),
+            (
+                "app/src/lib.rs",
+                "mod via_crate;\nmod via_module;\nmod via_chain;\n",
+            ),
+            (
+                "app/src/via_crate.rs",
+                "use facade::engine::containers::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/via_module.rs",
+                "use facade::items::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/via_chain.rs",
+                "use facade::published::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+        ],
+        &[&RustFrontend],
+    );
+    let size = member(&program, "Bag", "size");
+    for path in [
+        "app/src/via_crate.rs",
+        "app/src/via_module.rs",
+        "app/src/via_chain.rs",
+    ] {
+        let references = written_in(&program, path);
+        assert!(
+            references.iter().any(|reference| reference.item == size),
+            "{path} should bind the field defined in store::containers"
+        );
+    }
+}
+
+#[test]
+fn rust_import_paths_cross_only_the_aliases_rust_lets_them_reach() {
+    let program = program_with(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"app\", \"facade\", \"store\"]\n",
+            ),
+            (
+                "store/Cargo.toml",
+                "[package]\nname = \"store\"\nversion = \"0.1.0\"\n",
+            ),
+            ("store/src/lib.rs", "pub mod containers;\n"),
+            (
+                "store/src/containers.rs",
+                "pub struct Bag { pub size: usize }\n",
+            ),
+            (
+                "facade/Cargo.toml",
+                "[package]\nname = \"facade\"\nversion = \"0.1.0\"\n[dependencies]\nstore = { path = \"../store\" }\n",
+            ),
+            (
+                "facade/src/lib.rs",
+                concat!(
+                    "pub use store as one;\n",
+                    "pub use crate::one as two;\n",
+                    "pub use crate::two as three;\n",
+                    "pub use crate::three::containers as four;\n",
+                    "pub mod everything { pub use store::*; }\n",
+                    "pub mod ping { pub use crate::pong::back as forth; }\n",
+                    "pub mod pong { pub use crate::ping::forth as back; }\n",
+                    "mod hidden { use store::containers; }\n",
+                    "use store::containers as private;\n",
+                    "mod inside;\n",
+                ),
+            ),
+            (
+                "facade/src/inside.rs",
+                "use crate::private::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nfacade = { path = \"../facade\" }\n",
+            ),
+            (
+                "app/src/lib.rs",
+                "mod chain;\nmod glob;\nmod cycle;\nmod hidden;\nmod private;\n",
+            ),
+            (
+                "app/src/chain.rs",
+                "use facade::four::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/glob.rs",
+                "use facade::everything::containers::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/cycle.rs",
+                "use facade::ping::forth::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/hidden.rs",
+                "use facade::hidden::containers::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/private.rs",
+                "use facade::private::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+        ],
+        &[&RustFrontend],
+    );
+    let size = member(&program, "Bag", "size");
+    let binds = |path: &str| {
+        written_in(&program, path)
+            .iter()
+            .any(|reference| reference.item == size)
+    };
+    for path in [
+        "app/src/chain.rs",
+        "app/src/glob.rs",
+        "facade/src/inside.rs",
+    ] {
+        assert!(
+            binds(path),
+            "{path} should bind the field through its aliases"
+        );
+    }
+    // A cycle of aliases reaches nothing, and a private `use` is not a path
+    // into its module from another crate.
+    for path in [
+        "app/src/cycle.rs",
+        "app/src/hidden.rs",
+        "app/src/private.rs",
+    ] {
+        assert!(!binds(path), "{path} should bind nothing");
+    }
+}
+
+#[test]
 fn impl_blocks_bind_methods_to_their_target_type() {
     let program = rust(&[(
         "src/lib.rs",
@@ -446,11 +606,18 @@ pub fn outsider(q: Queue) {
             to_read: true,
         })
     );
-    for rejected in [
-        "Queue::computing",
-        "<Queue as Counted>::trait_method",
-        "Queue::mismatched",
-    ] {
+    // Written for a trait, the same body copies the same field.
+    assert_eq!(
+        program
+            .wrappers
+            .get(&item(&program, "<Queue as Counted>::trait_method")),
+        Some(&Wrapper::Accessor {
+            lent: Vec::new(),
+            copied: vec![count],
+            to_read: true,
+        })
+    );
+    for rejected in ["Queue::computing", "Queue::mismatched"] {
         assert!(
             !program.wrappers.contains_key(&item(&program, rejected)),
             "`{rejected}` is no accessor"
@@ -666,6 +833,84 @@ impl Thread { pub fn state(&self) { self.scheduling.state_here() } }
             fields: vec![member(&program, "Thread", "scheduling")],
         })
     );
+}
+
+#[test]
+fn an_impl_for_an_alias_of_a_slice_or_a_vec_is_not_written_for_the_element() {
+    for held in ["[Q]", "[Q; 2]", "Vec<Q>"] {
+        let program = rust(&[(
+            "src/lib.rs",
+            &format!(
+                r#"
+pub trait Sum {{ fn total(&self) -> u32; }}
+pub struct Q {{ tag: u32 }}
+impl Q {{ pub fn total(&self) -> u32 {{ self.tag }} }}
+pub type Qs = {held};
+impl Sum for Qs {{ fn total(&self) -> u32 {{ 0 }} }}
+pub fn one(q: &Q) -> u32 {{ q.total() }}
+pub fn first(qs: &Qs) -> u32 {{ qs[0].tag }}
+"#
+            ),
+        )]);
+        let qs = item(&program, "Qs");
+        let block = program
+            .items
+            .iter()
+            .find(|item| item.kind == ItemKind::Impl && item.trait_impl)
+            .expect("the trait impl block exists");
+        assert_eq!(block.parent, Some(qs), "`impl Sum for {held}` is for `Qs`");
+        let one = item(&program, "one");
+        assert!(
+            to(&program, &[item(&program, "Q::total")])
+                .iter()
+                .any(|reference| reference.holder == Some(one)),
+            "a call on a `Q` names `Q`'s own method, with `Qs = {held}`"
+        );
+        let first = item(&program, "first");
+        assert!(
+            to(&program, &[member(&program, "Q", "tag")])
+                .iter()
+                .any(|reference| reference.holder == Some(first)),
+            "an element of a `Qs = {held}` is a `Q`"
+        );
+    }
+}
+
+#[test]
+fn a_slice_or_an_array_is_written_the_same_in_every_language() {
+    use super::types::{Written, written};
+    use crate::ir::{Form, Type};
+    use crate::language::Language;
+    let of = |name: &str, form: Form| {
+        let mut ty = Type::new(name, 1).formed(form);
+        ty.args = vec![Type::new("Q", 1)];
+        ty
+    };
+    let element = Written {
+        path: vec!["Q".to_owned()],
+        args: Vec::new(),
+    };
+    let expected = Written {
+        path: vec!["[]".to_owned()],
+        args: vec![element],
+    };
+    for (language, ty) in [
+        (Language::Rust, of("[]", Form::Slice)),
+        (Language::Rust, of("[]", Form::Array)),
+        (Language::Go, of("[]", Form::Slice)),
+        (Language::Go, of("[4]", Form::Array)),
+        (Language::TypeScript, of("[]", Form::Array)),
+        (Language::Swift, of("[]", Form::Array)),
+        (Language::Java, of("[]", Form::Array)),
+        (Language::Kotlin, of("[]", Form::Array)),
+    ] {
+        assert_eq!(
+            written(language, &ty).as_ref(),
+            Some(&expected),
+            "`{}` in {language:?}",
+            ty.name
+        );
+    }
 }
 
 #[test]
