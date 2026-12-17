@@ -92,9 +92,8 @@ const TYPESCRIPT: &[(&str, Clock)] = &[
 ];
 
 /// The JVM's clocks and sleeps, as Java and Kotlin name them: `java.lang`
-/// needs no import, so `Thread.sleep` is written as it is, as is what a star
-/// import gives. Kotlin's coroutines wait with `delay`, which `runTest` runs
-/// on virtual time.
+/// needs no import, so `Thread.sleep` is written as it is. Kotlin's
+/// coroutines wait with `delay`, which `runTest` runs on virtual time.
 const JVM: &[(&str, Clock)] = &[
     ("Thread.sleep", Real),
     ("java.lang.Thread.sleep", Real),
@@ -164,22 +163,22 @@ fn parts(name: &str) -> impl Iterator<Item = &str> {
     name.split(['/', '.', ':']).filter(|part| !part.is_empty())
 }
 
-/// Whether `symbol` is what `name` of the table of `language` is. Java and
-/// Kotlin write a name a star import gives without its package, so
-/// `Instant.now` after `import java.time.*` is `java.time.Instant.now`.
-fn names(language: Language, name: &str, symbol: &str) -> bool {
+/// Whether `symbol`, written in a file with `globs`, is `name` of a table:
+/// as it is, or as what one of the globs gives, so `Instant.now` after
+/// `import java.time.*` is `java.time.Instant.now`, and after `import
+/// org.joda.time.*` is not. Two globs cannot both give a type or a field,
+/// but each may give an overload of one function, so a name of one segment
+/// is read through the file's only glob.
+fn names(name: &str, symbol: &str, globs: &[String]) -> bool {
     if parts(name).eq(parts(symbol)) {
         return true;
     }
-    if !matches!(language, Language::Java | Language::Kotlin) {
+    if globs.len() > 1 && parts(symbol).nth(1).is_none() {
         return false;
     }
-    let segments: Vec<&str> = parts(name).collect();
-    let package = segments[..segments.len().saturating_sub(1)]
+    globs
         .iter()
-        .take_while(|segment| segment.starts_with(|c: char| c.is_ascii_lowercase()))
-        .count();
-    segments[package..].iter().copied().eq(parts(symbol))
+        .any(|glob| parts(name).eq(parts(glob).chain(parts(symbol))))
 }
 
 /// A call of what keeps time, found in a file.
@@ -260,7 +259,9 @@ fn calls<'w>(code: &Code<'w>, place: &Place<'w>) -> Vec<Found<'w>> {
             if code.index.item(Some(symbol)).is_some() {
                 return;
             }
-            let Some(&(call, clock)) = table.iter().find(|(name, _)| names(language, name, symbol))
+            let Some(&(call, clock)) = table
+                .iter()
+                .find(|(name, _)| names(name, symbol, place.globs))
             else {
                 return;
             };

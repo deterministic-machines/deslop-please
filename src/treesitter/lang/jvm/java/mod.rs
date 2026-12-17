@@ -446,6 +446,51 @@ class WaitTest {
     }
 
     #[test]
+    fn a_star_import_of_another_library_gives_no_clock_of_java_time() {
+        let temp = TempWorkspace::new("java-star-other-clock");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/test/java/p/a/JodaTest.java",
+            r#"
+package p.a;
+
+import org.joda.time.*;
+
+class JodaTest {
+    void waits() {
+        Instant.now();
+        LocalDate.now();
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/java/p/b/StaticTest.java",
+            r#"
+package p.b;
+
+import static java.util.concurrent.TimeUnit.*;
+
+class StaticTest {
+    void waits() throws Exception {
+        SECONDS.sleep(1);
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let calls: Vec<&str> = program.clock_uses.iter().map(|c| c.call).collect();
+        assert_eq!(
+            calls,
+            ["java.util.concurrent.TimeUnit.SECONDS.sleep"],
+            "Joda's `Instant` is not `java.time.Instant`"
+        );
+    }
+
+    #[test]
     fn records_and_lombok_have_the_accessors_no_code_writes() {
         let temp = TempWorkspace::new("java-accessors");
         let root = temp.path();

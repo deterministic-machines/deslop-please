@@ -29,6 +29,9 @@ fn print_file(out: &mut String, file: &File) {
     );
     flag(out, file.test, "test");
     flag(out, file.bench, "bench");
+    for glob in &file.globs {
+        let _ = write!(out, "  glob={glob}");
+    }
     out.push('\n');
     if let Some(body) = &file.body {
         print_node(out, body, 1);

@@ -372,23 +372,50 @@ fun Store.second(): Int = kind("") + items.size
         write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
         write(
             root,
-            "src/main/kotlin/p/a/Ticks.kt",
-            "package p.a\n\nfun measureTimeMillis(block: () -> Unit): Long = 0\n",
-        );
-        write(
-            root,
             "src/test/kotlin/p/a/WaitTest.kt",
             r#"
 package p.a
 
-import java.time.*
-import kotlin.system.*
 import kotlinx.coroutines.*
 
 class WaitTest {
-    fun waits(block: () -> Unit) {
+    fun waits() {
         runBlocking { delay(100) }
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/kotlin/p/b/NowTest.kt",
+            r#"
+package p.b
+
+import java.time.*
+import java.util.*
+
+class NowTest {
+    fun waits() {
         Instant.now()
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/p/c/Ticks.kt",
+            "package p.c\n\nfun measureTimeMillis(block: () -> Unit): Long = 0\n",
+        );
+        write(
+            root,
+            "src/test/kotlin/p/c/TicksTest.kt",
+            r#"
+package p.c
+
+import kotlin.system.*
+
+class TicksTest {
+    fun waits(block: () -> Unit) {
         measureTimeMillis { block() }
     }
 }
@@ -396,12 +423,12 @@ class WaitTest {
         );
         write(
             root,
-            "src/test/kotlin/p/a/VirtualTest.kt",
+            "src/test/kotlin/p/d/VirtualTest.kt",
             r#"
-package p.a
+package p.d
 
 import kotlinx.coroutines.*
-import kotlinx.coroutines.test.*
+import kotlinx.coroutines.test.runTest
 
 class VirtualTest {
     fun waits() = runTest { delay(100) }
@@ -414,7 +441,67 @@ class VirtualTest {
             calls,
             ["kotlinx.coroutines.delay", "java.time.Instant.now"],
             "the workspace's `measureTimeMillis` wins over `kotlin.system.*`, \
-             and `runTest` from `kotlinx.coroutines.test.*` fakes the clock"
+             and `runTest` fakes the clock"
+        );
+    }
+
+    #[test]
+    fn a_name_no_star_import_of_its_package_gives_is_no_clock() {
+        let temp = TempWorkspace::new("kotlin-star-other-clock");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/test/kotlin/p/a/InheritTest.kt",
+            r#"
+package p.a
+
+import org.example.base.*
+
+class InheritTest : BaseTest() {
+    fun waits() {
+        delay(100)
+        measureTimeMillis { }
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/kotlin/p/b/LocalTest.kt",
+            r#"
+package p.b
+
+import kotlinx.coroutines.*
+
+class LocalTest {
+    fun waits(delay: (Long) -> Unit) {
+        delay(100)
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/kotlin/p/c/TwoStarTest.kt",
+            r#"
+package p.c
+
+import kotlinx.coroutines.*
+import org.other.timing.*
+
+class TwoStarTest {
+    fun waits() {
+        delay("x")
+    }
+}
+"#,
+        );
+        let program = build(root);
+        assert!(
+            program.clock_uses.is_empty(),
+            "a `delay` of a base class, of a parameter or of either of two star \
+             imports is not kotlinx.coroutines'"
         );
     }
 

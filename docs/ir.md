@@ -52,6 +52,7 @@ Both are valid, and the second only makes the lints see more.
 | `module` | the symbol of the module it belongs to |
 | `test` | it is test code |
 | `bench` | it is a benchmark's, which times what it runs as its work |
+| `globs` | what lies outside the workspace and gives the file every name it holds, as its language names it: `java.time` for `import java.time.*`. A producer may leave it empty |
 | `body` | what is written in it outside any def and any module written inside it, as a node: statements at the top of a script, macros among its items |
 
 ## Symbol
@@ -114,8 +115,10 @@ of more than one segment that no import gives is written as it is:
 `Thread.sleep`, `System.currentTimeMillis`, and `Instant.now` after `import
 java.time.*`. So is a called name of one segment that no import gives, in a
 file with a star import of a package outside the workspace: `delay(100)`
-after `import kotlinx.coroutines.*` is `delay`. It writes none for a path
-into a package of the workspace.
+after `import kotlinx.coroutines.*` is `delay`. Each such star import is one
+of the file's `globs`, which say where a name written as it is may come
+from: `java.time.Instant.now` is `Instant.now` read through `java.time`. It
+writes none for a path into a package of the workspace.
 
 ## Def
 

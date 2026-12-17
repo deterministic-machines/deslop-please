@@ -67,6 +67,7 @@ fn run_queue() -> Workspace {
             path: "src/ring.rs".into(),
             lines: 11,
             module: ring.into(),
+            globs: vec!["std::collections".into()],
             ..File::default()
         }],
         defs,
