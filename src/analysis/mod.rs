@@ -111,9 +111,10 @@ pub struct Reference {
     pub holder: Option<ItemId>,
     pub item: ItemId,
     /// For a field: the code only reads its value. It takes a copy, or it
-    /// borrows plain data to read, or calls a method on a number; it neither
-    /// writes the field nor reaches into it. For a call of an accessor,
-    /// directly or through forwarders: the code reads so what it lends.
+    /// borrows plain data to read, or calls a method on a number or on an
+    /// enum's constant; it neither writes the field nor reaches into it. For
+    /// a call of an accessor, directly or through forwarders: the code reads
+    /// so what it lends.
     pub copies: bool,
     /// For a field: the code reaches it through a local its Go function made
     /// a new value of the field's type for and returns, as a constructor does.

@@ -50,7 +50,7 @@ fn parse(source: &str) -> Option<tree_sitter::Tree> {
 
 /// `file`, whose text is `source`, lowered.
 pub(crate) fn lower(file: &DiscoveredFile, source: &str, configuration: &Configuration) -> Lowered {
-    let features = cfg::features_for_file(&file.abs_path, configuration);
+    let features = super::features::features_for_file(&file.abs_path, configuration);
     let lowered = Lowered::new(
         &file.rel_path,
         file.module_id,
