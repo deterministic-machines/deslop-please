@@ -8,7 +8,6 @@
 
 use crate::ir::{self, DefKind, Type};
 use crate::language::Language;
-
 use crate::treesitter::lowered::Lowered;
 
 use super::Binder;

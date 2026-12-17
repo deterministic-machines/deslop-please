@@ -450,6 +450,14 @@ class Main {
                 "p/g/Plain.java",
                 "package p.g;\nclass Plain { void f() { new Profile().go(); } }\n",
             ),
+            (
+                "p/k/Holder.java",
+                "package p.k;\npublic class Holder { public static class Profile { public void go() {} } }\n",
+            ),
+            (
+                "p/g/Nested.java",
+                "package p.g;\nimport p.k.Holder.Profile;\nclass Nested { void f() { new Profile().go(); } }\n",
+            ),
         ] {
             write(root, &format!("src/main/java/{path}"), text);
         }
@@ -472,6 +480,16 @@ class Main {
         let i_v = declared_in("p/i/Config.java", "Config::v", ItemKind::Function);
         let k_go = declared_in("p/k/Profile.java", "Profile::go", ItemKind::Function);
         let g_go = declared_in("p/g/Profile.java", "Profile::go", ItemKind::Function);
+        let nested_go = declared_in("p/k/Holder.java", "Holder::Profile::go", ItemKind::Function);
+        let nested = item(&program, "Nested::f", ItemKind::Function);
+        assert_eq!(
+            (
+                references(&program, nested, nested_go),
+                references(&program, nested, g_go)
+            ),
+            (1, 0),
+            "an imported nested class shadows the package's class of its name"
+        );
         let h = item(&program, "H::f", ItemKind::Function);
         let i = item(&program, "I::f", ItemKind::Function);
         assert_eq!(

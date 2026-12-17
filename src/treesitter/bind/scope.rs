@@ -451,8 +451,9 @@ impl Binder {
 
     /// A single name as code at `place` sees it: what its file imports
     /// alone, which is nothing of the workspace when the import names
-    /// something outside it, what its module declares, imports, holds and globs, what its
-    /// file's star imports bring in, or a package of the workspace.
+    /// something outside it, what its module declares, imports, holds and
+    /// globs, what its file's star imports bring in, or a package of the
+    /// workspace.
     fn lookup_name(&self, place: Place, name: &str) -> Option<Target> {
         let module = place.module;
         match name {
