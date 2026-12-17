@@ -405,89 +405,118 @@ class Main {
     }
 
     #[test]
-    fn a_star_import_gives_the_clock_a_test_calls() {
-        let temp = TempWorkspace::new("java-star-clock");
+    fn a_simple_name_is_read_through_the_imports_of_its_own_file() {
+        let temp = TempWorkspace::new("java-file-imports");
         let root = temp.path();
         write(root, "settings.gradle", "rootProject.name = 'x'\n");
-        write(
-            root,
-            "src/main/java/p/a/LocalDate.java",
-            "package p.a;\n\npublic class LocalDate {\n    public static LocalDate now() { return new LocalDate(); }\n}\n",
-        );
-        write(
-            root,
-            "src/test/java/p/a/WaitTest.java",
-            r#"
-package p.a;
-
-import java.time.*;
-import java.util.*;
-import java.util.concurrent.*;
-
-class WaitTest {
-    void waits() throws Exception {
-        TimeUnit.SECONDS.sleep(1);
-        Instant.now();
-        LocalDate.now();
-    }
-}
-"#,
-        );
+        for (path, text) in [
+            (
+                "p/h/Config.java",
+                "package p.h;\npublic class Config { public static int v() { return 1; } }\n",
+            ),
+            (
+                "p/i/Config.java",
+                "package p.i;\npublic class Config { public static int v() { return 2; } }\n",
+            ),
+            (
+                "p/k/Profile.java",
+                "package p.k;\npublic class Profile { public void go() {} }\n",
+            ),
+            (
+                "p/g/Profile.java",
+                "package p.g;\nclass Profile { void go() {} }\n",
+            ),
+            (
+                "p/g/H.java",
+                "package p.g;\nimport p.h.Config;\nclass H { int f() { return Config.v(); } }\n",
+            ),
+            (
+                "p/g/I.java",
+                "package p.g;\nimport p.i.Config;\nclass I { int f() { return Config.v(); } }\n",
+            ),
+            (
+                "p/g/Single.java",
+                "package p.g;\nimport p.k.Profile;\nclass Single { void f() { new Profile().go(); } }\n",
+            ),
+            (
+                "p/g/OnDemand.java",
+                "package p.g;\nimport p.k.*;\nclass OnDemand { void f() { new Profile().go(); } }\n",
+            ),
+            (
+                "p/g/Library.java",
+                "package p.g;\nimport com.lib.Profile;\nimport p.k.*;\nclass Library { void f() { new Profile().go(); } }\n",
+            ),
+            (
+                "p/g/Plain.java",
+                "package p.g;\nclass Plain { void f() { new Profile().go(); } }\n",
+            ),
+            (
+                "p/k/Holder.java",
+                "package p.k;\npublic class Holder { public static class Profile { public void go() {} } }\n",
+            ),
+            (
+                "p/g/Nested.java",
+                "package p.g;\nimport p.k.Holder.Profile;\nclass Nested { void f() { new Profile().go(); } }\n",
+            ),
+        ] {
+            write(root, &format!("src/main/java/{path}"), text);
+        }
         let program = build(root);
-        let calls: Vec<&str> = program.clock_uses.iter().map(|c| c.call).collect();
+        let declared_in = |path: &str, name: &str, kind: ItemKind| {
+            let at = program
+                .items
+                .iter()
+                .position(|item| {
+                    item.name == name
+                        && item.kind == kind
+                        && item.file.is_some_and(|file| {
+                            program.files[file.index()].path == format!("src/main/java/{path}")
+                        })
+                })
+                .unwrap_or_else(|| panic!("no {kind:?} `{name}` in {path}"));
+            ItemId::new(at)
+        };
+        let h_v = declared_in("p/h/Config.java", "Config::v", ItemKind::Function);
+        let i_v = declared_in("p/i/Config.java", "Config::v", ItemKind::Function);
+        let k_go = declared_in("p/k/Profile.java", "Profile::go", ItemKind::Function);
+        let g_go = declared_in("p/g/Profile.java", "Profile::go", ItemKind::Function);
+        let nested_go = declared_in("p/k/Holder.java", "Holder::Profile::go", ItemKind::Function);
+        let nested = item(&program, "Nested::f", ItemKind::Function);
         assert_eq!(
-            calls,
-            [
-                "java.util.concurrent.TimeUnit.SECONDS.sleep",
-                "java.time.Instant.now",
-            ],
-            "the workspace's `LocalDate` wins over `java.time.*`"
+            (
+                references(&program, nested, nested_go),
+                references(&program, nested, g_go)
+            ),
+            (1, 0),
+            "an imported nested class shadows the package's class of its name"
         );
-    }
-
-    #[test]
-    fn a_star_import_of_another_library_gives_no_clock_of_java_time() {
-        let temp = TempWorkspace::new("java-star-other-clock");
-        let root = temp.path();
-        write(root, "settings.gradle", "rootProject.name = 'x'\n");
-        write(
-            root,
-            "src/test/java/p/a/JodaTest.java",
-            r#"
-package p.a;
-
-import org.joda.time.*;
-
-class JodaTest {
-    void waits() {
-        Instant.now();
-        LocalDate.now();
-    }
-}
-"#,
-        );
-        write(
-            root,
-            "src/test/java/p/b/StaticTest.java",
-            r#"
-package p.b;
-
-import static java.util.concurrent.TimeUnit.*;
-
-class StaticTest {
-    void waits() throws Exception {
-        SECONDS.sleep(1);
-    }
-}
-"#,
-        );
-        let program = build(root);
-        let calls: Vec<&str> = program.clock_uses.iter().map(|c| c.call).collect();
+        let h = item(&program, "H::f", ItemKind::Function);
+        let i = item(&program, "I::f", ItemKind::Function);
         assert_eq!(
-            calls,
-            ["java.util.concurrent.TimeUnit.SECONDS.sleep"],
-            "Joda's `Instant` is not `java.time.Instant`"
+            (references(&program, h, h_v), references(&program, h, i_v)),
+            (1, 0),
+            "another file of the package imports another Config"
         );
+        assert_eq!(
+            (references(&program, i, i_v), references(&program, i, h_v)),
+            (1, 0)
+        );
+        for (holder, remote, local) in [
+            ("Single::f", 1, 0),
+            ("OnDemand::f", 0, 1),
+            ("Plain::f", 0, 1),
+            ("Library::f", 0, 0),
+        ] {
+            let holder_id = item(&program, holder, ItemKind::Function);
+            assert_eq!(
+                (
+                    references(&program, holder_id, k_go),
+                    references(&program, holder_id, g_go)
+                ),
+                (remote, local),
+                "a single-type import shadows the package's class, found in the workspace or not, and that class shadows an on-demand import: {holder}"
+            );
+        }
     }
 
     #[test]
@@ -565,6 +594,101 @@ class User {
             program.wrappers.get(&get_items),
             Some(Wrapper::Accessor { .. })
         ));
+    }
+
+    #[test]
+    fn an_enum_constant_a_field_holds_is_read_not_leaked() {
+        let temp = TempWorkspace::new("java-enum-field");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/q/Kind.java",
+            r#"
+package q;
+
+public enum Kind {
+    A, B;
+
+    private Kind next;
+    private int uses;
+
+    static {
+        A.next = B;
+        B.next = A;
+    }
+
+    public Kind getNext() { return next; }
+    public void use() { uses++; }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/q/Ev.java",
+            r#"
+package q;
+
+public class Ev {
+    private Kind kind = Kind.A;
+    private Kind last = Kind.B;
+    Kind state = Kind.A;
+    private int hits;
+
+    public Kind getKind() { return kind; }
+    public void setLast(Kind last) { this.last = last; }
+    public void hit() { hits++; if (kind == Kind.B) hits--; }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/q/Peek.java",
+            "package q;\n\nclass Peek {\n    int peek(Ev e) { return e.state.ordinal(); }\n}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/App.java",
+            r#"
+package app;
+
+import q.Ev;
+import q.Kind;
+
+class App {
+    boolean use(Ev e) {
+        switch (e.getKind()) {
+            case A: return true;
+            default: break;
+        }
+        return e.getKind() == Kind.A
+            || e.getKind().ordinal() == 0
+            || e.getKind().name().isEmpty()
+            || e.getKind().getNext() == Kind.B;
+    }
+
+    void change(Ev e) {
+        e.setLast(Kind.A);
+    }
+
+    // The constant's own state changes, which is the enum's, not Ev's.
+    void count(Ev e) {
+        e.getKind().use();
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        assert_eq!(
+            leaks,
+            ["x.q.Ev::last"],
+            "only writing an enum field leaks it"
+        );
     }
 
     #[test]
@@ -779,6 +903,412 @@ class ClockTest {
             ],
             "unexpected clock uses: {:?}",
             program.clock_uses
+        );
+    }
+
+    #[test]
+    fn a_constructor_is_no_method_that_makes_a_class_guard_its_fields() {
+        let temp = TempWorkspace::new("java-constructor-guard");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/q/Event.java",
+            r#"
+package q;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class Event {
+    private final List<String> tags;
+    private final String name;
+    private int unused;
+
+    public Event(String name) {
+        this.name = name.toLowerCase();
+        this.tags = new ArrayList<>();
+    }
+
+    public List<String> getTags() { return tags; }
+    public String getName() { return name; }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/q/Batch.java",
+            r#"
+package q;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class Batch {
+    private final List<String> tags;
+    private int limit;
+
+    public Batch(int limit) {
+        this.limit = limit;
+        this.tags = new ArrayList<>();
+    }
+
+    public List<String> getTags() { return tags; }
+    public boolean full() { return tags.size() >= limit; }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/app/Caller.java",
+            r#"
+package app;
+
+import q.Batch;
+import q.Event;
+
+public class Caller {
+    void touch(Event event, Batch batch) {
+        event.getTags().add("a");
+        batch.getTags().add("b");
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        // A constructor and getters are no method that works on the fields.
+        assert!(
+            !leaks.iter().any(|key| key.contains("Event")),
+            "a class with only a constructor and getters guards nothing: {leaks:?}"
+        );
+        // A method of its own that uses them is.
+        assert!(
+            leaks.iter().any(|key| key.ends_with("Batch::tags")),
+            "a class with a working method guards its fields: {leaks:?}"
+        );
+    }
+
+    #[test]
+    fn a_type_uses_what_it_extends_and_implements_and_a_method_what_it_throws() {
+        let temp = TempWorkspace::new("java-supertypes");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/java/com/example/a/Base.java",
+            "package com.example.a;\npublic class Base {}\n",
+        );
+        write(
+            root,
+            "src/main/java/com/example/a/Api.java",
+            "package com.example.a;\npublic interface Api { void call(); }\n",
+        );
+        write(
+            root,
+            "src/main/java/com/example/a/Fault.java",
+            "package com.example.a;\npublic class Fault extends Exception {}\n",
+        );
+        write(
+            root,
+            "src/main/java/com/example/a/Box.java",
+            "package com.example.a;\npublic class Box<T> {}\n",
+        );
+        write(
+            root,
+            "src/main/java/com/example/b/Sub.java",
+            r#"
+package com.example.b;
+
+import com.example.a.Api;
+import com.example.a.Base;
+import com.example.a.Box;
+import com.example.a.Fault;
+
+public class Sub extends Base implements Api {
+    public void call() {}
+
+    void check() throws Fault {}
+
+    Object anonymous() {
+        return new Api() {
+            public void call() {}
+        };
+    }
+}
+
+interface Wide extends Api {}
+
+class Boxed extends Box<Fault> {}
+"#,
+        );
+        let program = build(root);
+        let sub = item(&program, "Sub", ItemKind::Type);
+        let wide = item(&program, "Wide", ItemKind::Type);
+        let base = item(&program, "Base", ItemKind::Type);
+        let api = item(&program, "Api", ItemKind::Type);
+        let fault = item(&program, "Fault", ItemKind::Type);
+        let check = item(&program, "Sub::check", ItemKind::Function);
+        let anonymous = item(&program, "Sub::anonymous", ItemKind::Function);
+        assert_eq!(references(&program, sub, base), 1, "`extends Base`");
+        assert_eq!(references(&program, sub, api), 1, "`implements Api`");
+        assert_eq!(references(&program, wide, api), 1, "`extends Api`");
+        assert_eq!(references(&program, check, fault), 1, "`throws Fault`");
+        assert_eq!(references(&program, anonymous, api), 1, "`new Api() {{}}`");
+        let boxed = item(&program, "Boxed", ItemKind::Type);
+        let boxes = item(&program, "Box", ItemKind::Type);
+        assert_eq!(
+            references(&program, boxed, boxes),
+            1,
+            "`extends Box<Fault>`"
+        );
+        assert_eq!(references(&program, boxed, fault), 1, "`<Fault>`");
+    }
+
+    #[test]
+    fn a_method_called_on_an_immutable_value_only_reads_it() {
+        let temp = TempWorkspace::new("java-immutable-values");
+        let root = temp.path();
+        write(
+            root,
+            "pom.xml",
+            "<project><artifactId>shop</artifactId></project>\n",
+        );
+        write(
+            root,
+            "src/main/java/p/Run.java",
+            r#"
+package p;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.util.Date;
+
+public class Run {
+    private int hits;
+    public final Instant from = Instant.EPOCH;
+    public final Duration timeout = Duration.ZERO;
+    public final ZonedDateTime at = ZonedDateTime.now();
+    public final Path route = new Path();
+    public Duration limit = Duration.ZERO;
+    public final Date seen = new Date();
+
+    public void hit() { hits++; }
+    public Instant getFrom() { return from; }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/q/Report.java",
+            r#"
+package q;
+
+import java.time.Duration;
+import p.Run;
+
+public class Report {
+    long since(Run run) { return run.getFrom().toEpochMilli() + run.from.toEpochMilli(); }
+    Duration longer(Run run) { return run.timeout.plus(Duration.ofSeconds(1)); }
+    int year(Run run) { return run.at.getYear(); }
+    void walk(Run run) { run.route.extend("a"); }
+    void reset(Run run) { run.limit = Duration.ZERO; }
+    void touch(Run run) { run.seen.setTime(0L); }
+}
+"#,
+        );
+        // The workspace's own `Path` is not `java.nio.file.Path`: its
+        // methods can change it.
+        write(
+            root,
+            "src/main/java/p/Path.java",
+            r#"
+package p;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class Path {
+    private final List<String> steps = new ArrayList<>();
+    public void extend(String step) { steps.add(step); }
+}
+"#,
+        );
+        let program = build(root);
+        let mut leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        leaks.sort_unstable();
+        // Writing a field and calling a method on a mutable `Date` or on the
+        // workspace's own `Path` stay leaks.
+        assert_eq!(
+            leaks,
+            ["shop.p.Run::limit", "shop.p.Run::route", "shop.p.Run::seen"]
+        );
+    }
+
+    #[test]
+    fn a_zone_held_in_a_name_reads_the_real_clock_and_a_clock_is_injected() {
+        let temp = TempWorkspace::new("java-clock-zone");
+        let root = temp.path();
+        write(
+            root,
+            "src/main/java/com/example/time/Zones.java",
+            r#"
+package com.example.time;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+
+public final class Zones {
+    public static final ZoneId ZONE = ZoneId.of("UTC");
+    public static final Clock FIXED = Clock.fixed(Instant.EPOCH, ZoneOffset.UTC);
+
+    public static ZoneOffset offset() { return ZoneOffset.UTC; }
+}
+"#,
+        );
+        let test = r#"
+package com.example.time;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+
+class ZonesTest {
+    static final ZoneId ZONE = ZoneId.of("Europe/Moscow");
+
+    void zones(ZoneId param) {
+        var local = ZoneId.of("UTC");
+        LocalDateTime.now(ZONE); // real
+        LocalDateTime.now(Zones.ZONE); // real
+        LocalDate.now(Zones.offset()); // real
+        LocalDate.now(local); // real
+        LocalDate.now(param); // real
+    }
+
+    void clocks(Clock clock) {
+        Clock fixed = Clock.fixed(Instant.EPOCH, ZONE);
+        Instant.now(clock);
+        LocalDate.now(clock);
+        LocalDate.now(fixed);
+        LocalDate.now(Zones.FIXED);
+    }
+
+    void unknown(Source source, Object any) {
+        var given = source.next();
+        LocalDate.now(given);
+        LocalDate.now(source.next());
+        LocalDate.now((Clock) any);
+        LocalDate.now((ZoneId) any); // real
+    }
+}
+"#;
+        write(root, "src/test/java/com/example/time/ZonesTest.java", test);
+        let program = build(root);
+        let real: Vec<u32> = (1..)
+            .zip(test.lines())
+            .filter(|(_, line)| line.ends_with("// real"))
+            .map(|(at, _)| at)
+            .collect();
+        let lines: Vec<u32> = program.clock_uses.iter().map(|used| used.line).collect();
+        assert_eq!(lines, real, "{:?}", program.clock_uses);
+    }
+
+    #[test]
+    fn a_star_import_gives_the_clock_a_test_calls() {
+        let temp = TempWorkspace::new("java-star-clock");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/p/a/LocalDate.java",
+            "package p.a;\n\npublic class LocalDate {\n    public static LocalDate now() { return new LocalDate(); }\n}\n",
+        );
+        write(
+            root,
+            "src/test/java/p/a/WaitTest.java",
+            r#"
+package p.a;
+
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.*;
+
+class WaitTest {
+    void waits() throws Exception {
+        TimeUnit.SECONDS.sleep(1);
+        Instant.now();
+        LocalDate.now();
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let calls: Vec<&str> = program.clock_uses.iter().map(|c| c.call).collect();
+        assert_eq!(
+            calls,
+            [
+                "java.util.concurrent.TimeUnit.SECONDS.sleep",
+                "java.time.Instant.now",
+            ],
+            "the workspace's `LocalDate` wins over `java.time.*`"
+        );
+    }
+
+    #[test]
+    fn a_star_import_of_another_library_gives_no_clock_of_java_time() {
+        let temp = TempWorkspace::new("java-star-other-clock");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/test/java/p/a/JodaTest.java",
+            r#"
+package p.a;
+
+import org.joda.time.*;
+
+class JodaTest {
+    void waits() {
+        Instant.now();
+        LocalDate.now();
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/java/p/b/StaticTest.java",
+            r#"
+package p.b;
+
+import static java.util.concurrent.TimeUnit.*;
+
+class StaticTest {
+    void waits() throws Exception {
+        SECONDS.sleep(1);
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let calls: Vec<&str> = program.clock_uses.iter().map(|c| c.call).collect();
+        assert_eq!(
+            calls,
+            ["java.util.concurrent.TimeUnit.SECONDS.sleep"],
+            "Joda's `Instant` is not `java.time.Instant`"
         );
     }
 }

@@ -275,8 +275,9 @@ internal class Hidden(val tag: String)
         let hi = item(&program, "Queue::Inner::hi", ItemKind::Function);
         item(&program, "Queue::size", ItemKind::Function);
         assert_eq!(references(&program, go, hi), 1, "`Inner` is `Queue.Inner`");
-        assert!(
-            references(&program, queue, base) >= 1,
+        assert_eq!(
+            references(&program, queue, base),
+            1,
             "`: Base(1)` calls `Base`"
         );
         let tag = item(&program, "Hidden::tag", ItemKind::Field);
@@ -366,143 +367,79 @@ fun Store.second(): Int = kind("") + items.size
     }
 
     #[test]
-    fn a_star_import_gives_the_clock_a_test_calls() {
-        let temp = TempWorkspace::new("kotlin-star-clock");
+    fn a_zone_held_in_a_name_reads_the_real_clock_and_a_clock_is_injected() {
+        let temp = TempWorkspace::new("kotlin-clock-zone");
         let root = temp.path();
         write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
         write(
             root,
-            "src/test/kotlin/p/a/WaitTest.kt",
+            "src/main/kotlin/com/example/time/Zones.kt",
             r#"
-package p.a
+package com.example.time
 
-import kotlinx.coroutines.*
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
 
-class WaitTest {
-    fun waits() {
-        runBlocking { delay(100) }
+val MOSCOW: ZoneId = ZoneId.of("Europe/Moscow")
+val UTC = ZoneOffset.UTC
+val FIXED = Clock.fixed(Instant.EPOCH, ZoneOffset.UTC)
+
+fun zone(): ZoneId = MOSCOW
+"#,
+        );
+        let test = r#"
+package com.example.time
+
+import java.time.Clock
+import java.time.Instant
+import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.ZoneId
+
+class ZonesTest {
+    fun zones(param: ZoneId) {
+        val local = ZoneId.of("UTC")
+        OffsetDateTime.now(MOSCOW) // real
+        LocalDate.now(UTC) // real
+        LocalDate.now(zone()) // real
+        LocalDate.now(local) // real
+        LocalDate.now(param) // real
+    }
+
+    fun clocks(clock: Clock) {
+        val fixed: Clock = Clock.fixed(Instant.EPOCH, MOSCOW)
+        Instant.now(clock)
+        LocalDate.now(clock)
+        LocalDate.now(fixed)
+        LocalDate.now(FIXED)
+    }
+
+    fun unknown(source: Source) {
+        val given = source.next()
+        LocalDate.now(given)
+        LocalDate.now(source.next())
+    }
+
+    fun scopes(zone: Clock, flag: Boolean) {
+        if (flag) {
+            val zone = ZoneId.of("UTC")
+            LocalDate.now(zone) // real
+        }
+        LocalDate.now(zone)
     }
 }
-"#,
-        );
-        write(
-            root,
-            "src/test/kotlin/p/b/NowTest.kt",
-            r#"
-package p.b
-
-import java.time.*
-import java.util.*
-
-class NowTest {
-    fun waits() {
-        Instant.now()
-    }
-}
-"#,
-        );
-        write(
-            root,
-            "src/main/kotlin/p/c/Ticks.kt",
-            "package p.c\n\nfun measureTimeMillis(block: () -> Unit): Long = 0\n",
-        );
-        write(
-            root,
-            "src/test/kotlin/p/c/TicksTest.kt",
-            r#"
-package p.c
-
-import kotlin.system.*
-
-class TicksTest {
-    fun waits(block: () -> Unit) {
-        measureTimeMillis { block() }
-    }
-}
-"#,
-        );
-        write(
-            root,
-            "src/test/kotlin/p/d/VirtualTest.kt",
-            r#"
-package p.d
-
-import kotlinx.coroutines.*
-import kotlinx.coroutines.test.runTest
-
-class VirtualTest {
-    fun waits() = runTest { delay(100) }
-}
-"#,
-        );
+"#;
+        write(root, "src/test/kotlin/com/example/time/ZonesTest.kt", test);
         let program = build(root);
-        let calls: Vec<&str> = program.clock_uses.iter().map(|c| c.call).collect();
-        assert_eq!(
-            calls,
-            ["kotlinx.coroutines.delay", "java.time.Instant.now"],
-            "the workspace's `measureTimeMillis` wins over `kotlin.system.*`, \
-             and `runTest` fakes the clock"
-        );
-    }
-
-    #[test]
-    fn a_name_no_star_import_of_its_package_gives_is_no_clock() {
-        let temp = TempWorkspace::new("kotlin-star-other-clock");
-        let root = temp.path();
-        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
-        write(
-            root,
-            "src/test/kotlin/p/a/InheritTest.kt",
-            r#"
-package p.a
-
-import org.example.base.*
-
-class InheritTest : BaseTest() {
-    fun waits() {
-        delay(100)
-        measureTimeMillis { }
-    }
-}
-"#,
-        );
-        write(
-            root,
-            "src/test/kotlin/p/b/LocalTest.kt",
-            r#"
-package p.b
-
-import kotlinx.coroutines.*
-
-class LocalTest {
-    fun waits(delay: (Long) -> Unit) {
-        delay(100)
-    }
-}
-"#,
-        );
-        write(
-            root,
-            "src/test/kotlin/p/c/TwoStarTest.kt",
-            r#"
-package p.c
-
-import kotlinx.coroutines.*
-import org.other.timing.*
-
-class TwoStarTest {
-    fun waits() {
-        delay("x")
-    }
-}
-"#,
-        );
-        let program = build(root);
-        assert!(
-            program.clock_uses.is_empty(),
-            "a `delay` of a base class, of a parameter or of either of two star \
-             imports is not kotlinx.coroutines'"
-        );
+        let real: Vec<u32> = (1..)
+            .zip(test.lines())
+            .filter(|(_, line)| line.ends_with("// real"))
+            .map(|(at, _)| at)
+            .collect();
+        let lines: Vec<u32> = program.clock_uses.iter().map(|used| used.line).collect();
+        assert_eq!(lines, real, "{:?}", program.clock_uses);
     }
 
     #[test]
@@ -524,6 +461,205 @@ class TwoStarTest {
         let capacity = item(&program, "capacity", ItemKind::Function);
         let conflated = item(&program, "Channel::CONFLATED", ItemKind::Constant);
         assert_eq!(references(&program, capacity, conflated), 1);
+    }
+
+    #[test]
+    fn an_enum_constant_or_object_a_property_holds_is_read_not_leaked() {
+        let temp = TempWorkspace::new("kotlin-enum-field");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/q/Ev.kt",
+            r#"
+package q
+
+enum class Kind {
+    A,
+    B;
+
+    var hits = 0
+
+    fun next(): Kind = if (this == A) B else A
+
+    fun bump() {
+        hits++
+    }
+}
+
+object Registry {
+    val names = mutableListOf<String>()
+
+    fun add(name: String) {
+        names.add(name)
+    }
+}
+
+class Ev {
+    private var kind: Kind = Kind.A
+    private val registry: Registry = Registry
+    private var last: Kind = Kind.B
+    var state: Kind? = null
+    private var hits = 0
+
+    fun kind(): Kind = kind
+
+    fun registry(): Registry = registry
+
+    fun setLast(value: Kind) {
+        last = value
+    }
+
+    fun hit() {
+        hits++
+        if (kind == Kind.B) hits--
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/app/App.kt",
+            r#"
+package app
+
+import q.Ev
+import q.Kind
+
+class App {
+    fun use(e: Ev): Boolean {
+        val named = when (e.kind()) {
+            Kind.A -> true
+            Kind.B -> false
+        }
+        return named ||
+            e.kind() == Kind.A ||
+            e.kind().ordinal == 0 ||
+            e.kind().next() == Kind.B ||
+            e.state?.next() == Kind.A
+    }
+
+    fun change(e: Ev) {
+        e.setLast(Kind.A)
+    }
+
+    // What changes is the constant's or the object's own state, not Ev's.
+    fun count(e: Ev) {
+        e.kind().bump()
+        e.registry().add("x")
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        assert_eq!(
+            leaks,
+            ["x.q.Ev::last"],
+            "only writing an enum property leaks it, not calling the constant or the object it holds"
+        );
+    }
+
+    #[test]
+    fn a_simple_name_is_read_through_the_imports_of_its_own_file() {
+        let temp = TempWorkspace::new("kotlin-file-imports");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        for (path, text) in [
+            (
+                "p/h/Config.kt",
+                "package p.h\n\nobject Config { fun v() = 1 }\n",
+            ),
+            (
+                "p/i/Config.kt",
+                "package p.i\n\nobject Config { fun v() = 2 }\n",
+            ),
+            (
+                "p/k/Profile.kt",
+                "package p.k\n\nclass Profile { fun go() {} }\n",
+            ),
+            (
+                "p/g/Profile.kt",
+                "package p.g\n\nclass Profile { fun go() {} }\n",
+            ),
+            (
+                "p/g/H.kt",
+                "package p.g\n\nimport p.h.Config\n\nfun h() = Config.v()\n",
+            ),
+            (
+                "p/g/I.kt",
+                "package p.g\n\nimport p.i.Config\n\nfun i() = Config.v()\n",
+            ),
+            (
+                "p/g/Single.kt",
+                "package p.g\n\nimport p.k.Profile\n\nfun single() { Profile().go() }\n",
+            ),
+            (
+                "p/g/Star.kt",
+                "package p.g\n\nimport p.k.*\n\nfun star() { Profile().go() }\n",
+            ),
+            (
+                "p/g/Library.kt",
+                "package p.g\n\nimport com.lib.Profile\nimport p.k.*\n\nfun library() { Profile().go() }\n",
+            ),
+            (
+                "p/g/Aliased.kt",
+                "package p.g\n\nimport p.k.Profile as Remote\n\nfun aliased() { Remote().go() }\nfun unaliased() { Profile().go() }\n",
+            ),
+        ] {
+            write(root, &format!("src/main/kotlin/{path}"), text);
+        }
+        let program = build(root);
+        let declared_in = |path: &str, name: &str, kind: ItemKind| {
+            let at = program
+                .items
+                .iter()
+                .position(|item| {
+                    item.name == name
+                        && item.kind == kind
+                        && item.file.is_some_and(|file| {
+                            program.files[file.index()].path == format!("src/main/kotlin/{path}")
+                        })
+                })
+                .unwrap_or_else(|| panic!("no {kind:?} `{name}` in {path}"));
+            ItemId::new(at)
+        };
+        let h_v = declared_in("p/h/Config.kt", "Config::v", ItemKind::Function);
+        let i_v = declared_in("p/i/Config.kt", "Config::v", ItemKind::Function);
+        let k_go = declared_in("p/k/Profile.kt", "Profile::go", ItemKind::Function);
+        let g_go = declared_in("p/g/Profile.kt", "Profile::go", ItemKind::Function);
+        let h = item(&program, "h", ItemKind::Function);
+        let i = item(&program, "i", ItemKind::Function);
+        assert_eq!(
+            (references(&program, h, h_v), references(&program, h, i_v)),
+            (1, 0),
+            "another file of the package imports another Config"
+        );
+        assert_eq!(
+            (references(&program, i, i_v), references(&program, i, h_v)),
+            (1, 0)
+        );
+        for (holder, remote, local) in [
+            ("single", 1, 0),
+            ("star", 0, 1),
+            ("aliased", 1, 0),
+            ("unaliased", 0, 1),
+            ("library", 0, 0),
+        ] {
+            let holder_id = item(&program, holder, ItemKind::Function);
+            assert_eq!(
+                (
+                    references(&program, holder_id, k_go),
+                    references(&program, holder_id, g_go)
+                ),
+                (remote, local),
+                "an explicit import shadows the package's class, found in the workspace or not, and that class shadows a star import: {holder}"
+            );
+        }
     }
 
     #[test]
@@ -687,6 +823,600 @@ class SleepTest {
             leaks.iter().any(|d| d.key.ends_with("Store::items")),
             "expected extension field leak for Store::items, got: {:?}",
             leaks.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_type_uses_the_supertypes_it_names_without_a_call() {
+        let temp = TempWorkspace::new("kotlin-supertypes");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/k/a/Api.kt",
+            "package k.a\n\ninterface Api {\n    fun call()\n}\n\nopen class Base<T>(n: Int)\n\nclass Item\n",
+        );
+        write(
+            root,
+            "src/main/kotlin/k/b/Sub.kt",
+            r#"
+package k.b
+
+import k.a.Api
+import k.a.Base
+import k.a.Item
+
+class Sub : Api {
+    override fun call() {}
+}
+
+class Delegating : Api by Sub()
+
+class Called : Base<Item>(1)
+
+fun anonymous(): Any = object : Api {
+    override fun call() {}
+}
+"#,
+        );
+        let program = build(root);
+        let api = item(&program, "Api", ItemKind::Type);
+        let sub = item(&program, "Sub", ItemKind::Type);
+        let delegating = item(&program, "Delegating", ItemKind::Type);
+        assert_eq!(references(&program, sub, api), 1, "`: Api`");
+        assert_eq!(references(&program, delegating, api), 1, "`: Api by`");
+        assert_eq!(references(&program, delegating, sub), 1, "`by Sub()`");
+        let called = item(&program, "Called", ItemKind::Type);
+        let base = item(&program, "Base", ItemKind::Type);
+        let element = item(&program, "Item", ItemKind::Type);
+        assert_eq!(references(&program, called, base), 1, "`Base<Item>(1)`");
+        assert_eq!(references(&program, called, element), 1, "`<Item>`");
+        let anonymous = item(&program, "anonymous", ItemKind::Function);
+        assert_eq!(references(&program, anonymous, api), 1, "`object : Api`");
+    }
+
+    #[test]
+    fn constructors_and_initializers_are_no_method_that_makes_a_class_guard_its_fields() {
+        let temp = TempWorkspace::new("kotlin-constructor-guard");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/q/Event.kt",
+            r#"
+package q
+
+class Event(private val name: String) {
+    private val tags: MutableList<String> = mutableListOf(name.lowercase())
+    private var size: Int = 0
+
+    init {
+        tags.add(name.uppercase())
+    }
+
+    constructor(name: String, size: Int) : this(name) {
+        this.size = size + tags.size
+    }
+
+    fun tags(): MutableList<String> = tags
+    fun name(): String = name
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/q/Batch.kt",
+            r#"
+package q
+
+class Batch(private val limit: Int) {
+    private val tags: MutableList<String> = mutableListOf()
+
+    fun tags(): MutableList<String> = tags
+    fun full(): Boolean = tags.size >= limit
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/app/Caller.kt",
+            r#"
+package app
+
+import q.Batch
+import q.Event
+
+class Caller {
+    fun touch(event: Event, batch: Batch) {
+        event.tags().add("a")
+        batch.tags().add("b")
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        // Its property initializers, `init` block and secondary constructor
+        // are no method that works on the fields.
+        assert!(
+            !leaks.iter().any(|key| key.contains("Event")),
+            "a class with only constructors and getters guards nothing: {leaks:?}"
+        );
+        // A method of its own that uses them is.
+        assert!(
+            leaks.iter().any(|key| key.ends_with("Batch::tags")),
+            "a class with a working method guards its fields: {leaks:?}"
+        );
+    }
+
+    #[test]
+    fn a_method_called_on_an_immutable_value_only_reads_it() {
+        let temp = TempWorkspace::new("kotlin-immutable-values");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"shop\"\n");
+        write(
+            root,
+            "src/main/kotlin/p/Run.kt",
+            r#"
+package p
+
+import java.time.Duration
+import java.time.Instant
+import java.util.Date
+
+class Run {
+    private var hits = 0
+    val from: Instant = Instant.EPOCH
+    val timeout: Duration = Duration.ZERO
+    var limit: Duration = Duration.ZERO
+    val seen: Date = Date()
+
+    fun hit() { hits++ }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/q/Report.kt",
+            r#"
+package q
+
+import java.time.Duration
+import p.Run
+
+class Report {
+    fun since(run: Run): Long = run.from.toEpochMilli()
+    fun longer(run: Run): Duration = run.timeout.plus(Duration.ofSeconds(1))
+    fun reset(run: Run) { run.limit = Duration.ZERO }
+    fun touch(run: Run) { run.seen.setTime(0L) }
+}
+"#,
+        );
+        let program = build(root);
+        let mut leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        leaks.sort_unstable();
+        // Writing a property and calling a method on a mutable `Date` stay leaks.
+        assert_eq!(leaks, ["shop.p.Run::limit", "shop.p.Run::seen"]);
+    }
+
+    #[test]
+    fn an_untyped_property_takes_its_type_from_its_value() {
+        let temp = TempWorkspace::new("kotlin-inferred");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/k/Text.kt",
+            "package k\n\nfun line(s: String): String = s\n",
+        );
+        write(
+            root,
+            "src/main/kotlin/k/Holder.kt",
+            r#"
+package k
+
+class Item(val id: Int)
+
+class Holder {
+    private val label = "a"
+    private val template = "a${label}"
+    private val count = 1
+    private val big = 1L
+    private val ratio = 1.5
+    private val small = 1.5f
+    private val flag = true
+    private val letter = 'c'
+    private val negative = -1
+    private val item = Item(1)
+    private val items = mutableListOf<Item>()
+    private val names = listOf("a")
+    private val index = mutableMapOf<String, Item>()
+    private val table = HashMap<String, Item>()
+    private val list = ArrayList<Item>()
+    private val tags = mutableSetOf<String>()
+    private val text = line("x")
+    private val made = make()
+    private val lazyText by lazy { line("x") }
+    private val unknown = compute()
+    private val missing = absent()
+
+    fun make(): Item = Item(2)
+    fun compute() = 1
+}
+"#,
+        );
+        let workspace = crate::treesitter::ir(root, &Configuration::default(), &[Language::Kotlin])
+            .expect("ir builds");
+        let problems = crate::ir::validate(&workspace);
+        assert!(problems.is_empty(), "invalid IR: {problems:?}");
+        let written = |ty: &crate::ir::Type| -> String {
+            if ty.args.is_empty() {
+                return ty.name.clone();
+            }
+            let args: Vec<String> = ty
+                .args
+                .iter()
+                .map(|arg| {
+                    if arg.args.is_empty() {
+                        arg.name.clone()
+                    } else {
+                        format!("{}<..>", arg.name)
+                    }
+                })
+                .collect();
+            format!("{}<{}>", ty.name, args.join(", "))
+        };
+        let ty = |name: &str| {
+            let name = format!("Holder::{name}");
+            let def = workspace
+                .defs
+                .iter()
+                .find(|def| def.name == name)
+                .unwrap_or_else(|| panic!("no def `{name}`"));
+            def.ty.as_ref().map(written)
+        };
+        for (name, expected) in [
+            ("label", "String"),
+            ("template", "String"),
+            ("count", "Int"),
+            ("big", "Long"),
+            ("ratio", "Double"),
+            ("small", "Float"),
+            ("flag", "Boolean"),
+            ("letter", "Char"),
+            ("negative", "Int"),
+            ("item", "Item"),
+            ("items", "MutableList<Item>"),
+            ("names", "List"),
+            ("index", "MutableMap<String, Item>"),
+            ("table", "HashMap<String, Item>"),
+            ("list", "ArrayList<Item>"),
+            ("tags", "MutableSet<String>"),
+            ("text", "String"),
+            ("made", "Item"),
+        ] {
+            assert_eq!(ty(name).as_deref(), Some(expected), "{name}");
+        }
+        for name in ["lazyText", "unknown", "missing"] {
+            assert_eq!(ty(name), None, "{name} says nothing of its type");
+        }
+        let item_symbol = |name: &str| {
+            let name = format!("Holder::{name}");
+            let def = workspace.defs.iter().find(|def| def.name == name)?;
+            def.ty.as_ref()?.symbol.clone()
+        };
+        assert!(
+            item_symbol("item").is_some_and(|symbol| symbol.ends_with("Item")),
+            "a constructor's type names the workspace type it makes"
+        );
+        assert_eq!(
+            item_symbol("made"),
+            None,
+            "a type a call returns names nothing its file does not write"
+        );
+    }
+
+    #[test]
+    fn an_untyped_property_takes_no_type_its_call_may_not_return() {
+        let temp = TempWorkspace::new("kotlin-uninferred");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/java/k/Text.java",
+            "package k;\n\npublic class Text {\n    public static String line(String s) { return s; }\n}\n",
+        );
+        write(
+            root,
+            "src/main/kotlin/k/Lib.kt",
+            r#"
+package k
+
+import kotlin.properties.ReadOnlyProperty
+
+fun <T> first(xs: List<T>): T = xs[0]
+fun <T> wrap(x: T): MutableList<T> = mutableListOf(x)
+fun over(): String = ""
+fun over(x: Int): MutableList<Int> = mutableListOf(x)
+fun delegate(): ReadOnlyProperty<Any?, String> = ReadOnlyProperty { _, _ -> "" }
+fun Button(): Int = 1
+fun Widget(): Widget = Widget()
+fun <T> Gadget(): T = TODO()
+
+class Widget
+class Box<T>(val v: T) {
+    fun get(): T = v
+    fun all(): MutableList<T> = mutableListOf(v)
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/k/Holder.kt",
+            r#"
+package k
+
+class Holder {
+    private val box = Box(1)
+    private val generic = first(listOf("x"))
+    private val genericList = wrap(1)
+    private val member = box.get()
+    private val memberList = box.all()
+    private val overloaded = over()
+    private val delegated by delegate()
+    private val java = Text.line("x")
+    private val chosen = if (box.v > 0) "a" else "b"
+    private val lambda = { 1 }
+    private val button = Button()
+    private val widget = Widget()
+    private val gadget = Gadget<String>()
+}
+"#,
+        );
+        let workspace = crate::treesitter::ir(
+            root,
+            &Configuration::default(),
+            &[Language::Java, Language::Kotlin],
+        )
+        .expect("ir builds");
+        let problems = crate::ir::validate(&workspace);
+        assert!(problems.is_empty(), "invalid IR: {problems:?}");
+        let ty = |name: &str| {
+            let name = format!("Holder::{name}");
+            let def = workspace
+                .defs
+                .iter()
+                .find(|def| def.name == name)
+                .unwrap_or_else(|| panic!("no def `{name}`"));
+            def.ty
+                .as_ref()
+                .map(|ty| (ty.name.clone(), ty.symbol.clone()))
+        };
+        for name in [
+            "generic",
+            "genericList",
+            "member",
+            "memberList",
+            "overloaded",
+            "delegated",
+            "java",
+            "chosen",
+            "lambda",
+            "gadget",
+        ] {
+            assert_eq!(ty(name), None, "{name} may hold another type");
+        }
+        assert_eq!(
+            ty("button"),
+            Some(("Int".to_owned(), None)),
+            "a capitalized function gives what it returns, not itself"
+        );
+        assert_eq!(
+            ty("widget").map(|(name, _)| name).as_deref(),
+            Some("Widget")
+        );
+    }
+
+    #[test]
+    fn an_untyped_property_is_read_by_its_value_in_field_leak() {
+        let temp = TempWorkspace::new("kotlin-inferred-leak");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/p/q/Queue.kt",
+            r#"
+package p.q
+
+fun line(s: String): String = s
+
+class Item(val id: Int)
+
+class Queue(private val limit: Int) {
+    val label = line("q")
+    private val items = mutableListOf<Item>()
+    fun full(): Boolean = items.size >= limit
+    fun items(): MutableList<Item> = items
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/p/app/App.kt",
+            r#"
+package p.app
+
+import p.q.Item
+import p.q.Queue
+
+fun push(q: Queue, x: Item) {
+    q.items().add(x)
+}
+
+fun shout(q: Queue): String = q.label.uppercase()
+"#,
+        );
+        let program = build(root);
+        let leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        assert!(
+            leaks.iter().any(|key| key.ends_with("Queue::items")),
+            "the list a getter hands out is written outside: {leaks:?}"
+        );
+        assert!(
+            !leaks.iter().any(|key| key.ends_with("Queue::label")),
+            "a method of a `String` only reads it: {leaks:?}"
+        );
+    }
+
+    #[test]
+    fn a_star_import_gives_the_clock_a_test_calls() {
+        let temp = TempWorkspace::new("kotlin-star-clock");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/test/kotlin/p/a/WaitTest.kt",
+            r#"
+package p.a
+
+import kotlinx.coroutines.*
+
+class WaitTest {
+    fun waits() {
+        runBlocking { delay(100) }
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/kotlin/p/b/NowTest.kt",
+            r#"
+package p.b
+
+import java.time.*
+import java.util.*
+
+class NowTest {
+    fun waits() {
+        Instant.now()
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/p/c/Ticks.kt",
+            "package p.c\n\nfun measureTimeMillis(block: () -> Unit): Long = 0\n",
+        );
+        write(
+            root,
+            "src/test/kotlin/p/c/TicksTest.kt",
+            r#"
+package p.c
+
+import kotlin.system.*
+
+class TicksTest {
+    fun waits(block: () -> Unit) {
+        measureTimeMillis { block() }
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/kotlin/p/d/VirtualTest.kt",
+            r#"
+package p.d
+
+import kotlinx.coroutines.*
+import kotlinx.coroutines.test.runTest
+
+class VirtualTest {
+    fun waits() = runTest { delay(100) }
+}
+"#,
+        );
+        let program = build(root);
+        let calls: Vec<&str> = program.clock_uses.iter().map(|c| c.call).collect();
+        assert_eq!(
+            calls,
+            ["kotlinx.coroutines.delay", "java.time.Instant.now"],
+            "the workspace's `measureTimeMillis` wins over `kotlin.system.*`, \
+             and `runTest` fakes the clock"
+        );
+    }
+
+    #[test]
+    fn a_name_no_star_import_of_its_package_gives_is_no_clock() {
+        let temp = TempWorkspace::new("kotlin-star-other-clock");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/test/kotlin/p/a/InheritTest.kt",
+            r#"
+package p.a
+
+import org.example.base.*
+
+class InheritTest : BaseTest() {
+    fun waits() {
+        delay(100)
+        measureTimeMillis { }
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/kotlin/p/b/LocalTest.kt",
+            r#"
+package p.b
+
+import kotlinx.coroutines.*
+
+class LocalTest {
+    fun waits(delay: (Long) -> Unit) {
+        delay(100)
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/test/kotlin/p/c/TwoStarTest.kt",
+            r#"
+package p.c
+
+import kotlinx.coroutines.*
+import org.other.timing.*
+
+class TwoStarTest {
+    fun waits() {
+        delay("x")
+    }
+}
+"#,
+        );
+        let program = build(root);
+        assert!(
+            program.clock_uses.is_empty(),
+            "a `delay` of a base class, of a parameter or of either of two star \
+             imports is not kotlinx.coroutines'"
         );
     }
 }
