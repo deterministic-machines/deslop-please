@@ -188,6 +188,17 @@ fn a_package_of_test_files_leaves_the_main_packages_beneath_it_main() {
     );
     let (_, fake) = module_of(&program, "src/test/kotlin/p/refund/fake/FakeKeys.kt");
     assert!(fake, "a package of test files is test code");
+    let (_, refund) = module_of(&program, "src/test/kotlin/p/refund/RefundTest.kt");
+    assert!(
+        !refund,
+        "a package with main code beneath it is not test code"
+    );
+    let refund_test = program
+        .files
+        .iter()
+        .find(|file| file.path == "src/test/kotlin/p/refund/RefundTest.kt")
+        .expect("the file is read");
+    assert!(refund_test.test, "its test files are still test code");
 
     let program = program_with(
         &[
