@@ -789,7 +789,7 @@ impl Binder {
                         return Some(Found::Type(ty));
                     }
                     return self
-                        .qualified_start(module, expression, &[])
+                        .qualified_start(module, env, language, expression, &[])
                         .map(|(found, _)| found);
                 };
                 let found = &self.entries[entry];
@@ -803,7 +803,8 @@ impl Binder {
                 .eval_receiver(module, env, language, base)
                 .and_then(|found| self.eval_fields(module, language, found, fields))
                 .or_else(|| {
-                    let (found, fields) = self.qualified_start(module, base, fields)?;
+                    let (found, fields) =
+                        self.qualified_start(module, env, language, base, fields)?;
                     self.eval_fields(module, language, found, fields)
                 }),
             Recv::Call(callee) => self
@@ -866,16 +867,28 @@ impl Binder {
     /// name is a package's, as `p.a.Queue.LIMIT`: the type or package the
     /// longest start of the chain names, and the fields after it. The
     /// longest start, not the name alone, picks among the builds that
-    /// hold its first packages.
+    /// hold its first packages. A name the code can see as anything else
+    /// hides the package, as Java's obscuring rule has it, even when what
+    /// it names has no such field.
     fn qualified_start<'f>(
         &self,
         module: NodeId,
+        env: &Env,
+        language: Language,
         base: &Recv,
         fields: &'f [String],
     ) -> Option<(Found, &'f [String])> {
         let Recv::Path(start) = base else {
             return None;
         };
+        let first = start.first()?;
+        if matches!(first.as_str(), "this" | "self" | "Self" | "super")
+            || env.contains_key(first)
+            || self.lookup_direct(module, first).is_some()
+            || self.implicit_self_member(language, env, first).is_some()
+        {
+            return None;
+        }
         let path: Vec<String> = start.iter().chain(fields).cloned().collect();
         (start.len()..=path.len()).rev().find_map(|end| {
             let entry = self.resolve_qualified(module, &path[..end])?;
@@ -885,6 +898,23 @@ impl Binder {
                 _ => return None,
             };
             Some((found, &fields[end - start.len()..]))
+        })
+    }
+
+    /// The unqualified member of `self` (Swift) or `this` (Java/Kotlin) a
+    /// name is, following supertypes, whether or not its type is known.
+    fn implicit_self_member(&self, language: Language, env: &Env, name: &str) -> Option<usize> {
+        let self_ty = match language {
+            Language::Swift => *env.get("self")?,
+            Language::Java | Language::Kotlin => *env.get("this")?,
+            _ => return None,
+        };
+        self.inherited(self_ty, |ty| {
+            self.type_fields
+                .get(&ty)
+                .and_then(|fields| fields.get(name))
+                .or_else(|| self.type_methods.get(&ty)?.get(name))
+                .copied()
         })
     }
 

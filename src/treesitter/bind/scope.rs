@@ -321,12 +321,14 @@ impl Binder {
     }
 
     /// The def a path written in `module` names. A path that ends at a
-    /// module names the module. A Java or Kotlin path its scope does not
-    /// name may start with a package, written instead of an import; a name
-    /// alone is no package.
+    /// module names the module. A Java or Kotlin path whose first name its
+    /// scope does not hold may start with a package, written instead of an
+    /// import; a type or an import of that name hides the package, and a
+    /// name alone is no package.
     pub(super) fn resolve_path(&self, module: NodeId, segments: &[String]) -> Option<usize> {
         self.resolve_scoped(module, segments).or_else(|| {
-            (segments.len() > 1)
+            let first = segments.first()?;
+            (segments.len() > 1 && self.lookup_direct(module, first).is_none())
                 .then(|| self.resolve_qualified(module, segments))
                 .flatten()
         })

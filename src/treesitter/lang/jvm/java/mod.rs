@@ -809,4 +809,85 @@ class Shadow {
             assert_eq!(references(&program, holder, box_limit), 1, "{name}");
         }
     }
+
+    #[test]
+    fn a_class_named_like_a_package_hides_the_package_even_without_the_member() {
+        let temp = TempWorkspace::new("java-type-obscures");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/p/a/A.java",
+            "package p.a;\n\npublic class A {\n    public static int N = 1;\n}\n",
+        );
+        // `p` is a class of the same package, its supertype outside the
+        // workspace: `p.a` is a member of that class, never the package.
+        write(
+            root,
+            "src/main/java/app/p.java",
+            "package app;\n\npublic class p extends java.util.ArrayList<String> {}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Use.java",
+            r#"
+package app;
+
+class Use {
+    p.a.A field;
+
+    int read() {
+        return p.a.A.N;
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let n = item(&program, "A::N", ItemKind::Field);
+        let a = item(&program, "A", ItemKind::Type);
+        let read = item(&program, "Use::read", ItemKind::Function);
+        let field = item(&program, "Use::field", ItemKind::Field);
+        assert_eq!(references(&program, read, n), 0);
+        assert_eq!(references(&program, read, a), 0);
+        assert_eq!(references(&program, field, a), 0);
+    }
+
+    #[test]
+    fn a_package_outside_the_workspace_names_nothing() {
+        let temp = TempWorkspace::new("java-foreign-package");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/java/Local.java",
+            "package java;\n\npublic class Local {}\n",
+        );
+        write(
+            root,
+            "src/main/java/com/mine/Thing.java",
+            "package com.mine;\n\npublic class Thing {\n    public static Thing make() { return null; }\n}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Use.java",
+            r#"
+package app;
+
+class Use {
+    Object run() {
+        java.util.List<String> all = new java.util.ArrayList<>();
+        return com.vendor.Thing.make();
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let run = item(&program, "Use::run", ItemKind::Function);
+        let thing = item(&program, "Thing", ItemKind::Type);
+        let make = item(&program, "Thing::make", ItemKind::Function);
+        let local = item(&program, "Local", ItemKind::Type);
+        assert_eq!(references(&program, run, thing), 0);
+        assert_eq!(references(&program, run, make), 0);
+        assert_eq!(references(&program, run, local), 0);
+    }
 }
