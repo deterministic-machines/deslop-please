@@ -713,12 +713,15 @@ package p;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZonedDateTime;
 import java.util.Date;
 
 public class Run {
     private int hits;
     public final Instant from = Instant.EPOCH;
     public final Duration timeout = Duration.ZERO;
+    public final ZonedDateTime at = ZonedDateTime.now();
+    public final Path route = new Path();
     public Duration limit = Duration.ZERO;
     public final Date seen = new Date();
 
@@ -739,8 +742,27 @@ import p.Run;
 public class Report {
     long since(Run run) { return run.getFrom().toEpochMilli() + run.from.toEpochMilli(); }
     Duration longer(Run run) { return run.timeout.plus(Duration.ofSeconds(1)); }
+    int year(Run run) { return run.at.getYear(); }
+    void walk(Run run) { run.route.extend("a"); }
     void reset(Run run) { run.limit = Duration.ZERO; }
     void touch(Run run) { run.seen.setTime(0L); }
+}
+"#,
+        );
+        // The workspace's own `Path` is not `java.nio.file.Path`: its
+        // methods can change it.
+        write(
+            root,
+            "src/main/java/p/Path.java",
+            r#"
+package p;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class Path {
+    private final List<String> steps = new ArrayList<>();
+    public void extend(String step) { steps.add(step); }
 }
 "#,
         );
@@ -751,7 +773,11 @@ public class Report {
             .map(|d| d.key)
             .collect();
         leaks.sort_unstable();
-        // Writing a field and calling a method on a mutable `Date` stay leaks.
-        assert_eq!(leaks, ["shop.p.Run::limit", "shop.p.Run::seen"]);
+        // Writing a field and calling a method on a mutable `Date` or on the
+        // workspace's own `Path` stay leaks.
+        assert_eq!(
+            leaks,
+            ["shop.p.Run::limit", "shop.p.Run::route", "shop.p.Run::seen"]
+        );
     }
 }

@@ -60,7 +60,7 @@ pub(super) const TYPES: Types = Types {
 
 /// Values a method call cannot change: primitives and their boxes, and the
 /// JVM's immutable value types, whose methods give back new values.
-const SCALARS: [&str; 33] = [
+const SCALARS: [&str; 43] = [
     "boolean",
     "byte",
     "char",
@@ -93,7 +93,17 @@ const SCALARS: [&str; 33] = [
     "LocalDate",
     "LocalDateTime",
     "LocalTime",
+    "MonthDay",
+    "OffsetDateTime",
+    "OffsetTime",
+    "Period",
+    "Year",
+    "YearMonth",
+    "ZoneId",
+    "ZoneOffset",
+    "ZonedDateTime",
     "Path",
+    "URI",
 ];
 
 /// What a getter may write for a collection it hands out: the interface
