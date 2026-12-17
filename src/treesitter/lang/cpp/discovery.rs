@@ -7,7 +7,9 @@ use ignore::{Walk, WalkBuilder};
 use super::{include_path, is_source, lower};
 use crate::Error;
 use crate::tree::NodeKind;
-use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout, relative_path};
+use crate::treesitter::lang::{
+    DiscoveredFile, Language, WorkspaceLayout, read_text, relative_path,
+};
 
 fn foreign_build(dir: &Path) -> bool {
     [
@@ -34,7 +36,7 @@ fn foreign_build(dir: &Path) -> bool {
 
 fn declares_project(manifest: &Path) -> bool {
     // shortcut: recognize a project command at the start of a line, use a CMake parser for build evaluation.
-    fs::read_to_string(manifest).is_ok_and(|text| {
+    read_text(manifest).is_ok_and(|text| {
         text.lines().any(|line| {
             line.split_once('(')
                 .is_some_and(|(command, _)| command.trim().eq_ignore_ascii_case("project"))

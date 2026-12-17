@@ -234,3 +234,29 @@ void run(First& x, Second& y) {
         ]
     );
 }
+
+#[test]
+fn a_nested_project_starting_with_a_byte_order_mark_is_still_its_own_project() {
+    // Editors on Windows start a UTF-8 file with U+FEFF.
+    let workspace = TempWorkspace::new("cpp-bom-project");
+    let root = workspace.path();
+    write(root, "CMakeLists.txt", "project(app LANGUAGES CXX)\n");
+    write(root, "app.cpp", "void run() {}\n");
+    write(
+        root,
+        "lib/CMakeLists.txt",
+        "\u{feff}project(lib LANGUAGES CXX)\n",
+    );
+    write(root, "lib/lib.cpp", "void work() {}\n");
+    let ir = crate::treesitter::ir(root, &Configuration::default(), &[]).unwrap();
+    let files: Vec<_> = ir
+        .defs
+        .iter()
+        .filter_map(|def| def.file.as_deref())
+        .collect();
+    assert!(files.contains(&"app.cpp"), "{files:?}");
+    assert!(
+        !files.iter().any(|file| file.starts_with("lib/")),
+        "{files:?}"
+    );
+}
