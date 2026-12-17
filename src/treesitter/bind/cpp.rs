@@ -18,11 +18,14 @@ pub(super) struct ValueType {
 impl Binder {
     pub(super) fn index_cpp(&mut self, files: &mut [Lowered]) {
         for &i in self.cpp_visible.keys() {
-            for &entry in &self.files[i].decls {
+            for (&entry, decl) in self.files[i].decls.iter().zip(&files[i].decls) {
                 self.cpp_names
                     .entry(self.entries[entry].name.clone())
                     .or_default()
                     .push(entry);
+                if decl.def.kind == DefKind::Type && !decl.supertypes.is_empty() {
+                    self.cpp_derived.insert(entry);
+                }
             }
         }
         // A definition may see repeated declarations in several headers. Only
@@ -71,6 +74,41 @@ impl Binder {
             self.entries[body].parent = parent;
             for prototype in prototypes {
                 self.redeclarations.insert(prototype, body);
+            }
+        }
+        // `void a::b() {}` defines a member only if `a` is a class; otherwise
+        // it defines a function of namespace `a`, which has no `this`.
+        let cpp_files: Vec<usize> = self.cpp_visible.keys().copied().collect();
+        for i in cpp_files {
+            for (at, decl) in files[i].decls.iter_mut().enumerate() {
+                let entry = self.files[i].decls[at];
+                if self.redeclarations.contains_key(&entry) || self.entries[entry].parent.is_some()
+                {
+                    continue;
+                }
+                let Some(owner) = decl
+                    .def
+                    .params
+                    .first()
+                    .filter(|param| param.receiver)
+                    .and_then(|param| param.ty.as_ref())
+                else {
+                    continue;
+                };
+                let class = self
+                    .cpp_lookup(
+                        Position { file: i, at },
+                        &self.entries[entry].name,
+                        &owner.name,
+                        true,
+                    )
+                    .filter(|&class| self.entries[class].kind == DefKind::Type);
+                match class {
+                    Some(class) => self.entries[entry].parent = Some(class),
+                    None => {
+                        decl.def.params.remove(0);
+                    }
+                }
             }
         }
         // An unnamed namespace implicitly imports its names into the enclosing
@@ -167,6 +205,13 @@ impl Binder {
             }
             if let Some(entry) = self.cpp_exact(position, &format!("{outer}::{name}")).ok()? {
                 return Some(entry);
+            }
+            // A name a derived class does not declare may be its base's, which
+            // hides any outer one: lookup cannot go on past the class.
+            if let Ok(Some(class)) = self.cpp_exact(position, outer)
+                && self.cpp_derived.contains(&class)
+            {
+                return None;
             }
             current = outer;
         }

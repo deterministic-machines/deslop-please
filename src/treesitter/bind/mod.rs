@@ -147,6 +147,8 @@ struct Binder {
     /// C++ lookup uses declarations in the file and its transitive headers.
     cpp_visible: HashMap<usize, HashMap<usize, usize>>,
     cpp_names: HashMap<String, Vec<usize>>,
+    /// C++ classes with base classes, which may declare names lookup cannot see.
+    cpp_derived: HashSet<usize>,
     /// Declarations represented in the IR by another entry's definition.
     redeclarations: HashMap<usize, usize>,
     cpp_value_types: HashMap<usize, cpp::ValueType>,
@@ -185,6 +187,7 @@ impl Binder {
             member_imports: Vec::new(),
             cpp_visible: HashMap::new(),
             cpp_names: HashMap::new(),
+            cpp_derived: HashSet::new(),
             redeclarations: HashMap::new(),
             cpp_value_types: HashMap::new(),
             symbols: HashSet::new(),

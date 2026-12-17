@@ -1,4 +1,4 @@
-use super::{children, declarator_name, declared_type, line, qualified_name, text};
+use super::{children, declarator_name, declared_type, inner, line, qualified_name, text};
 use crate::ir::{self, Kind, Param};
 use crate::treesitter::lowered::ask;
 use tree_sitter::Node;
@@ -6,6 +6,22 @@ use tree_sitter::Node;
 pub(super) struct Body<'s> {
     source: &'s str,
     locals: Vec<String>,
+}
+
+/// The names a declarator introduces: one, or each name of a structured
+/// binding (`auto& [key, value]`), which has no single name of its own.
+fn bound_names(declarator: Node<'_>) -> Vec<Node<'_>> {
+    if let Some(name) = declarator_name(declarator) {
+        return vec![name];
+    }
+    let mut at = Some(declarator);
+    while let Some(node) = at {
+        if node.kind() == "structured_binding_declarator" {
+            return children(node);
+        }
+        at = inner(node);
+    }
+    vec![]
 }
 
 impl<'s> Body<'s> {
@@ -20,6 +36,18 @@ impl<'s> Body<'s> {
         children(node)
             .into_iter()
             .map(|n| self.expression(n))
+            .collect()
+    }
+
+    /// A local for each name, with no value or type of its own.
+    fn bind(&mut self, names: &[Node<'_>]) -> Vec<ir::Node> {
+        names
+            .iter()
+            .map(|&node| {
+                let name = text(node, self.source);
+                self.locals.push(name.to_owned());
+                ir::Node::named(Kind::Let, line(node), name)
+            })
             .collect()
     }
 
@@ -139,19 +167,73 @@ impl<'s> Body<'s> {
             "declaration" => {
                 let mut declarations = vec![];
                 for d in node.children_by_field_name("declarator", &mut node.walk()) {
-                    let Some(id) = declarator_name(d) else {
-                        continue;
-                    };
-                    let name = text(id, self.source).to_owned();
-                    self.locals.push(name.clone());
-                    let declared = declared_type(node, Some(d), self.source);
+                    let names = bound_names(d);
                     let init = d.child_by_field_name("value").map(|n| self.expression(n));
-                    let mut decl =
-                        ir::Node::named(Kind::Let, at, name).with(init.into_iter().collect());
-                    decl.ty = declared;
-                    declarations.push(decl);
+                    if let [id] = names.as_slice()
+                        && declarator_name(d).is_some()
+                    {
+                        let name = text(*id, self.source).to_owned();
+                        self.locals.push(name.clone());
+                        let mut decl =
+                            ir::Node::named(Kind::Let, at, name).with(init.into_iter().collect());
+                        decl.ty = declared_type(node, Some(d), self.source);
+                        declarations.push(decl);
+                    } else {
+                        // The names of a structured binding take parts of the
+                        // value, so none of them has the value's type.
+                        declarations.extend(init);
+                        declarations.extend(self.bind(&names));
+                    }
                 }
                 ir::Node::ungroup(at, declarations)
+            }
+            "for_range_loop" => {
+                let start = self.locals.len();
+                let mut parts = vec![];
+                if let Some(initializer) = node.child_by_field_name("initializer") {
+                    parts.push(self.expression(initializer));
+                }
+                if let Some(range) = node.child_by_field_name("right") {
+                    parts.push(self.expression(range));
+                }
+                if let Some(d) = node.child_by_field_name("declarator") {
+                    let names = bound_names(d);
+                    let ty =
+                        declarator_name(d).and_then(|_| declared_type(node, Some(d), self.source));
+                    let mut bindings = self.bind(&names);
+                    if let ([binding], Some(ty)) = (bindings.as_mut_slice(), ty) {
+                        binding.ty = Some(ty);
+                    }
+                    parts.extend(bindings);
+                }
+                if let Some(body) = node.child_by_field_name("body") {
+                    parts.push(self.expression(body));
+                }
+                self.locals.truncate(start);
+                ir::Node::new(Kind::Loop, at).with(parts)
+            }
+            "catch_clause" => {
+                let start = self.locals.len();
+                let mut parts = vec![];
+                for param in node
+                    .child_by_field_name("parameters")
+                    .map(children)
+                    .into_iter()
+                    .flatten()
+                {
+                    let declarator = param.child_by_field_name("declarator");
+                    let names = declarator.map(bound_names).unwrap_or_default();
+                    let mut bindings = self.bind(&names);
+                    if let [binding] = bindings.as_mut_slice() {
+                        binding.ty = declared_type(param, declarator, self.source);
+                    }
+                    parts.extend(bindings);
+                }
+                if let Some(body) = node.child_by_field_name("body") {
+                    parts.push(self.expression(body));
+                }
+                self.locals.truncate(start);
+                ir::Node::new(Kind::Block, at).with(parts)
             }
             "assignment_expression" => {
                 let (Some(left), Some(right)) = (
@@ -205,7 +287,6 @@ impl<'s> Body<'s> {
             | "switch_statement"
             | "conditional_expression"
             | "for_statement"
-            | "for_range_loop"
             | "while_statement"
             | "do_statement" => {
                 let kind = if matches!(

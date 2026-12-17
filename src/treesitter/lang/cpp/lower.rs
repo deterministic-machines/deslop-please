@@ -385,6 +385,15 @@ impl Reader<'_, '_> {
             parent,
             public,
         );
+        // Recorded so lookup knows a base may declare a name this class does not.
+        let bases = children(node)
+            .into_iter()
+            .filter(|n| n.kind() == "base_class_clause")
+            .flat_map(children)
+            .filter(|n| n.kind() != "access_specifier" && n.kind() != "attribute_declaration")
+            .map(|base| Type::new(text(base, self.source), line(base)))
+            .collect();
+        self.out.decls[index].supertypes = bases;
         let mut visible = node.kind() == "struct_specifier";
         for child in children(body) {
             if child.kind() == "access_specifier" {

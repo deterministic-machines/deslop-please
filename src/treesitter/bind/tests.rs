@@ -880,3 +880,79 @@ fn cpp_constructor_does_not_hide_receiver_type_or_later_fields() {
             .any(|r| r.holder == Some(member(&program, "Box", "get")))
     );
 }
+
+#[test]
+fn cpp_loop_catch_and_structured_binding_names_are_locals_and_not_members() {
+    let program = program_with(
+        &[(
+            "point.cpp",
+            r#"
+#include <vector>
+struct Point {
+    int x, y, z;
+    int sum(const std::vector<int>& xs) const;
+};
+int Point::sum(const std::vector<int>& xs) const {
+    int total = 0;
+    for (int x : xs) { total += x; }
+    for (auto& [y, z] : pairs()) { total += y + z; }
+    try { total += 1; } catch (const int& y) { total += y; }
+    auto [z, w] = pair();
+    return total + z;
+}
+"#,
+        )],
+        &[&crate::treesitter::lang::cpp::CppFrontend],
+    );
+    for field in ["x", "y", "z"] {
+        assert!(
+            to(&program, &[member(&program, "Point", field)]).is_empty(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn cpp_a_name_a_derived_class_does_not_declare_binds_to_nothing_outside_it() {
+    let program = program_with(
+        &[(
+            "tick.cpp",
+            r#"
+void tick() {}
+struct Base { void tick() {} };
+struct Derived : Base { void run() { tick(); } };
+struct Alone { void run() { tick(); } };
+"#,
+        )],
+        &[&crate::treesitter::lang::cpp::CppFrontend],
+    );
+    let callers: Vec<_> = to(&program, &[item(&program, "tick")])
+        .iter()
+        .filter_map(|r| r.holder)
+        .collect();
+    assert_eq!(callers, [item(&program, "Alone::run")]);
+}
+
+#[test]
+fn cpp_a_qualified_definition_has_this_only_when_its_qualifier_is_a_class() {
+    let workspace = crate::analysis::tests::workspace(&[
+        ("CMakeLists.txt", "project(q)\n"),
+        (
+            "queue.cpp",
+            "struct Queue { void push(); };\nvoid ns::free_fn() {}\nvoid Queue::push() {}\n",
+        ),
+    ]);
+    let receivers: Vec<_> = workspace
+        .defs
+        .iter()
+        .filter(|def| def.kind == crate::ir::DefKind::Function)
+        .map(|def| {
+            let receiver = def.params.first().is_some_and(|param| param.receiver);
+            (def.name.as_str(), receiver, def.of.is_some())
+        })
+        .collect();
+    assert_eq!(
+        receivers,
+        [("ns::free_fn", false, false), ("Queue::push", true, true)]
+    );
+}
