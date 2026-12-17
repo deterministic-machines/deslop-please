@@ -67,6 +67,7 @@ fn run_queue() -> Workspace {
             path: "src/ring.rs".into(),
             lines: 11,
             module: ring.into(),
+            globs: vec!["std::collections".into()],
             ..File::default()
         }],
         defs,
@@ -92,6 +93,33 @@ fn a_type_query_and_its_qualifier_read_back() {
     ));
     workspace.defs[3].ty = Some(ty);
     assert_eq!(read(&write(&workspace)), Ok(workspace));
+}
+
+#[test]
+fn a_constructor_reads_back() {
+    let mut workspace = run_queue();
+    let mut make = Def::new(
+        "q::ring::RunQueue::<init>",
+        DefKind::Function,
+        "RunQueue::<init>",
+    );
+    make.inside = Some("q::ring".into());
+    make.of = Some("q::ring::RunQueue".into());
+    make.constructor = true;
+    workspace.defs.push(make);
+    let text = write(&workspace);
+    assert!(text.contains(r#""constructor":true"#), "{text}");
+    assert_eq!(read(&text), Ok(workspace));
+}
+
+#[test]
+fn every_sharing_reads_back_on_a_type_and_a_defs_instances() {
+    for sharing in [Sharing::Handle, Sharing::Object, Sharing::Constant] {
+        let mut workspace = run_queue();
+        workspace.defs[2].instances = Some(sharing);
+        workspace.defs[3].ty = Some(Type::new("Kind", 2).shared(sharing));
+        assert_eq!(read(&write(&workspace)), Ok(workspace), "{sharing:?}");
+    }
 }
 
 #[test]
@@ -180,6 +208,22 @@ fn a_well_formed_workspace_has_no_problems_and_a_broken_one_says_what_is_wrong()
         problems
             .iter()
             .any(|problem| problem.contains("q::ring::Missing"))
+    );
+}
+
+#[test]
+fn only_a_function_can_be_a_constructor() {
+    let mut workspace = run_queue();
+    let field = workspace
+        .defs
+        .iter_mut()
+        .find(|def| def.kind == DefKind::Field)
+        .expect("the queue has a field");
+    field.constructor = true;
+    let symbol = field.symbol.clone();
+    assert_eq!(
+        validate(&workspace),
+        vec![format!("`{symbol}` is a constructor but no function")]
     );
 }
 

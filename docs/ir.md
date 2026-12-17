@@ -52,6 +52,7 @@ Both are valid, and the second only makes the lints see more.
 | `module` | the symbol of the module it belongs to |
 | `test` | it is test code |
 | `bench` | it is a benchmark's, which times what it runs as its work |
+| `globs` | what lies outside the workspace and gives the file every name it holds, as its language names it: `java.time` for `import java.time.*`. A producer may leave it empty |
 | `body` | what is written in it outside any def and any module written inside it, as a node: statements at the top of a script, macros among its items |
 
 ## Symbol
@@ -111,8 +112,13 @@ In Java and Kotlin, a name outside the workspace is written as the dotted
 path its first segment is imported from, then the rest: `import
 java.time.Instant;` then `Instant.now()` is `java.time.Instant.now`. A path
 of more than one segment that no import gives is written as it is:
-`Thread.sleep`, `System.currentTimeMillis`. It writes none for a path into a
-package of the workspace.
+`Thread.sleep`, `System.currentTimeMillis`, and `Instant.now` after `import
+java.time.*`. So is a called name of one segment that no import gives, in a
+file with a star import of a package outside the workspace: `delay(100)`
+after `import kotlinx.coroutines.*` is `delay`. Each such star import is one
+of the file's `globs`, which say where a name written as it is may come
+from: `java.time.Instant.now` is `Instant.now` read through `java.time`. It
+writes none for a path into a package of the workspace.
 
 ## Def
 
@@ -130,11 +136,12 @@ constant.
 | `language` | for a package: the language it and everything in it is written in |
 | `test` | it is test code, and so is everything in it |
 | `exported` | the language lets code outside its module or type name it |
+| `constructor` | for a function: it makes a new value of the type it is written for, which its receiver, if it has one, is while it runs |
 | `implements` | for an `impl` block, and for what is written in one: the trait or interface it is written to satisfy, as a type |
 | `type` | a field's or constant's type; a function's return type; the type an `impl` block is for; what a type alias stands for |
 | `params` | a function's parameters in order, each with a `name`, its written `type`, and a `default` node for a value a call can leave out. A receiver is first and has `receiver` set. `passing` gives how the parameter receives its value when known |
 | `instances` | how instances of a type are represented, using the values of a type's `sharing` |
-| `bounds` | the types its generic parameters, its bounds and its `where` clause name, and the supertypes a type is written to extend |
+| `bounds` | the types its generic parameters, its bounds and its `where` clause name, the supertypes a type is written to extend, and the exceptions a function is written to throw |
 | `annotations` | the attributes or decorators written on it, each a node |
 | `body` | what is written in it and in no def inside it, as a node |
 
@@ -179,8 +186,11 @@ constructor. The constructor has one spelling even when the type's
 A type's `sharing` describes what a copy of its value shares with the
 original. A `handle` carries access to storage, as a pointer or slice
 descriptor does. An `object` value holds a reference to an object with
-its own identity. A type that queries the type of an expression may have
-a `query` node holding that expression.
+its own identity. A `constant` is one of the values its type makes once,
+which every holder shares and none keeps. A def's `instances` of
+`constant` hold however a type that names the def is written. A type
+that queries the type of an expression may have a `query` node holding
+that expression.
 
 `form`, `sharing` and `query` are optional. A type with a name and no
 other information is valid. The name and symbol still follow the same
@@ -269,6 +279,11 @@ only holds its parts.
 - A macro is an `op` with its `!`, holding the arguments that parse as
   code. `vec!` builds a value and is an `other`. A method's turbofish
   holds the member and its types. A struct literal is a `new`.
+- A struct pattern borrows each field it names, `&mut` when written
+  `ref mut` and `&` otherwise, before what the field binds. The field is
+  one of the value the pattern takes apart when that value is a variable,
+  borrowed or dereferenced: `let Self { items, .. } = self` reads
+  `self.items`. Otherwise it is one of the type the pattern names.
 - An attribute holds its path, arguments or value as written. Conditional
   compilation leaves out inactive code. A trait's `impl` and its members
   carry the implemented type.
@@ -301,8 +316,9 @@ only holds its parts.
   re-export imports.
 - A class or function in a module or a class body is a def. A class holds
   its bases as bounds. A local function is a closure bound by a `let`.
-  A method can declare `self` as its receiver. A module assignment can
-  define a constant.
+  A method can declare `self` as its receiver. A method `__init__` with
+  that receiver is a `constructor`. A module assignment can define a
+  constant.
   Class assignments and assignments to `self.x` can define fields.
 - A field's annotation gives its type. A parameter or a first value can
   supply the type when the annotation is absent. A method with one return
@@ -327,7 +343,8 @@ only holds its parts.
 - Top-level declarations and declarations directly in a namespace become
   defs. An initializer of a constant is code in its file or namespace
   body. Class fields, methods and constructor parameter fields belong to
-  the class. Methods can have an object receiver. Enums have variants.
+  the class. Methods can have an object receiver. A class's `constructor`
+  takes `this` and is a `constructor`. Enums have variants.
 - A name used as the base of a member through `import * as` is a namespace
   qualifier. `new X(a)` is a call of a constructor. A closure carries its
   written return type and bounds. A call can carry its type arguments.
@@ -356,7 +373,7 @@ only holds its parts.
 - Stored instance properties are `field` defs, `exported` unless `private`
   or `fileprivate`. Computed properties and subscripts are `function` defs
   with a `self` receiver (and setter parameter when present). Initializers
-  (`init`) return `Self` without a receiver. `static` and `class` properties
+  (`init`) return `Self` without a receiver and are `constructor`s. `static` and `class` properties
   are `constant` defs.
 - Implicit `self` member accesses inside instance methods, computed
   properties and initializers materialize as `field` nodes on `local self`.
@@ -401,21 +418,35 @@ only holds its parts.
   workspace. What follows is a class there and its members:
   `import static a.Queue.LIMIT`, `import a.Queue.Inner`, and in Kotlin
   `import a.Channel.Factory.CONFLATED` through a named companion.
+  A file's imports are its own, not its module's, and a simple name is
+  read in the languages' order: what the file imports alone, then what
+  its module declares, then what its star imports bring in. A name the
+  file imports alone from outside the workspace names nothing of it.
 - An instance method and a constructor take `this` as an object receiver;
-  a constructor is named `<init>`. A Kotlin property with a getter, or one
-  an interface declares with no value, is a function that takes `this`;
-  its initializer and its setter run in the type's body. A `val` or `var`
-  of a Kotlin primary constructor is a field. An extension function's
-  first parameter is `this`, of the type it extends, and is no receiver.
+  a constructor is named `<init>` and is a `constructor`. A Kotlin
+  property with a getter, or one an interface declares with no value, is a
+  function that takes `this`; its initializer and its setter run in the
+  type's body. A `val` or `var` of a Kotlin primary constructor is a field.
+  An extension function's first parameter is `this`, of the type it
+  extends, and is no receiver.
   A context parameter, which no call writes, is a local of the body. A
   method marked `@Override` or `override` implements what its class
   extends and implements.
+- What a type extends and implements, and what a Java method's `throws`
+  names, are its bounds. A Kotlin superclass written with a constructor
+  call is named by the call, and its bound asks only for its type
+  arguments.
 - A member written without `this.` is a `field` of `local this`, or of the
   `name` of its class when it is static or the class is one around the
   code's own. A name the class does not declare is resolved by binding
   first on the type of `this`, with what that type extends and implements,
   turning an inherited field or method—or one of the type a Kotlin
-  extension extends—into a `field` of `local this`. `new X(a)` is a call of an
+  extension extends—into a `field` of `local this`. A call of a name that
+  several functions of a class, or of a package for one receiver, share
+  names the one that takes as many arguments: a parameter with a default
+  may be left out, and `Item...` or `vararg` takes any number. When more
+  than one does, or none, or the name is not called (`Key::of`), it names
+  none, since their types would choose. `new X(a)` is a call of an
   `other` named `new` holding `X`; in Kotlin `X(a)` calls `X`. A class
   written in code, an anonymous one or an object literal, is an `other`
   named `class` holding a closure for each method. A lambda with no
@@ -444,7 +475,14 @@ only holds its parts.
   an assignment writes.
 - An array is an object of form `array`; a nullable Kotlin type has form
   `optional`. A class's instances and every type that is not a primitive
-  (`int`, Kotlin's `Int`) are objects.
+  (`int`, Kotlin's `Int`) are objects. An enum's instances and a Kotlin
+  `object` are constants.
+- A Kotlin property with no type written has the type its value says: a
+  literal's, what a call of a capitalized name or a collection builder of
+  the standard library makes, or what a Kotlin function of the workspace is
+  written to return, when the function is not overloaded and its type names
+  no type parameter. A returned type names nothing, as the property's file
+  does not write it. A value after `by` is a delegate and gives no type.
 
 ## Encoding
 
@@ -564,6 +602,7 @@ answer it holds is read from the IR so:
 | `Tree`, `Node` | the defs of kind `package` and `module`, by `in` |
 | `Item` | a def |
 | `Item.takes_self` | its first parameter is a receiver |
+| `Item.constructor` | it is a `constructor` |
 | `Item.trait_impl` | it has `implements` |
 | `Item.holds_nothing` | its type is a marker's, by name |
 | `Item.may_escape` | it is `exported`, or a `field` node of its name has no symbol |
@@ -596,7 +635,7 @@ resolve it.
   a thing is defined (`std::sync::poison::mutex::Mutex`); a syntax-only one
   knows how it is imported (`std::sync::Mutex`). The tables will need both.
 - **Patterns.** A pattern's parts are kept, but not which part of the value
-  each name takes.
+  each name takes, except the fields a Rust struct pattern names.
 - **Macros.** A syntax-only producer reads a macro's arguments as code when
   they parse as such; what does not parse is read as far as it does.
 - **Visibility.** `exported` is one bit. How far a def can be seen

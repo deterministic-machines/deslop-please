@@ -278,6 +278,7 @@ impl<'s, 't> Lowerer<'s, 't> {
             def,
             bindings: Vec::new(),
             supertypes: Vec::new(),
+            variadic: false,
         });
         self.nodes.push(node);
         let index = self.out.decls.len() - 1;
@@ -443,8 +444,14 @@ impl<'s, 't> Lowerer<'s, 't> {
         let Some(name) = node.child_by_field_name("name") else {
             return;
         };
+        // A class's `constructor`, written as a name or a string, makes the
+        // instance it gets as `this`; a computed or a static one is a method.
+        let constructor = node.kind() == "method_definition"
+            && name.kind() != "computed_property_name"
+            && !has_token(node, "static");
         let name = self.property_name(name);
-        self.push(&name, DefKind::Function, node, Some(parent));
+        let index = self.push(&name, DefKind::Function, node, Some(parent));
+        self.out.decls[index].def.constructor = constructor && name == "constructor";
     }
 
     /// A function declared, or default-exported when `default`.

@@ -7,6 +7,10 @@ use std::path::Path;
 
 use crate::analysis::{ItemId, ItemKind, Program, Reference, Wrapper};
 use crate::configuration::Configuration;
+use crate::language::Language;
+use crate::tree::NodeId;
+use crate::treesitter::lang::go::GoFrontend;
+use crate::treesitter::lang::jvm::JvmFrontend;
 use crate::treesitter::lang::rust::RustFrontend;
 use crate::treesitter::lang::typescript::TypeScriptFrontend;
 use crate::treesitter::lang::{LanguageFrontend, TempWorkspace, WorkspaceLayout};
@@ -143,6 +147,84 @@ fn inline_modules_are_registered_and_test_modules_marked() {
     );
 }
 
+/// The module of the file at `path`, and whether it is test code.
+fn module_of(program: &Program, path: &str) -> (NodeId, bool) {
+    let file = program
+        .files
+        .iter()
+        .find(|file| file.path == path)
+        .expect("the file is read");
+    (file.module, program.tree.is_test(file.module))
+}
+
+#[test]
+fn a_package_of_test_files_leaves_the_main_packages_beneath_it_main() {
+    let kotlin = JvmFrontend::new(Language::Kotlin);
+    let program = program_with(
+        &[
+            ("settings.gradle.kts", "rootProject.name = \"refund\"\n"),
+            (
+                "src/main/kotlin/p/refund/command/RefundCommand.kt",
+                "package p.refund.command\n\nclass RefundCommand\n",
+            ),
+            (
+                "src/test/kotlin/p/refund/RefundTest.kt",
+                "package p.refund\n\nclass RefundTest\n",
+            ),
+            (
+                "src/test/kotlin/p/refund/fake/FakeKeys.kt",
+                "package p.refund.fake\n\nclass FakeKeys\n",
+            ),
+        ],
+        &[&kotlin],
+    );
+    let (_, command) = module_of(
+        &program,
+        "src/main/kotlin/p/refund/command/RefundCommand.kt",
+    );
+    assert!(
+        !command,
+        "main code is not test code for its parent's tests"
+    );
+    let (_, fake) = module_of(&program, "src/test/kotlin/p/refund/fake/FakeKeys.kt");
+    assert!(fake, "a package of test files is test code");
+    let (_, refund) = module_of(&program, "src/test/kotlin/p/refund/RefundTest.kt");
+    assert!(
+        !refund,
+        "a package with main code beneath it is not test code"
+    );
+    let refund_test = program
+        .files
+        .iter()
+        .find(|file| file.path == "src/test/kotlin/p/refund/RefundTest.kt")
+        .expect("the file is read");
+    assert!(refund_test.test, "its test files are still test code");
+
+    let program = program_with(
+        &[
+            ("go.mod", "module example.com/q\n\ngo 1.22\n"),
+            ("queue/queue_test.go", "package queue\n"),
+            ("queue/ring/ring.go", "package ring\n"),
+        ],
+        &[&GoFrontend],
+    );
+    let (_, ring) = module_of(&program, "queue/ring/ring.go");
+    assert!(!ring, "a Go package is not part of the directory above it");
+}
+
+#[test]
+fn a_rust_module_of_test_code_holds_its_child_modules_as_test_code() {
+    let program = rust(&[
+        ("src/lib.rs", "mod support;\n"),
+        ("src/support.rs", "#![cfg(test)]\npub mod clock;\n"),
+        ("src/support/clock.rs", "pub fn now() {}\n"),
+    ]);
+    let (support, test) = module_of(&program, "src/support.rs");
+    assert!(test && program.tree.node(support).test);
+    let (_, clock) = module_of(&program, "src/support/clock.rs");
+    assert!(clock, "a child module builds only with its parent");
+}
+
 #[test]
 fn reexport_chains_reach_the_original_definition() {
     let program = rust(&[
@@ -193,6 +275,166 @@ fn namespace_imports_reach_the_exported_item() {
         [item(&program, "Queue")],
         "a name outside the workspace names nothing"
     );
+}
+
+#[test]
+fn rust_import_paths_follow_reexported_modules_and_crate_aliases() {
+    let program = program_with(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"app\", \"facade\", \"store\"]\n",
+            ),
+            (
+                "store/Cargo.toml",
+                "[package]\nname = \"store\"\nversion = \"0.1.0\"\n",
+            ),
+            ("store/src/lib.rs", "pub mod containers;\n"),
+            (
+                "store/src/containers.rs",
+                "pub struct Bag { pub size: usize }\n",
+            ),
+            (
+                "facade/Cargo.toml",
+                "[package]\nname = \"facade\"\nversion = \"0.1.0\"\n[dependencies]\nstore = { path = \"../store\" }\n",
+            ),
+            (
+                "facade/src/lib.rs",
+                "pub use store as engine;\npub use store::containers as items;\npub use crate::engine::containers as published;\n",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nfacade = { path = \"../facade\" }\n",
+            ),
+            (
+                "app/src/lib.rs",
+                "mod via_crate;\nmod via_module;\nmod via_chain;\n",
+            ),
+            (
+                "app/src/via_crate.rs",
+                "use facade::engine::containers::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/via_module.rs",
+                "use facade::items::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/via_chain.rs",
+                "use facade::published::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+        ],
+        &[&RustFrontend],
+    );
+    let size = member(&program, "Bag", "size");
+    for path in [
+        "app/src/via_crate.rs",
+        "app/src/via_module.rs",
+        "app/src/via_chain.rs",
+    ] {
+        let references = written_in(&program, path);
+        assert!(
+            references.iter().any(|reference| reference.item == size),
+            "{path} should bind the field defined in store::containers"
+        );
+    }
+}
+
+#[test]
+fn rust_import_paths_cross_only_the_aliases_rust_lets_them_reach() {
+    let program = program_with(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"app\", \"facade\", \"store\"]\n",
+            ),
+            (
+                "store/Cargo.toml",
+                "[package]\nname = \"store\"\nversion = \"0.1.0\"\n",
+            ),
+            ("store/src/lib.rs", "pub mod containers;\n"),
+            (
+                "store/src/containers.rs",
+                "pub struct Bag { pub size: usize }\n",
+            ),
+            (
+                "facade/Cargo.toml",
+                "[package]\nname = \"facade\"\nversion = \"0.1.0\"\n[dependencies]\nstore = { path = \"../store\" }\n",
+            ),
+            (
+                "facade/src/lib.rs",
+                concat!(
+                    "pub use store as one;\n",
+                    "pub use crate::one as two;\n",
+                    "pub use crate::two as three;\n",
+                    "pub use crate::three::containers as four;\n",
+                    "pub mod everything { pub use store::*; }\n",
+                    "pub mod ping { pub use crate::pong::back as forth; }\n",
+                    "pub mod pong { pub use crate::ping::forth as back; }\n",
+                    "mod hidden { use store::containers; }\n",
+                    "use store::containers as private;\n",
+                    "mod inside;\n",
+                ),
+            ),
+            (
+                "facade/src/inside.rs",
+                "use crate::private::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nfacade = { path = \"../facade\" }\n",
+            ),
+            (
+                "app/src/lib.rs",
+                "mod chain;\nmod glob;\nmod cycle;\nmod hidden;\nmod private;\n",
+            ),
+            (
+                "app/src/chain.rs",
+                "use facade::four::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/glob.rs",
+                "use facade::everything::containers::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/cycle.rs",
+                "use facade::ping::forth::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/hidden.rs",
+                "use facade::hidden::containers::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+            (
+                "app/src/private.rs",
+                "use facade::private::Bag;\npub fn measure(bag: &Bag) -> usize { bag.size }\n",
+            ),
+        ],
+        &[&RustFrontend],
+    );
+    let size = member(&program, "Bag", "size");
+    let binds = |path: &str| {
+        written_in(&program, path)
+            .iter()
+            .any(|reference| reference.item == size)
+    };
+    for path in [
+        "app/src/chain.rs",
+        "app/src/glob.rs",
+        "facade/src/inside.rs",
+    ] {
+        assert!(
+            binds(path),
+            "{path} should bind the field through its aliases"
+        );
+    }
+    // A cycle of aliases reaches nothing, and a private `use` is not a path
+    // into its module from another crate.
+    for path in [
+        "app/src/cycle.rs",
+        "app/src/hidden.rs",
+        "app/src/private.rs",
+    ] {
+        assert!(!binds(path), "{path} should bind nothing");
+    }
 }
 
 #[test]
@@ -364,11 +606,18 @@ pub fn outsider(q: Queue) {
             to_read: true,
         })
     );
-    for rejected in [
-        "Queue::computing",
-        "<Queue as Counted>::trait_method",
-        "Queue::mismatched",
-    ] {
+    // Written for a trait, the same body copies the same field.
+    assert_eq!(
+        program
+            .wrappers
+            .get(&item(&program, "<Queue as Counted>::trait_method")),
+        Some(&Wrapper::Accessor {
+            lent: Vec::new(),
+            copied: vec![count],
+            to_read: true,
+        })
+    );
+    for rejected in ["Queue::computing", "Queue::mismatched"] {
         assert!(
             !program.wrappers.contains_key(&item(&program, rejected)),
             "`{rejected}` is no accessor"
@@ -587,6 +836,84 @@ impl Thread { pub fn state(&self) { self.scheduling.state_here() } }
 }
 
 #[test]
+fn an_impl_for_an_alias_of_a_slice_or_a_vec_is_not_written_for_the_element() {
+    for held in ["[Q]", "[Q; 2]", "Vec<Q>"] {
+        let program = rust(&[(
+            "src/lib.rs",
+            &format!(
+                r#"
+pub trait Sum {{ fn total(&self) -> u32; }}
+pub struct Q {{ tag: u32 }}
+impl Q {{ pub fn total(&self) -> u32 {{ self.tag }} }}
+pub type Qs = {held};
+impl Sum for Qs {{ fn total(&self) -> u32 {{ 0 }} }}
+pub fn one(q: &Q) -> u32 {{ q.total() }}
+pub fn first(qs: &Qs) -> u32 {{ qs[0].tag }}
+"#
+            ),
+        )]);
+        let qs = item(&program, "Qs");
+        let block = program
+            .items
+            .iter()
+            .find(|item| item.kind == ItemKind::Impl && item.trait_impl)
+            .expect("the trait impl block exists");
+        assert_eq!(block.parent, Some(qs), "`impl Sum for {held}` is for `Qs`");
+        let one = item(&program, "one");
+        assert!(
+            to(&program, &[item(&program, "Q::total")])
+                .iter()
+                .any(|reference| reference.holder == Some(one)),
+            "a call on a `Q` names `Q`'s own method, with `Qs = {held}`"
+        );
+        let first = item(&program, "first");
+        assert!(
+            to(&program, &[member(&program, "Q", "tag")])
+                .iter()
+                .any(|reference| reference.holder == Some(first)),
+            "an element of a `Qs = {held}` is a `Q`"
+        );
+    }
+}
+
+#[test]
+fn a_slice_or_an_array_is_written_the_same_in_every_language() {
+    use super::types::{Written, written};
+    use crate::ir::{Form, Type};
+    use crate::language::Language;
+    let of = |name: &str, form: Form| {
+        let mut ty = Type::new(name, 1).formed(form);
+        ty.args = vec![Type::new("Q", 1)];
+        ty
+    };
+    let element = Written {
+        path: vec!["Q".to_owned()],
+        args: Vec::new(),
+    };
+    let expected = Written {
+        path: vec!["[]".to_owned()],
+        args: vec![element],
+    };
+    for (language, ty) in [
+        (Language::Rust, of("[]", Form::Slice)),
+        (Language::Rust, of("[]", Form::Array)),
+        (Language::Go, of("[]", Form::Slice)),
+        (Language::Go, of("[4]", Form::Array)),
+        (Language::TypeScript, of("[]", Form::Array)),
+        (Language::Swift, of("[]", Form::Array)),
+        (Language::Java, of("[]", Form::Array)),
+        (Language::Kotlin, of("[]", Form::Array)),
+    ] {
+        assert_eq!(
+            written(language, &ty).as_ref(),
+            Some(&expected),
+            "`{}` in {language:?}",
+            ty.name
+        );
+    }
+}
+
+#[test]
 fn cross_crate_trait_impls_do_not_attach_to_foreign_types() {
     let program = program_with(
         &[
@@ -633,6 +960,148 @@ fn child_module_imports_private_ancestor_types() {
         program.items[item(&program, "Socket::flag").index()].parent,
         Some(item(&program, "Socket"))
     );
+}
+
+#[test]
+fn a_path_through_a_shared_package_node_sees_only_its_own_crates_imports() {
+    // `src/lib.rs` and `src/main.rs` are two crates on one node, and each
+    // imports a different `Store` under the same name.
+    let program = rust(&[
+        (
+            "src/lib.rs",
+            "pub mod first;\npub mod make;\npub mod second;\nuse crate::first::Store;\n",
+        ),
+        ("src/first.rs", "pub struct Store;\n"),
+        ("src/second.rs", "pub struct Store;\n"),
+        ("src/make.rs", "pub fn take(_s: crate::Store) {}\n"),
+        (
+            "src/main.rs",
+            "use p::second::Store;\nmod cli;\nfn main() {}\n",
+        ),
+        ("src/cli.rs", "pub fn run(_s: crate::Store) {}\n"),
+    ]);
+    let store_of = |path: &str| -> Vec<&str> {
+        written_in(&program, path)
+            .iter()
+            .filter_map(|reference| program.items[reference.item.index()].file)
+            .map(|file| program.files[file.index()].path.as_str())
+            .collect()
+    };
+    assert_eq!(store_of("src/make.rs"), ["src/first.rs"]);
+    assert_eq!(store_of("src/cli.rs"), ["src/second.rs"]);
+}
+
+#[test]
+fn a_crate_root_and_a_test_naming_the_library_each_see_their_own_crates_names() {
+    let program = rust(&[
+        (
+            "src/lib.rs",
+            "pub mod first;\npub mod second;\nuse crate::first::Store;\n\
+             pub fn take(_a: crate::Store, _b: Store) {}\n",
+        ),
+        ("src/first.rs", "pub struct Store;\n"),
+        ("src/second.rs", "pub struct Store;\n"),
+        (
+            "src/main.rs",
+            "use p::second::Store;\nfn run(_a: crate::Store, _b: Store) {}\nfn main() {}\n",
+        ),
+        ("tests/it.rs", "fn check(_s: p::second::Store) {}\n"),
+    ]);
+    let store_of = |path: &str| -> Vec<&str> {
+        written_in(&program, path)
+            .iter()
+            .filter_map(|reference| program.items[reference.item.index()].file)
+            .map(|file| program.files[file.index()].path.as_str())
+            .collect()
+    };
+    assert_eq!(store_of("src/lib.rs"), ["src/first.rs", "src/first.rs"]);
+    assert_eq!(store_of("src/main.rs"), ["src/second.rs", "src/second.rs"]);
+    assert_eq!(store_of("tests/it.rs"), ["src/second.rs"]);
+}
+
+#[test]
+fn an_import_crosses_only_its_own_crates_private_import_of_a_module() {
+    // `parts` is a private alias of a module in both crates of the package:
+    // the library's names `first`, the binary's `second`. An import written
+    // through it is bound once the alias is, and crosses its own crate's.
+    let files = |library_alias: &str| {
+        let library = format!("pub mod first;\npub mod make;\npub mod second;\n{library_alias}");
+        rust(&[
+            ("src/lib.rs", &library),
+            ("src/first.rs", "pub struct Store;\n"),
+            ("src/second.rs", "pub struct Store;\n"),
+            (
+                "src/make.rs",
+                "use crate::parts::Store;\npub fn take(_s: Store) {}\n",
+            ),
+            (
+                "src/main.rs",
+                "use p::second as parts;\nmod cli;\nfn main() {}\n",
+            ),
+            (
+                "src/cli.rs",
+                "use crate::parts::Store;\npub fn run(_s: Store) {}\n",
+            ),
+        ])
+    };
+    let store_of = |program: &Program, path: &str| -> Vec<String> {
+        written_in(program, path)
+            .iter()
+            .filter_map(|reference| program.items[reference.item.index()].file)
+            .map(|file| program.files[file.index()].path.clone())
+            .collect()
+    };
+    let program = files("use crate::first as parts;\n");
+    assert_eq!(store_of(&program, "src/make.rs"), ["src/first.rs"]);
+    assert_eq!(store_of(&program, "src/cli.rs"), ["src/second.rs"]);
+    // Without the library's own alias, its import names nothing: the
+    // binary's alias is not the library's.
+    let program = files("");
+    assert_eq!(store_of(&program, "src/make.rs"), Vec::<String>::new());
+    assert_eq!(store_of(&program, "src/cli.rs"), ["src/second.rs"]);
+}
+
+#[test]
+fn another_crate_roots_declaration_does_not_hide_a_module_of_the_library() {
+    // The bench's `fn server` lands on the package node beside the library's
+    // `mod server`, and the bench's own `use p::server` is not the library's.
+    let program = rust(&[
+        ("src/lib.rs", "pub mod client;\npub mod server;\n"),
+        ("src/server.rs", "pub struct Peer;\n"),
+        ("src/client.rs", "pub fn take(_p: crate::server::Peer) {}\n"),
+        (
+            "benches/main.rs",
+            "use p::server;\nfn server() {}\nfn main() {\n    server();\n}\n",
+        ),
+    ]);
+    let items: Vec<ItemId> = written_in(&program, "src/client.rs")
+        .iter()
+        .map(|reference| reference.item)
+        .collect();
+    assert_eq!(items, [item(&program, "Peer")]);
+}
+
+#[test]
+fn a_crate_sees_its_own_declaration_on_a_shared_node_under_another_roots_of_the_same_name() {
+    // The library's private `fn dump_err` and the integration test's share
+    // the package node and the name.
+    let program = rust(&[
+        ("src/lib.rs", "mod generic;\nfn dump_err() {}\n"),
+        (
+            "src/generic.rs",
+            "pub fn run() {\n    super::dump_err();\n}\n",
+        ),
+        (
+            "tests/it.rs",
+            "fn dump_err() {}\n#[test]\nfn runs() {\n    dump_err();\n}\n",
+        ),
+    ]);
+    let files: Vec<&str> = written_in(&program, "src/generic.rs")
+        .iter()
+        .filter_map(|reference| program.items[reference.item.index()].file)
+        .map(|file| program.files[file.index()].path.as_str())
+        .collect();
+    assert_eq!(files, ["src/lib.rs"]);
 }
 
 #[test]

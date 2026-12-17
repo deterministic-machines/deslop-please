@@ -12,11 +12,11 @@
 
 use crate::ir::{self, DefKind, Kind};
 use crate::language::Language;
-use crate::tree::NodeId;
 use crate::treesitter::lowered::Lowered;
 
 use super::Binder;
 use super::env::{Env, Found, OWN_THIS, Reader};
+use super::scope::Place;
 use super::types::written;
 
 /// What a lambda takes. Each type is a workspace type, or `None` when it is
@@ -60,18 +60,13 @@ impl Binder {
                 if decl.def.kind != DefKind::Function {
                     continue;
                 }
-                let module = self.scope_of(index, decl.scope);
+                let place = self.place(index, decl.scope);
                 let takes: Vec<Option<Lambda>> = decl
                     .def
                     .params
                     .iter()
                     .filter(|param| param.name != "this")
-                    .map(|param| {
-                        param
-                            .ty
-                            .as_ref()
-                            .and_then(|ty| self.lambda_type(module, ty))
-                    })
+                    .map(|param| param.ty.as_ref().and_then(|ty| self.lambda_type(place, ty)))
                     .collect();
                 if takes.iter().any(Option::is_some) {
                     let entry = self.files[index].decls[at];
@@ -82,9 +77,9 @@ impl Binder {
         }
     }
 
-    /// What a lambda of the function type `ty`, written in `module`, takes:
+    /// What a lambda of the function type `ty`, written at `place`, takes:
     /// `fn` of its parameters and what it returns, its receiver first.
-    pub(super) fn lambda_type(&self, module: NodeId, ty: &ir::Type) -> Option<Lambda> {
+    pub(super) fn lambda_type(&self, place: Place, ty: &ir::Type) -> Option<Lambda> {
         let ty = match ty.form {
             Some(ir::Form::Optional) => ty.args.first()?,
             _ => ty,
@@ -94,7 +89,7 @@ impl Binder {
         }
         let (_, takes) = ty.args.split_last()?;
         let resolve = |ty: &ir::Type| {
-            written(Language::Kotlin, ty).and_then(|ty| self.resolve_written(module, &ty, None))
+            written(Language::Kotlin, ty).and_then(|ty| self.resolve_written(place, &ty, None))
         };
         let (receiver, params) = match takes.split_first() {
             Some((first, rest)) if first.name == "this" => {
@@ -112,7 +107,7 @@ impl Binder {
     /// already bound. One after the parentheses is the last parameter's.
     pub(super) fn lambda(
         &self,
-        module: NodeId,
+        place: Place,
         env: &Env,
         reader: Reader<'_>,
         call: &[ir::Node],
@@ -132,7 +127,7 @@ impl Binder {
             return takes.get(index).cloned().flatten().unwrap_or_default();
         }
         let type_of = |node: &ir::Node| match self.eval_receiver(
-            module,
+            place,
             env,
             reader.language,
             &reader.receiver(node),
@@ -166,7 +161,7 @@ impl Binder {
     /// parameters, and its own locals, each typed by what it sees before it.
     pub(super) fn lambda_env(
         &self,
-        module: NodeId,
+        place: Place,
         env: &Env,
         reader: Reader<'_>,
         own: Option<usize>,
@@ -194,38 +189,38 @@ impl Binder {
                 .filter(|types| types.len() == params.len());
             for (at, param) in params.into_iter().enumerate() {
                 let ty = self
-                    .declared(module, reader, param)
+                    .declared_type(place, reader, param)
                     .or_else(|| given.and_then(|types| types[at]));
                 set(&mut scope, param.name(), ty);
             }
         }
-        self.locals(module, reader, body, &mut scope);
+        self.locals(place, reader, body, &mut scope);
         scope
     }
 
     /// Type each local `node` binds, in order, by what it is declared as
     /// or bound to; a lambda in it binds its own.
-    fn locals(&self, module: NodeId, reader: Reader<'_>, node: &ir::Node, scope: &mut Env) {
+    fn locals(&self, place: Place, reader: Reader<'_>, node: &ir::Node, scope: &mut Env) {
         for child in &node.children {
             match child.kind {
                 Kind::Closure => {}
                 Kind::Let => {
-                    self.locals(module, reader, child, scope);
-                    let ty = self.declared(module, reader, child).or_else(|| {
+                    self.locals(place, reader, child, scope);
+                    let ty = self.declared_type(place, reader, child).or_else(|| {
                         let value = child.children.first()?;
-                        self.value_type(reader, module, scope, value)
+                        self.value_type(reader, place, scope, value)
                     });
                     set(scope, child.name(), ty);
                 }
-                _ => self.locals(module, reader, child, scope),
+                _ => self.locals(place, reader, child, scope),
             }
         }
     }
 
     /// The workspace type the type written on `node` holds.
-    fn declared(&self, module: NodeId, reader: Reader<'_>, node: &ir::Node) -> Option<usize> {
+    fn declared_type(&self, place: Place, reader: Reader<'_>, node: &ir::Node) -> Option<usize> {
         let ty = written(reader.language, node.ty.as_ref()?)?;
-        self.resolve_written(module, &ty, None)
+        self.resolve_written(place, &ty, None)
     }
 }
 

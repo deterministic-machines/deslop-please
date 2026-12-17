@@ -147,6 +147,7 @@ pub fn push(
         def,
         bindings: Vec::new(),
         supertypes: Vec::new(),
+        variadic: false,
     });
     out.decls.len() - 1
 }

@@ -50,7 +50,7 @@ fn parse(source: &str) -> Option<tree_sitter::Tree> {
 
 /// `file`, whose text is `source`, lowered.
 pub(crate) fn lower(file: &DiscoveredFile, source: &str, configuration: &Configuration) -> Lowered {
-    let features = cfg::features_for_file(&file.abs_path, configuration);
+    let features = super::features::features_for_file(&file.abs_path, configuration);
     let lowered = Lowered::new(
         &file.rel_path,
         file.module_id,
@@ -268,6 +268,7 @@ impl Lowerer<'_> {
             def,
             bindings: Vec::new(),
             supertypes: Vec::new(),
+            variadic: false,
         });
         let saved = self.at;
         self.at.test = test;
@@ -296,7 +297,17 @@ impl Lowerer<'_> {
                 let ty = node
                     .child_by_field_name("return_type")
                     .map(|ty| self.ty(ty));
-                let body = node.child_by_field_name("body").map(|body| self.expr(body));
+                let taken = self.parameter_patterns(node);
+                let mut body = node.child_by_field_name("body").map(|body| self.expr(body));
+                if let Some(inner) = body.take() {
+                    body = Some(if taken.is_empty() {
+                        inner
+                    } else {
+                        let line = inner.line;
+                        ir::Node::new(ir::Kind::Block, line)
+                            .with(taken.into_iter().chain([inner]).collect())
+                    });
+                }
                 let decl = &mut self.out.decls[index];
                 decl.def.params = params;
                 decl.def.ty = ty;
@@ -426,6 +437,7 @@ impl Lowerer<'_> {
                 def,
                 bindings: Vec::new(),
                 supertypes: Vec::new(),
+                variadic: false,
             });
             index += 1;
             exported = false;
