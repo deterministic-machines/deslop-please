@@ -134,16 +134,17 @@ impl Lowerer<'_> {
                 let value = self.fields_of(node, &["value"]);
                 let pattern = node
                     .child_by_field_name("pattern")
-                    .map(|pattern| self.pattern(pattern))
+                    .map(|pattern| self.pattern_of(pattern, value.first()))
                     .unwrap_or_default();
                 ir::Node::binding(line, pattern, value)
             }
             "let_chain" => named(Kind::Other, "&&").with(self.parts(node)),
             "match_expression" => {
                 let mut parts = self.fields_of(node, &["value"]);
+                let value = parts.first().cloned();
                 if let Some(arms) = node.child_by_field_name("body") {
                     for arm in self.children(arms) {
-                        parts.push(self.arm(arm));
+                        parts.push(self.arm(arm, value.as_ref()));
                     }
                 }
                 ir::Node::new(Kind::Branch, line).with(parts)
@@ -387,7 +388,7 @@ impl Lowerer<'_> {
         let value: Vec<ir::Node> = self.fields_of(node, &["value"]);
         let mut parts = Vec::new();
         if let Some(pattern) = node.child_by_field_name("pattern") {
-            parts = self.pattern(pattern);
+            parts = self.pattern_of(pattern, value.first());
         }
         let otherwise = self.fields_of(node, &["alternative"]);
         if let [single] = parts.as_slice()
@@ -447,7 +448,8 @@ impl Lowerer<'_> {
                 .into_iter()
                 .flat_map(|child| self.pattern(child))
                 .collect(),
-            "tuple_struct_pattern" | "struct_pattern" => {
+            "struct_pattern" => self.struct_pattern(node, None),
+            "tuple_struct_pattern" => {
                 let ty = node.child_by_field_name("type");
                 let mut parts: Vec<ir::Node> = ty.map(|ty| self.expr(ty)).into_iter().collect();
                 for child in self.children(node) {
@@ -465,6 +467,80 @@ impl Lowerer<'_> {
         }
     }
 
+    /// What the struct patterns written as parameters of a function take
+    /// apart, as bindings that run before its body.
+    pub(super) fn parameter_patterns(&mut self, function: Node<'_>) -> Vec<ir::Node> {
+        let Some(parameters) = function.child_by_field_name("parameters") else {
+            return Vec::new();
+        };
+        let mut taken = Vec::new();
+        for parameter in self.children(parameters) {
+            let Some(pattern) = parameter.child_by_field_name("pattern").filter(|pattern| {
+                parameter.kind() == "parameter" && pattern.kind() == "struct_pattern"
+            }) else {
+                continue;
+            };
+            let ty = parameter.child_by_field_name("type").map(|ty| self.ty(ty));
+            let line = self.line(parameter);
+            taken.push(self.binding(pattern, ty, Vec::new(), line));
+        }
+        taken
+    }
+
+    /// The parts of a pattern that takes `value` apart. A struct pattern
+    /// written for a variable, such as `self` or `*q`, takes its fields from
+    /// it, so `let Self { items, .. } = self` reads `self.items`. Any other
+    /// value is not written twice; the fields are those of the type the
+    /// pattern names.
+    fn pattern_of(&mut self, node: Node<'_>, value: Option<&ir::Node>) -> Vec<ir::Node> {
+        match value.filter(|value| is_place(value)) {
+            Some(place) if node.kind() == "struct_pattern" => {
+                self.struct_pattern(node, Some(place))
+            }
+            _ => self.pattern(node),
+        }
+    }
+
+    /// `Path { field, name: pattern, ref mut other, .. }`: the path named,
+    /// then each field it takes as a borrow of that field of `place`, or of
+    /// the type when the place is not known, followed by what the field
+    /// binds.
+    fn struct_pattern(&mut self, node: Node<'_>, place: Option<&ir::Node>) -> Vec<ir::Node> {
+        let ty = node.child_by_field_name("type");
+        let named = ty.map(|ty| self.expr(ty));
+        let mut taken = Vec::new();
+        let mut rest = Vec::new();
+        for child in self.children(node) {
+            if Some(child) == ty {
+                continue;
+            }
+            let (Some(field), true, Some(owner)) = (
+                child.child_by_field_name("name"),
+                child.kind() == "field_pattern",
+                place.or(named.as_ref()),
+            ) else {
+                rest.extend(self.pattern_part(child));
+                continue;
+            };
+            let line = self.line(field);
+            let mut member = ir::Node::named(Kind::Field, line, self.text(field));
+            member.symbol = ask();
+            member.children.push(owner.clone());
+            let mode = if binds_by_mutable_reference(child) {
+                "&mut"
+            } else {
+                "&"
+            };
+            taken.push(ir::Node::named(Kind::Ref, line, mode).with(vec![member]));
+            rest.extend(self.pattern_part(child));
+        }
+        if taken.is_empty() {
+            named.into_iter().chain(rest).collect()
+        } else {
+            taken.into_iter().chain(rest).collect()
+        }
+    }
+
     /// A part of a pattern: a name a field pattern gives its field is no
     /// binding.
     fn pattern_part(&mut self, node: Node<'_>) -> Vec<ir::Node> {
@@ -474,7 +550,7 @@ impl Lowerer<'_> {
         }
     }
 
-    fn arm(&mut self, node: Node<'_>) -> ir::Node {
+    fn arm(&mut self, node: Node<'_>, value: Option<&ir::Node>) -> ir::Node {
         let line = self.line(node);
         if node.kind() != "match_arm" {
             return self.expr(node);
@@ -488,11 +564,11 @@ impl Lowerer<'_> {
                         if Some(child) == condition {
                             parts.push(self.expr(child));
                         } else {
-                            parts.extend(self.pattern(child));
+                            parts.extend(self.pattern_of(child, value));
                         }
                     }
                 }
-                _ => parts.extend(self.pattern(pattern)),
+                _ => parts.extend(self.pattern_of(pattern, value)),
             }
         }
         parts.extend(self.fields_of(node, &["value"]));
@@ -719,4 +795,30 @@ impl Lowerer<'_> {
             _ => Vec::new(),
         }
     }
+}
+
+/// Whether `value` is a variable, borrowed or dereferenced: writing it again
+/// as the owner of each field a pattern takes reads nothing more. A field
+/// read or a call would be counted once for each field.
+fn is_place(value: &ir::Node) -> bool {
+    match value.kind {
+        Kind::Local | Kind::Name => value.children.is_empty(),
+        Kind::Ref | Kind::Deref => {
+            matches!(value.children.as_slice(), [inner] if is_place(inner))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a field pattern binds its field with `ref mut`, written on the
+/// field or on the pattern it gives it.
+fn binds_by_mutable_reference(field_pattern: Node<'_>) -> bool {
+    if has_child(field_pattern, "ref") && has_child(field_pattern, "mutable_specifier") {
+        return true;
+    }
+    field_pattern
+        .child_by_field_name("pattern")
+        .is_some_and(|pattern| {
+            pattern.kind() == "ref_pattern" && has_child(pattern, "mutable_specifier")
+        })
 }

@@ -339,6 +339,60 @@ mod tests {
     }
 
     #[test]
+    fn an_init_is_no_method_that_makes_a_class_guard_its_fields() {
+        let temp = TempWorkspace::new("init-guard");
+        let root = temp.path();
+        write(root, PROJECT, PYPROJECT);
+        write(root, "src/app/__init__.py", "");
+        write(
+            root,
+            "src/app/event.py",
+            "class Event:\n\
+             \x20   def __init__(self, name: str):\n\
+             \x20       self._name = name.lower()\n\
+             \x20       self._tags: list[str] = []\n\
+             \n\
+             \x20   def tags(self) -> list[str]:\n\
+             \x20       return self._tags\n\
+             \n\
+             \x20   def name(self) -> str:\n\
+             \x20       return self._name\n\
+             \n\
+             class Batch:\n\
+             \x20   def __init__(self, limit: int):\n\
+             \x20       self._limit = limit\n\
+             \x20       self._tags: list[str] = []\n\
+             \n\
+             \x20   def tags(self) -> list[str]:\n\
+             \x20       return self._tags\n\
+             \n\
+             \x20   def full(self) -> bool:\n\
+             \x20       return self._limit <= len(self._tags)\n",
+        );
+        write(
+            root,
+            "src/app/caller.py",
+            "from .event import Batch, Event\n\
+             \n\
+             def touch(event: Event, batch: Batch) -> None:\n\
+             \x20   event.tags().append(\"a\")\n\
+             \x20   batch.tags().append(\"b\")\n",
+        );
+        let (_, diagnostics) = analyze(root);
+        let leaks = keys(&diagnostics, Lint::FieldLeak);
+        // `__init__` and getters are no method that works on the fields.
+        assert!(
+            !leaks.iter().any(|key| key.contains("Event")),
+            "a class with only `__init__` and getters guards nothing: {leaks:?}"
+        );
+        // A method of its own that uses them is.
+        assert!(
+            leaks.contains(&"app.event.Batch::_tags"),
+            "a class with a working method guards its fields: {leaks:?}"
+        );
+    }
+
+    #[test]
     fn local_types_come_from_annotations_calls_and_factories() {
         let temp = TempWorkspace::new("py-mod");
         let root = temp.path();

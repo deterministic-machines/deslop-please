@@ -51,6 +51,7 @@ fn print_def(out: &mut String, def: &Def) {
     }
     flag(out, def.test, "test");
     flag(out, def.exported, "exported");
+    flag(out, def.constructor, "constructor");
     out.push('\n');
     let indent = "  ";
     if let Some(implements) = &def.implements {
