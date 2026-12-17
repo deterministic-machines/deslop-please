@@ -848,7 +848,7 @@ fn a_typescript_workspace_reports_its_cycles_tangles_and_leaks() {
 }
 
 #[test]
-fn an_unresolved_typescript_config_fails_the_workspace_check() {
+fn a_typescript_config_that_cannot_be_loaded_is_warned_about_and_its_files_still_checked() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("unresolved-tsconfig");
     if root.exists() {
         std::fs::remove_dir_all(&root).unwrap();
@@ -884,11 +884,17 @@ fn an_unresolved_typescript_config_fails_the_workspace_check() {
             format!(r#"{{"extends":"{missing}","include":["src/**/*"]}}"#),
         )
         .unwrap();
-        let incomplete = check();
-        assert_eq!(incomplete.code, Some(2));
-        assert!(incomplete.stderr.contains("cannot load TypeScript config"));
-        assert!(incomplete.stderr.contains("app/src/"));
-        assert!(!incomplete.stdout.contains("deslop-please: ok"));
+        // As on a fresh checkout, with no `node_modules` to resolve from.
+        let unloaded = check();
+        assert_eq!(unloaded.code, Some(1), "{}", unloaded.stderr);
+        assert!(unloaded.stdout.contains("error[module-cycle]"));
+        let warnings: Vec<&str> = unloaded
+            .stderr
+            .lines()
+            .filter(|line| line.contains("warning: cannot load the TypeScript config of `app/src/"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{}", unloaded.stderr);
+        assert!(warnings[0].contains(missing.trim_start_matches("./")));
     }
 
     std::fs::write(app.join("base.json"), "{}").unwrap();
@@ -900,6 +906,7 @@ fn an_unresolved_typescript_config_fails_the_workspace_check() {
     let cycle = check();
     assert_eq!(cycle.code, Some(1));
     assert!(cycle.stdout.contains("error[module-cycle]"));
+    assert!(!cycle.stderr.contains("warning"), "{}", cycle.stderr);
 
     std::fs::write(app.join("src/b/b.ts"), "export const b = (): number => 0;").unwrap();
     let clean = check();

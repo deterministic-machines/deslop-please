@@ -9,23 +9,30 @@ use std::path::Path;
 
 use oxc_resolver::{ResolveOptions, Resolver, TsconfigDiscovery};
 
-use crate::Error;
 use crate::configuration::Configuration;
 use crate::tree::NodeId;
 use crate::treesitter::lang::{
     DiscoveredFile, Language, LanguageFrontend, ResolvedImport, WorkspaceLayout,
 };
 use crate::treesitter::lowered::{Import, Lowered};
+use crate::{Error, TOOL};
 
 /// TypeScript and JavaScript frontend.
 pub struct TypeScriptFrontend {
     resolver: Resolver,
+    /// The resolver for a file whose tsconfig cannot be loaded: relative and
+    /// package imports still name the same file without the config.
+    without_tsconfig: Resolver,
 }
 
 impl TypeScriptFrontend {
     pub fn new() -> Self {
         Self {
             resolver: Resolver::new(resolve_options()),
+            without_tsconfig: Resolver::new(ResolveOptions {
+                tsconfig: None,
+                ..resolve_options()
+            }),
         }
     }
 }
@@ -60,17 +67,22 @@ impl LanguageFrontend for TypeScriptFrontend {
     ) -> Result<(), Error> {
         let first = layout.files.len();
         discovery::discover(root, layout)?;
-        // Import binding treats unresolved imports as normal, but a broken
-        // tsconfig would make every import from the file look unresolved.
+        // A tsconfig that cannot be loaded, most often one that `extends` a
+        // package not installed because `node_modules` is absent, is
+        // reported and not fatal: the tool reads no dependency anywhere else
+        // either, and its files' imports still resolve without the config.
+        let mut reported = std::collections::HashSet::new();
         for file in &layout.files[first..] {
-            self.resolver
-                .find_tsconfig(&file.abs_path)
-                .map_err(|error| {
-                    Error::new(format!(
-                        "cannot load TypeScript config for `{}`: {error}",
+            if let Err(error) = self.resolver.find_tsconfig(&file.abs_path) {
+                let error = error.to_string();
+                if reported.insert(error.clone()) {
+                    eprintln!(
+                        "{TOOL}: warning: cannot load the TypeScript config of `{}`: {error}; \
+                         its imports are resolved without it",
                         file.rel_path
-                    ))
-                })?;
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -92,7 +104,13 @@ impl LanguageFrontend for TypeScriptFrontend {
         _from_module: NodeId,
         import: &Import,
     ) -> Option<ResolvedImport> {
-        imports::bind_import(&self.resolver, layout, from_file, import)
+        imports::bind_import(
+            &self.resolver,
+            &self.without_tsconfig,
+            layout,
+            from_file,
+            import,
+        )
     }
 }
 
