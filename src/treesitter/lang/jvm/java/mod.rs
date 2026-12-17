@@ -555,6 +555,11 @@ class App {
     void change(Ev e) {
         e.setLast(Kind.A);
     }
+
+    // The constant's own state changes, which is the enum's, not Ev's.
+    void count(Ev e) {
+        e.getKind().use();
+    }
 }
 "#,
         );
