@@ -416,7 +416,10 @@ impl Binder {
             .into_iter()
             .chain(site.receivers.iter().copied())
             .collect();
-        let env = self.lambda_env(site.module, site.env, site.reader, site.this, node, lambda);
+        // Past a receiver of unknown type the def's own `this` is out of
+        // reach: that receiver may have any member.
+        let own = site.this.filter(|_| !receivers.contains(&None));
+        let env = self.lambda_env(site.module, site.env, site.reader, own, node, lambda);
         let inner = Site {
             env: &env,
             receivers: &receivers,
@@ -436,8 +439,9 @@ impl Binder {
     /// `this`. A member is one the type has from its supertypes too, or a
     /// Kotlin extension of it; a member the class declares itself its
     /// lowering already writes on `this`, out of a lambda. A receiver of
-    /// unknown type is passed over: it gives nothing to find. A member the
-    /// code may not see, of a receiver that is not its own `this`, names
+    /// unknown type ends the search: it may have the member, so a name
+    /// past it names nothing rather than a guess. A member the code may
+    /// not see, of a receiver that is not its own `this`, names
     /// nothing when a receiver around has the name too: which one the code
     /// sees is unknown. With the member comes the type of the receiver that
     /// has it, unless that is the innermost, which `this` is.
@@ -447,14 +451,10 @@ impl Binder {
         name: &str,
         callee: bool,
     ) -> Option<(usize, Option<usize>)> {
-        let own = site.jvm_implicit_this.then_some(site.this);
-        let receivers: Vec<usize> = site
-            .receivers
-            .iter()
-            .copied()
-            .chain(own)
-            .flatten()
-            .collect();
+        // The search ends at a receiver of unknown type, which may have it.
+        let known = site.receivers.iter().map_while(|&receiver| receiver);
+        let own = site.jvm_implicit_this && site.receivers.iter().all(Option::is_some);
+        let receivers: Vec<usize> = known.chain(site.this.filter(|_| own)).collect();
         let member = |ty: usize| {
             self.member_of_type(ty, name, callee).or_else(|| {
                 (site.reader.language == Language::Kotlin)

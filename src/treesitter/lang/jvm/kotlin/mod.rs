@@ -719,8 +719,8 @@ class Holder : Base() {
         let into_unknown = function("intoUnknown");
         assert_eq!(
             references(&program, into_unknown, base_items),
-            1,
-            "a receiver of unknown type gives no member to find"
+            0,
+            "a receiver of unknown type may have `items` of its own"
         );
         assert_eq!(
             references(&program, into_unknown, own),
