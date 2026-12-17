@@ -302,8 +302,9 @@ only holds its parts.
   re-export imports.
 - A class or function in a module or a class body is a def. A class holds
   its bases as bounds. A local function is a closure bound by a `let`.
-  A method can declare `self` as its receiver. A module assignment can
-  define a constant.
+  A method can declare `self` as its receiver. A method `__init__` with
+  that receiver is a `constructor`. A module assignment can define a
+  constant.
   Class assignments and assignments to `self.x` can define fields.
 - A field's annotation gives its type. A parameter or a first value can
   supply the type when the annotation is absent. A method with one return
@@ -328,7 +329,8 @@ only holds its parts.
 - Top-level declarations and declarations directly in a namespace become
   defs. An initializer of a constant is code in its file or namespace
   body. Class fields, methods and constructor parameter fields belong to
-  the class. Methods can have an object receiver. Enums have variants.
+  the class. Methods can have an object receiver. A class's `constructor`
+  takes `this` and is a `constructor`. Enums have variants.
 - A name used as the base of a member through `import * as` is a namespace
   qualifier. `new X(a)` is a call of a constructor. A closure carries its
   written return type and bounds. A call can carry its type arguments.
@@ -357,7 +359,7 @@ only holds its parts.
 - Stored instance properties are `field` defs, `exported` unless `private`
   or `fileprivate`. Computed properties and subscripts are `function` defs
   with a `self` receiver (and setter parameter when present). Initializers
-  (`init`) return `Self` without a receiver. `static` and `class` properties
+  (`init`) return `Self` without a receiver and are `constructor`s. `static` and `class` properties
   are `constant` defs.
 - Implicit `self` member accesses inside instance methods, computed
   properties and initializers materialize as `field` nodes on `local self`.

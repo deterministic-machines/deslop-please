@@ -389,4 +389,15 @@ mod tests {
         }
         assert_eq!(keys(&sample), Vec::<String>::new());
     }
+
+    #[test]
+    fn a_constructor_that_takes_the_value_it_makes_is_no_working_method() {
+        let (mut sample, _, head) = queue();
+        // `full`, the queue's only method that takes `self`.
+        let full = ItemId::new(head.index() + 2);
+        sample.program.items[full.index()].constructor = true;
+        assert_eq!(keys(&sample), Vec::<String>::new());
+        sample.program.items[full.index()].constructor = false;
+        assert_eq!(keys(&sample), ["p::queue::RunQueue::items"]);
+    }
 }
