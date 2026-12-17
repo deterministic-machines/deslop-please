@@ -404,6 +404,10 @@ only holds its parts.
   workspace. What follows is a class there and its members:
   `import static a.Queue.LIMIT`, `import a.Queue.Inner`, and in Kotlin
   `import a.Channel.Factory.CONFLATED` through a named companion.
+  A file's imports are its own, not its module's, and a simple name is
+  read in the languages' order: what the file imports alone, then what
+  its module declares, then what its star imports bring in. A name the
+  file imports alone from outside the workspace names nothing of it.
 - An instance method and a constructor take `this` as an object receiver;
   a constructor is named `<init>`. A Kotlin property with a getter, or one
   an interface declares with no value, is a function that takes `this`;
