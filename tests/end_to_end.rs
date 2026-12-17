@@ -1056,14 +1056,14 @@ fn an_expression_nested_thousands_deep_is_read_to_its_end() {
 fn a_byte_order_mark_before_the_package_keeps_a_file_in_its_package() {
     // Editors on Windows start a UTF-8 file with U+FEFF.
     let workspace = workspace("jvm", None, "jvm_bom");
-    for file in [
-        "src/main/kotlin/com/example/a/Alpha.kt",
-        "src/main/java/com/example/b/Beta.java",
-    ] {
-        let path = workspace.join(file);
-        let source = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(&path, format!("\u{feff}{source}")).unwrap();
-    }
+    start_with_byte_order_mark(
+        &workspace,
+        &[
+            "settings.gradle.kts",
+            "src/main/kotlin/com/example/a/Alpha.kt",
+            "src/main/java/com/example/b/Beta.java",
+        ],
+    );
     let keys = keys(&workspace);
     assert!(
         keys.iter()
@@ -1075,6 +1075,35 @@ fn a_byte_order_mark_before_the_package_keeps_a_file_in_its_package() {
             .any(|key| key == "tangle demo.com.example.a.Alpha,demo.com.example.b.Beta"),
         "{keys:?}"
     );
+}
+
+#[test]
+fn a_byte_order_mark_before_a_manifest_changes_no_finding() {
+    for (fixture, files) in [
+        ("go", &["go.mod"][..]),
+        ("typescript", &["package.json"][..]),
+        ("mixed", &["go.mod", "package.json", "web/package.json"][..]),
+    ] {
+        let plain = keys(&workspace(
+            fixture,
+            None,
+            &format!("manifest_{fixture}_plain"),
+        ));
+        assert!(!plain.is_empty(), "{fixture}");
+        let marked = workspace(fixture, None, &format!("manifest_{fixture}_bom"));
+        start_with_byte_order_mark(&marked, files);
+        assert_eq!(keys(&marked), plain, "{fixture}");
+    }
+}
+
+/// Start each of `files` in `workspace` with U+FEFF, as editors on Windows
+/// start a UTF-8 file.
+fn start_with_byte_order_mark(workspace: &Path, files: &[&str]) {
+    for file in files {
+        let path = workspace.join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("\u{feff}{text}")).unwrap();
+    }
 }
 
 #[test]

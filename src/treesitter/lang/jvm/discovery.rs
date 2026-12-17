@@ -11,7 +11,9 @@ use ignore::WalkBuilder;
 use super::{BUILD_FILES, is_build, is_build_root};
 use crate::Error;
 use crate::tree::{NodeId, NodeKind};
-use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout, relative_path};
+use crate::treesitter::lang::{
+    DiscoveredFile, Language, WorkspaceLayout, read_source, read_text, relative_path,
+};
 
 /// Directories a build writes its output to. Discovery skips them when they sit
 /// in a build.
@@ -66,10 +68,9 @@ pub(in crate::treesitter::lang) fn discover(
                 package
             }
         };
-        // Read lossily, as lowering reads it, so a file that is not UTF-8
-        // keeps its package.
-        let bytes = fs::read(path).unwrap_or_default();
-        let source = String::from_utf8_lossy(&bytes);
+        // Read as lowering reads it, so a file that is not UTF-8 or starts
+        // with a byte-order mark keeps its package.
+        let source = read_source(path);
         let mut module = package;
         for segment in declared_package(&source) {
             module = layout.tree.child(module, NodeKind::Module, &segment);
@@ -187,7 +188,7 @@ fn build_name(root: &Path, build_dir: &Path) -> String {
             .then(|| {
                 ["settings.gradle.kts", "settings.gradle"]
                     .iter()
-                    .find_map(|file| fs::read_to_string(root.join(file)).ok())
+                    .find_map(|file| read_text(&root.join(file)).ok())
                     .and_then(|settings| root_project_name(&settings))
             })
             .flatten()
@@ -221,7 +222,7 @@ fn artifact_id(pom: &str) -> Option<String> {
 
 /// `rootProject.name = "shop"` in a settings file.
 fn root_project_name(settings: &str) -> Option<String> {
-    without_byte_order_mark(settings).lines().find_map(|line| {
+    settings.lines().find_map(|line| {
         let rest = line.trim().strip_prefix("rootProject.name")?;
         let value = rest.trim_start().strip_prefix('=')?.trim();
         let value = value.trim_end_matches(';').trim();
@@ -233,7 +234,6 @@ fn root_project_name(settings: &str) -> Option<String> {
 /// The segments of the `package` a Java or Kotlin file declares, before
 /// any import or declaration; none when it declares none.
 pub(super) fn declared_package(source: &str) -> Vec<String> {
-    let source = without_byte_order_mark(source);
     let bytes = source.as_bytes();
     let mut pos = 0;
     loop {
@@ -277,12 +277,6 @@ pub(super) fn declared_package(source: &str) -> Vec<String> {
         .map(|segment| segment.trim().trim_matches('`').to_owned())
         .filter(|segment| !segment.is_empty())
         .collect()
-}
-
-/// `text` past the byte-order mark an editor may start a UTF-8 file with:
-/// U+FEFF is not whitespace, so it would hide what follows it.
-fn without_byte_order_mark(text: &str) -> &str {
-    text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
 /// Advance past whitespace, `//` line comments, and `/* ... */` block comments.
@@ -629,11 +623,6 @@ mod tests {
             declared_package("@Deprecated(since = \"1.0\") package com.example;\n"),
             ["com", "example"]
         );
-        assert_eq!(declared_package("\u{feff}package p.a;\n"), ["p", "a"]);
-        assert_eq!(
-            declared_package("\u{feff}@file:JvmName(\"A\")\npackage p.a\n"),
-            ["p", "a"]
-        );
         assert!(declared_package("import a.b;\npackage c;\n").is_empty());
         assert!(declared_package("class packaged {}\n").is_empty());
     }
@@ -697,10 +686,6 @@ mod tests {
         );
         assert_eq!(
             root_project_name("rootProject.name = 'shop'\n"),
-            Some("shop".to_owned())
-        );
-        assert_eq!(
-            root_project_name("\u{feff}rootProject.name = \"shop\"\n"),
             Some("shop".to_owned())
         );
         assert_eq!(root_project_name("rootProject.name = name\n"), None);

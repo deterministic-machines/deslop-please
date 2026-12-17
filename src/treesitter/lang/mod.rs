@@ -118,6 +118,31 @@ pub trait LanguageFrontend: Sync {
     ) -> Option<ResolvedImport>;
 }
 
+/// The text of a source file. A file that is not valid UTF-8 is read
+/// lossily, not dropped as empty: a decode error must not cost it its
+/// diagnostics.
+pub(crate) fn read_source(path: &std::path::Path) -> String {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    without_byte_order_mark(text)
+}
+
+/// The text of a manifest or other file a frontend reads by hand.
+pub(crate) fn read_text(path: &std::path::Path) -> std::io::Result<String> {
+    std::fs::read_to_string(path).map(without_byte_order_mark)
+}
+
+/// `text` past the byte-order mark an editor may start a UTF-8 file with.
+/// U+FEFF is not whitespace, so it would hide the `package`, `module` or
+/// `{` that opens the file from a reader that matches text by hand.
+fn without_byte_order_mark(mut text: String) -> String {
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    text
+}
+
 /// A path relative to `base`, `/`-separated, with `.` components removed.
 /// Empty when `path` is not under `base` or climbs out with `..`.
 pub(crate) fn relative_path(base: &std::path::Path, path: &std::path::Path) -> String {
