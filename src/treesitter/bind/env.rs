@@ -21,6 +21,10 @@ use super::types::written;
 /// A local's name, and the workspace type it holds.
 pub(super) type Env = HashMap<String, usize>;
 
+/// A local's name, and the last name of the type outside the workspace it
+/// is declared with.
+pub(super) type Outside = HashMap<String, String>;
+
 /// What a value a member is reached through is, as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Recv {
@@ -58,12 +62,36 @@ pub(super) enum Found {
 }
 
 /// A Kotlin extension registered in its declaring module.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Extension {
     pub entry: usize,
-    pub receiver: usize,
+    /// The workspace type it extends; none when that type is outside the
+    /// workspace.
+    pub receiver: Option<usize>,
+    /// The last name of the type it extends, a `Companion` passed over.
+    pub extended: String,
     pub exported: bool,
 }
+
+/// The receiver of a call to a Kotlin extension, as far as the workspace
+/// knows it.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Extended<'a> {
+    /// A value of a workspace type, or the type itself.
+    Type(usize),
+    /// A value of a type outside the workspace, by the last name it is
+    /// declared with.
+    Value(&'a str),
+    /// A class or object outside the workspace named as the receiver, as
+    /// `Thread` is in `Thread.sleep(10)`: only an extension of it, or of its
+    /// companion, is called on it.
+    Class(&'a str),
+    /// A value of a type not known.
+    Unknown,
+}
+
+/// Every Kotlin value is an `Any`, so an extension of `Any` fits any value.
+const KOTLIN_ANY: &str = "Any";
 
 /// How the code of one def is read: its language, what it calls its
 /// receiver, and what its file imports.
@@ -162,6 +190,7 @@ impl Reader<'_> {
             }
             (Language::Swift, Kind::Name) => Recv::Local(node.name().to_owned()),
             (_, Kind::Local) if node.name() == "self" => Recv::SelfValue,
+            (Language::Rust, Kind::Name) => Recv::Path(self.segments(node.name())),
             (_, Kind::Local) => Recv::Local(node.name().to_owned()),
             (_, Kind::Name) if node.name().contains("::") || !node.children.is_empty() => {
                 Recv::Path(self.segments(node.name()))
@@ -306,6 +335,14 @@ impl Reader<'_> {
     }
 }
 
+/// `ty` written on `line`, naming nothing.
+fn unnamed(mut ty: ir::Type, line: u32) -> ir::Type {
+    ty.symbol = None;
+    ty.line = line;
+    ty.args = ty.args.into_iter().map(|arg| unnamed(arg, line)).collect();
+    ty
+}
+
 /// The path of the type `new(T)` is given, through a pointer or
 /// parentheses.
 fn type_path(node: &ir::Node) -> Option<&str> {
@@ -369,7 +406,7 @@ impl Binder {
         env
     }
 
-    /// Record Kotlin extensions (with their receiver workspace type) and
+    /// Record Kotlin extensions (with the workspace type they extend, if any) and
     /// Java/Kotlin type supertypes across all files first, then infer untyped
     /// field types once every type's hierarchy and extensions are known.
     pub(super) fn bind_jvm(&mut self, files: &[Lowered]) {
@@ -388,10 +425,9 @@ impl Binder {
                         .first()
                         .filter(|param| param.name == "this" && !param.receiver)
                     && let Some(ty) = param.ty.as_ref().and_then(|ty| written(file.language, ty))
-                    && let Some(receiver) =
-                        self.resolve_written_direct(place, &ty, self.self_type(entry))
                 {
-                    self.extensions.insert(entry, receiver);
+                    let receiver = self.extended_type(place, &ty, self.self_type(entry));
+                    let extended = outside_name(&ty);
                     let owner = self.entries[entry].owner;
                     self.module_extensions
                         .entry(owner)
@@ -401,15 +437,25 @@ impl Binder {
                         .push(Extension {
                             entry,
                             receiver,
+                            extended: extended.unwrap_or_default().to_owned(),
                             exported: decl.def.exported,
                         });
                 }
                 if decl.def.kind == DefKind::Type {
+                    let mut outside = Vec::new();
                     let supertypes: Vec<usize> = decl
                         .supertypes
                         .iter()
                         .filter_map(|bound| written(file.language, bound))
-                        .filter_map(|bound| self.resolve_written(place, &bound, None))
+                        .filter_map(|bound| {
+                            let resolved = self.resolve_written(place, &bound, None);
+                            if resolved.is_none()
+                                && let Some(last) = bound.path.last()
+                            {
+                                outside.push(last.clone());
+                            }
+                            resolved
+                        })
                         .filter(|&supertype| {
                             supertype != entry && self.entries[supertype].kind == DefKind::Type
                         })
@@ -417,8 +463,22 @@ impl Binder {
                     if !supertypes.is_empty() {
                         self.supertypes.insert(entry, supertypes);
                     }
+                    if file.language == Language::Kotlin && !outside.is_empty() {
+                        self.outside_supertypes.insert(entry, outside);
+                    }
                 }
             }
+        }
+        // A Kotlin call on a value of a type not known may call a member of
+        // any workspace type.
+        if !self.module_extensions.is_empty() {
+            self.member_names = self
+                .type_methods
+                .values()
+                .chain(self.type_fields.values())
+                .flat_map(HashMap::keys)
+                .cloned()
+                .collect();
         }
         // Pass 2: infer untyped field types once all supertypes and extensions exist.
         for _ in 0..4 {
@@ -462,6 +522,91 @@ impl Binder {
         }
     }
 
+    /// The type each untyped Kotlin field holds when its value is a call of
+    /// a Kotlin function of the workspace that writes what it returns: `val
+    /// label = line(x)` holds what `line` returns. Taken once every file is
+    /// bound, it names nothing: the field's file never writes it, and a type
+    /// it does not write is no use of what it names. A Java field always
+    /// writes its type. Only a type that holds whatever the call is is
+    /// taken: not one of a function another language writes, whose names
+    /// read otherwise, nor one of an overloaded function, which the call
+    /// may not be, nor one a call fills in or a delegate stands for.
+    ///
+    /// The lowering takes a call of a capitalized name for a constructor;
+    /// when the name is a function's, `Button()`, the type it gave names
+    /// that function, and is replaced by what the function returns, or by
+    /// none.
+    pub(super) fn returned_field_types(
+        &self,
+        files: &[Lowered],
+    ) -> Vec<(usize, usize, Option<ir::Type>)> {
+        let mut found = Vec::new();
+        let mut functions: HashMap<(NodeId, Option<usize>, &str), usize> = HashMap::new();
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == DefKind::Function)
+        {
+            *functions
+                .entry((entry.owner, entry.parent, entry.name.as_str()))
+                .or_default() += 1;
+        }
+        for (index, file) in files.iter().enumerate() {
+            if file.language != Language::Kotlin {
+                continue;
+            }
+            let reader = Reader {
+                language: file.language,
+                receiver: None,
+                imports: &file.imports,
+            };
+            for (at, decl) in file.decls.iter().enumerate() {
+                let (DefKind::Field, Some(body)) = (decl.def.kind, &decl.def.body) else {
+                    continue;
+                };
+                if file.opaque.contains(&at) {
+                    continue;
+                }
+                let Some(Value::Call(callee)) = reader.value(body) else {
+                    continue;
+                };
+                let entry = self.files[index].decls[at];
+                let place = self.place(index, decl.scope);
+                let env: Env = self
+                    .self_type(entry)
+                    .map(|ty| ("this".to_owned(), ty))
+                    .into_iter()
+                    .collect();
+                let Some(function) = self
+                    .resolve_callee(place, &env, reader.language, &callee)
+                    .map(|function| &self.entries[function])
+                    .filter(|function| function.kind == DefKind::Function)
+                else {
+                    continue;
+                };
+                let named = decl.def.ty.as_ref().map(|ty| ty.symbol.as_ref());
+                if named.is_some_and(|symbol| symbol != Some(&function.symbol)) {
+                    continue;
+                }
+                let returned = function
+                    .decl
+                    .filter(|_| {
+                        functions[&(function.owner, function.parent, function.name.as_str())] == 1
+                    })
+                    .filter(|&(file, at)| {
+                        files[file].language == Language::Kotlin
+                            && !files[file].opaque.contains(&at)
+                    })
+                    .and_then(|(file, at)| files[file].decls[at].def.ty.as_ref())
+                    .map(|returned| unnamed(returned.clone(), decl.def.line));
+                if returned.is_some() || named.is_some() {
+                    found.push((index, at, returned));
+                }
+            }
+        }
+        found
+    }
+
     fn init_type(&self, reader: Reader<'_>, place: Place, env: &Env, init: &Init) -> Option<usize> {
         match init {
             Init::Value(node) => match reader.value(node)? {
@@ -492,6 +637,13 @@ impl Binder {
                     .get(*index)
                     .copied()
                     .flatten()
+            }
+            Init::Field { path, name } => {
+                let owner = self
+                    .resolve_path_in_env(place, env, path)
+                    .or_else(|| self.type_from_path(place, env, path))?;
+                let field = self.type_fields.get(&owner)?.get(name)?;
+                self.field_types.get(field).copied()
             }
             Init::VariantPayload { path, index } => {
                 let variant = self.resolve_path_in_env(place, env, path)?;
@@ -565,56 +717,153 @@ impl Binder {
         }
     }
 
-    /// A Kotlin extension named `name` in scope at `place` whose receiver
-    /// type is `recv_ty` or one of its supertypes.
-    pub(super) fn extension_for(&self, place: Place, recv_ty: usize, name: &str) -> Option<usize> {
-        let match_list = |candidates: &[Extension], require_exported: bool| {
-            self.inherited(recv_ty, |ty| {
-                candidates
-                    .iter()
-                    .find(|ext| ext.receiver == ty && (!require_exported || ext.exported))
-                    .map(|ext| ext.entry)
+    /// The workspace type a Kotlin extension extends, written as `ty`. A
+    /// companion's members are its class's, so an extension of `Foo.Companion`
+    /// extends `Foo`.
+    fn extended_type(
+        &self,
+        place: Place,
+        ty: &super::types::Written,
+        self_type: Option<usize>,
+    ) -> Option<usize> {
+        self.resolve_written_direct(place, ty, self_type)
+            .or_else(|| {
+                let (_, class) = ty.path.split_last()?;
+                let class = super::types::Written {
+                    path: class.to_vec(),
+                    args: Vec::new(),
+                };
+                self.resolve_written_direct(place, &class, self_type)
+            })
+    }
+
+    /// The Kotlin extension named `name` in scope at `place` that a call on
+    /// `receiver` calls. A wrong edge costs more than a missing one, so a
+    /// call binds only when the extensions that fit what is known of its
+    /// receiver all extend one type. One of the receiver's workspace type, or
+    /// of the nearest of its supertypes, comes first. Then one of a type
+    /// outside the workspace fits only when that type is `Any`, or is the one
+    /// a value is declared with, or is a supertype outside the workspace of
+    /// the receiver's workspace type. A receiver of a type not known could be
+    /// a value of any type, so every extension of the name in scope is a
+    /// candidate, and so is a member of that name of any workspace type,
+    /// since a member wins over an extension.
+    pub(super) fn extension_for(
+        &self,
+        place: Place,
+        receiver: Extended<'_>,
+        name: &str,
+    ) -> Option<usize> {
+        let levels = self.extension_levels(place, name);
+        let outside = |fits: &dyn Fn(&str) -> bool| {
+            levels.iter().find_map(|level| {
+                one_receiver(
+                    visible(level).filter(|ext| ext.receiver.is_none() && fits(&ext.extended)),
+                )
             })
         };
+        match receiver {
+            Extended::Type(recv_ty) => levels
+                .iter()
+                .find_map(|level| {
+                    self.inherited(recv_ty, |ty| {
+                        visible(level)
+                            .find(|ext| ext.receiver == Some(ty))
+                            .map(|ext| ext.entry)
+                    })
+                })
+                .or_else(|| {
+                    outside(&|extended| {
+                        extended == KOTLIN_ANY || self.extends_outside(recv_ty, extended)
+                    })
+                }),
+            Extended::Value(declared) => {
+                outside(&|extended| extended == KOTLIN_ANY || extended == declared)
+            }
+            Extended::Class(class) => outside(&|extended| extended == class),
+            Extended::Unknown => {
+                if self.member_names.contains(name) {
+                    return None;
+                }
+                one_receiver(levels.iter().flat_map(visible))
+            }
+        }
+    }
+
+    /// Whether workspace type `ty`, or one of its workspace supertypes,
+    /// extends or implements a type outside the workspace named `name`.
+    fn extends_outside(&self, ty: usize, name: &str) -> bool {
+        self.inherited(ty, |ty| {
+            self.outside_supertypes
+                .get(&ty)?
+                .iter()
+                .any(|outside| outside == name)
+                .then_some(ty)
+        })
+        .is_some()
+    }
+
+    /// The extensions named `name` in scope at `place`, in the order Kotlin
+    /// looks for them: those of the module of what its file imports alone,
+    /// then its module's own, then those of the module of a member a star
+    /// import brings in, then those of each star import. Each comes with
+    /// whether only the exported ones of it are visible.
+    fn extension_levels(&self, place: Place, name: &str) -> Vec<(&[Extension], bool)> {
         let module = place.module;
-        if let Some(candidates) = self
-            .module_extensions
-            .get(&module)
-            .and_then(|names| names.get(name))
-            && let Some(found) = match_list(candidates, false)
-        {
-            return Some(found);
-        }
-        if let Some(imported) = self.imported(place, name) {
-            if let Some(&target) = self.extensions.get(&imported)
-                && self
-                    .inherited(recv_ty, |ty| (ty == target).then_some(ty))
-                    .is_some()
-            {
-                return Some(imported);
-            }
-            let owner = self.entries[imported].owner;
-            let declared = &self.entries[imported].name;
-            if let Some(candidates) = self
-                .module_extensions
+        let declared_in = |owner: NodeId, name: &str| {
+            self.module_extensions
                 .get(&owner)
-                .and_then(|names| names.get(declared))
-                && let Some(found) = match_list(candidates, owner != module)
-            {
-                return Some(found);
-            }
-        }
-        for glob in self.globs(place) {
-            if let Some(candidates) = self
-                .module_extensions
-                .get(&glob)
                 .and_then(|names| names.get(name))
-                && let Some(found) = match_list(candidates, glob != module)
-            {
-                return Some(found);
+                .map(|candidates| (candidates.as_slice(), owner != module))
+        };
+        let of_import = |imported: usize| {
+            declared_in(self.entries[imported].owner, &self.entries[imported].name)
+        };
+        let alone = self.imported_alone(place, name);
+        let starred = self
+            .imported(place, name)
+            .filter(|&imported| Some(imported) != alone);
+        let globs = self.globs(place).filter_map(|glob| declared_in(glob, name));
+        alone
+            .and_then(of_import)
+            .into_iter()
+            .chain(declared_in(module, name))
+            .chain(starred.and_then(of_import))
+            .chain(globs)
+            .collect()
+    }
+
+    /// The types of `decl`'s parameters and locals declared with a type
+    /// outside the workspace, by its last name: all a Kotlin extension of a
+    /// type outside the workspace is told apart by. A local declared later
+    /// with a type of the workspace, or with none, is no longer one of them.
+    pub(super) fn outside_locals(&self, file: usize, decl: &Decl, entry: usize) -> Outside {
+        let place = self.place(file, decl.scope);
+        let self_type = self.self_type(entry);
+        let mut outside = Outside::new();
+        let params = decl
+            .def
+            .params
+            .iter()
+            .filter(|param| !param.receiver)
+            .map(|param| (&param.name, param.ty.as_ref()));
+        let bindings = decl
+            .bindings
+            .iter()
+            .map(|binding| (&binding.name, binding.declared.as_ref()));
+        for (name, ty) in params.chain(bindings) {
+            match ty.and_then(|ty| self.written(file, ty)) {
+                Some(ty) if self.resolve_written(place, &ty, self_type).is_none() => {
+                    if let Some(last) = outside_name(&ty) {
+                        outside.insert(name.clone(), last.to_owned());
+                    }
+                }
+                _ => {
+                    outside.remove(name);
+                }
             }
         }
-        None
+        outside
     }
 
     pub(super) fn member_of_type(
@@ -679,7 +928,7 @@ impl Binder {
                         .inherited(ty, |ty| self.type_methods.get(&ty)?.get(method).copied())
                         .or_else(|| {
                             (language == Language::Kotlin)
-                                .then(|| self.extension_for(place, ty, method))
+                                .then(|| self.extension_for(place, Extended::Type(ty), method))
                                 .flatten()
                         }),
                     Found::Module(target) => self.module_member(target, method),
@@ -710,7 +959,7 @@ impl Binder {
                             return self.returned(member);
                         }
                         if language == Language::Kotlin
-                            && let Some(ext) = self.extension_for(place, ty, method)
+                            && let Some(ext) = self.extension_for(place, Extended::Type(ty), method)
                         {
                             return self.returned(ext);
                         }
@@ -765,12 +1014,14 @@ impl Binder {
                     }
                 }
                 let Some(entry) = self.resolve_path(place, segments) else {
-                    if let [name] = segments.as_slice() {
-                        return self
-                            .implicit_self_member_type(language, env, name)
-                            .map(Found::Type);
+                    if let [name] = segments.as_slice()
+                        && let Some(ty) = self.implicit_self_member_type(language, env, name)
+                    {
+                        return Some(Found::Type(ty));
                     }
-                    return None;
+                    return self
+                        .qualified_start(place, env, language, expression, &[])
+                        .map(|(found, _)| found);
                 };
                 let found = &self.entries[entry];
                 match found.kind {
@@ -779,55 +1030,123 @@ impl Binder {
                     _ => None,
                 }
             }
-            Recv::Chain { base, fields } => {
-                let mut current = self.eval_receiver(place, env, language, base)?;
-                let getter_properties = matches!(language, Language::Swift | Language::Kotlin);
-                for field in fields {
-                    current = match current {
-                        Found::Type(ty) => {
-                            let next = self
-                                .inherited(ty, |ty| {
-                                    let field = self.type_fields.get(&ty)?.get(field)?;
-                                    self.field_types.get(field).copied()
-                                })
-                                .or_else(|| {
-                                    let member = self.inherited(ty, |ty| {
-                                        self.type_methods.get(&ty)?.get(field).copied()
-                                    })?;
-                                    match self.entries[member].kind {
-                                        DefKind::Type => Some(self.resolve_alias(member)),
-                                        _ if getter_properties => {
-                                            self.return_types.get(&member).copied()
-                                        }
-                                        _ => None,
-                                    }
-                                })
-                                .or_else(|| {
-                                    (language == Language::Kotlin)
-                                        .then(|| self.extension_for(place, ty, field))
-                                        .flatten()
-                                        .and_then(|ext| self.return_types.get(&ext).copied())
-                                })?;
-                            Found::Type(next)
-                        }
-                        Found::Module(node) => {
-                            let entry = self.module_member(node, field)?;
-                            let found = &self.entries[entry];
-                            match found.kind {
-                                DefKind::Type => Found::Type(entry),
-                                DefKind::Package | DefKind::Module => Found::Module(found.module?),
-                                _ => return None,
-                            }
-                        }
-                    };
-                }
-                Some(current)
-            }
+            Recv::Chain { base, fields } => self
+                .eval_receiver(place, env, language, base)
+                .and_then(|found| self.eval_fields(place, language, found, fields))
+                .or_else(|| {
+                    let (found, fields) =
+                        self.qualified_start(place, env, language, base, fields)?;
+                    self.eval_fields(place, language, found, fields)
+                }),
             Recv::Call(callee) => self
                 .callee_return(place, env, language, callee)
                 .map(Found::Type),
             Recv::Unknown => None,
         }
+    }
+
+    /// What the fields `fields` of `current` are, one after another.
+    fn eval_fields(
+        &self,
+        place: Place,
+        language: Language,
+        mut current: Found,
+        fields: &[String],
+    ) -> Option<Found> {
+        let getter_properties = matches!(language, Language::Swift | Language::Kotlin);
+        for field in fields {
+            current = match current {
+                Found::Type(ty) => {
+                    let next = self
+                        .inherited(ty, |ty| {
+                            let field = self.type_fields.get(&ty)?.get(field)?;
+                            self.field_types.get(field).copied()
+                        })
+                        .or_else(|| {
+                            let member = self.inherited(ty, |ty| {
+                                self.type_methods.get(&ty)?.get(field).copied()
+                            })?;
+                            match self.entries[member].kind {
+                                DefKind::Type => Some(self.resolve_alias(member)),
+                                _ if getter_properties => self.return_types.get(&member).copied(),
+                                _ => None,
+                            }
+                        })
+                        .or_else(|| {
+                            (language == Language::Kotlin)
+                                .then(|| self.extension_for(place, Extended::Type(ty), field))
+                                .flatten()
+                                .and_then(|ext| self.return_types.get(&ext).copied())
+                        })?;
+                    Found::Type(next)
+                }
+                Found::Module(node) => {
+                    let entry = self.module_member(node, field)?;
+                    let found = &self.entries[entry];
+                    match found.kind {
+                        DefKind::Type => Found::Type(entry),
+                        DefKind::Package | DefKind::Module => Found::Module(found.module?),
+                        _ => return None,
+                    }
+                }
+            };
+        }
+        Some(current)
+    }
+
+    /// Where a Java or Kotlin chain of fields on a name starts when the
+    /// name is a package's, as `p.a.Queue.LIMIT`: the type or package the
+    /// longest start of the chain names, and the fields after it. The
+    /// longest start, not the name alone, picks among the builds that
+    /// hold its first packages. A name the code can see as anything else
+    /// hides the package, as Java's obscuring rule has it, even when what
+    /// it names has no such field.
+    fn qualified_start<'f>(
+        &self,
+        place: Place,
+        env: &Env,
+        language: Language,
+        base: &Recv,
+        fields: &'f [String],
+    ) -> Option<(Found, &'f [String])> {
+        let Recv::Path(start) = base else {
+            return None;
+        };
+        let first = start.first()?;
+        if matches!(first.as_str(), "this" | "self" | "Self" | "super")
+            || env.contains_key(first)
+            || self.sees(place, first)
+            || self.implicit_self_member(language, env, first).is_some()
+        {
+            return None;
+        }
+        let path: Vec<String> = start.iter().chain(fields).cloned().collect();
+        (start.len()..=path.len()).rev().find_map(|end| {
+            let entry = self.resolve_qualified(place, &path[..end])?;
+            let found = match self.entries[entry].kind {
+                DefKind::Type => Found::Type(self.resolve_alias(entry)),
+                DefKind::Package | DefKind::Module => Found::Module(self.entries[entry].module?),
+                _ => return None,
+            };
+            Some((found, &fields[end - start.len()..]))
+        })
+    }
+
+    /// The unqualified member of `self` (Swift) or `this` (Java/Kotlin) a
+    /// name is, following supertypes, whether or not its type is known.
+    fn implicit_self_member(&self, language: Language, env: &Env, name: &str) -> Option<usize> {
+        let self_ty = match language {
+            Language::Swift => *env.get("self")?,
+            Language::Java | Language::Kotlin => *env.get("this")?,
+            _ => return None,
+        };
+        self.inherited(self_ty, |ty| {
+            self.type_fields
+                .get(&ty)
+                .and_then(|fields| fields.get(name))
+                .or_else(|| self.type_methods.get(&ty)?.get(name))
+                .copied()
+        })
     }
 
     /// The workspace type of an unqualified member of `self` (Swift) or `this`
@@ -922,3 +1241,34 @@ const TRANSPARENT_METHODS: &[&str] = &[
     "values_mut",
     "write",
 ];
+
+/// The last name of a type outside the workspace, a `Companion` passed over:
+/// a companion's members are its class's.
+fn outside_name(ty: &super::types::Written) -> Option<&str> {
+    let mut names = ty.path.iter().rev();
+    match names.next() {
+        Some(last) if last == "Companion" => names.next(),
+        last => last,
+    }
+    .map(String::as_str)
+}
+
+/// The extensions of one scope level a module sees: all of its own, only
+/// the exported ones of another module.
+fn visible<'e>(
+    &(candidates, exported_only): &(&'e [Extension], bool),
+) -> impl Iterator<Item = &'e Extension> {
+    candidates
+        .iter()
+        .filter(move |ext| !exported_only || ext.exported)
+}
+
+/// The first of `candidates` when they all extend one type. Overloads of an
+/// extension of one type differ only in what they take, which binding does
+/// not tell apart; extensions of different types are a guess.
+fn one_receiver<'e>(mut candidates: impl Iterator<Item = &'e Extension>) -> Option<usize> {
+    let first = candidates.next()?;
+    candidates
+        .all(|ext| ext.receiver == first.receiver && ext.extended == first.extended)
+        .then_some(first.entry)
+}

@@ -48,6 +48,11 @@ fn is_name(kind: &str) -> bool {
     )
 }
 
+/// A parameter pattern that names the type it takes apart.
+fn destructures(kind: &str) -> bool {
+    kind == "struct_pattern"
+}
+
 #[derive(Default)]
 struct Found {
     names: HashSet<String>,
@@ -58,14 +63,19 @@ impl Lowerer<'_> {
     /// The names `holder`'s parameters and patterns bind, and its bindings.
     pub(super) fn scan_locals(&mut self, holder: Node<'_>) -> (HashSet<String>, Vec<Binding>) {
         let mut found = Found::default();
+        let mut parameter_patterns = Vec::new();
         if let Some(parameters) = holder.child_by_field_name("parameters") {
             let mut cursor = parameters.walk();
             for parameter in parameters.named_children(&mut cursor) {
                 if parameter.kind() != "parameter" {
                     continue;
                 }
-                let name = parameter
-                    .child_by_field_name("pattern")
+                let pattern = parameter.child_by_field_name("pattern");
+                if let Some(pattern) = pattern.filter(|pattern| destructures(pattern.kind())) {
+                    parameter_patterns.push(pattern);
+                    continue;
+                }
+                let name = pattern
                     .map(|pattern| self.pattern_name(pattern))
                     .unwrap_or_default();
                 if name != "self" {
@@ -74,6 +84,9 @@ impl Lowerer<'_> {
             }
         }
         let dry = std::mem::replace(&mut self.dry, true);
+        for pattern in parameter_patterns {
+            self.bind(pattern, None, None, &mut found);
+        }
         self.scan(holder, true, &mut found);
         self.dry = dry;
         (found.names, found.bindings)
@@ -109,7 +122,11 @@ impl Lowerer<'_> {
                     for child in children {
                         if matches!(
                             child.kind(),
-                            "tuple_struct_pattern" | "or_pattern" | "mut_pattern" | "ref_pattern"
+                            "tuple_struct_pattern"
+                                | "struct_pattern"
+                                | "or_pattern"
+                                | "mut_pattern"
+                                | "ref_pattern"
                         ) {
                             self.bind(child, None, value, found);
                         }
@@ -206,6 +223,10 @@ impl Lowerer<'_> {
                 for (index, part) in parts.into_iter().enumerate() {
                     let names = self.pattern_names(part);
                     found.names.extend(names.iter().cloned());
+                    if part.kind() == "struct_pattern" {
+                        self.bind(part, None, None, found);
+                        continue;
+                    }
                     let [name] = names.as_slice() else { continue };
                     if !is_name(part.kind()) {
                         continue;
@@ -226,6 +247,52 @@ impl Lowerer<'_> {
                             declared: None,
                             init,
                         });
+                    }
+                }
+            }
+            "struct_pattern" => {
+                let Some(type_node) = pattern.child_by_field_name("type") else {
+                    return;
+                };
+                let path = self.expr_path(type_node);
+                let mut cursor = pattern.walk();
+                let fields: Vec<Node<'_>> = pattern
+                    .named_children(&mut cursor)
+                    .filter(|child| child.kind() == "field_pattern")
+                    .collect();
+                for field in fields {
+                    let Some(member) = field.child_by_field_name("name") else {
+                        continue;
+                    };
+                    let member = self.text(member).to_owned();
+                    let Some(taken) = field.child_by_field_name("pattern") else {
+                        found.names.insert(member.clone());
+                        if !path.is_empty() {
+                            found.bindings.push(Binding {
+                                name: member.clone(),
+                                declared: None,
+                                init: Some(Init::Field {
+                                    path: path.clone(),
+                                    name: member,
+                                }),
+                            });
+                        }
+                        continue;
+                    };
+                    let names = self.pattern_names(taken);
+                    match names.as_slice() {
+                        [name] if is_name(taken.kind()) && !path.is_empty() => {
+                            found.names.insert(name.clone());
+                            found.bindings.push(Binding {
+                                name: name.clone(),
+                                declared: None,
+                                init: Some(Init::Field {
+                                    path: path.clone(),
+                                    name: member,
+                                }),
+                            });
+                        }
+                        _ => self.bind(taken, None, None, found),
                     }
                 }
             }

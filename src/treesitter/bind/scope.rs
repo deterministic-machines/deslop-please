@@ -435,15 +435,22 @@ impl Binder {
     /// What `name` is imported as at `place`: by an import of its own file,
     /// or else of its module, a name imported alone before a star import's.
     pub(super) fn imported(&self, place: Place, name: &str) -> Option<usize> {
-        let file = &self.files[place.file].imports;
-        file.named
+        self.imported_alone(place, name)
+            .or_else(|| self.files[place.file].imports.starred.get(name).copied())
+    }
+
+    /// What `name` is imported as alone at `place`: by an import of its own
+    /// file, or else of its module.
+    pub(super) fn imported_alone(&self, place: Place, name: &str) -> Option<usize> {
+        self.files[place.file]
+            .imports
+            .named
             .get(name)
             .or_else(|| {
                 self.module_imports
                     .get(&place.module)
                     .and_then(|imports| imports.get(name))
             })
-            .or_else(|| file.starred.get(name))
             .copied()
     }
 
@@ -520,8 +527,21 @@ impl Binder {
     }
 
     /// The def a path written at `place` names. A path that ends at a
-    /// module names the module.
+    /// module names the module. A Java or Kotlin path whose first name code
+    /// at `place` does not see may start with a package, written instead of
+    /// an import; a type or an import of that name hides the package, and a
+    /// name alone is no package.
     pub(super) fn resolve_path(&self, place: Place, segments: &[String]) -> Option<usize> {
+        self.resolve_scoped(place, segments).or_else(|| {
+            let first = segments.first()?;
+            (segments.len() > 1 && !self.sees(place, first))
+                .then(|| self.resolve_qualified(place, segments))
+                .flatten()
+        })
+    }
+
+    /// The def a path names whose first segment is in scope at `place`.
+    fn resolve_scoped(&self, place: Place, segments: &[String]) -> Option<usize> {
         let (first, rest) = segments.split_first()?;
         let mut target = self.lookup_name(place, first)?;
         let mut entry = match target {
@@ -580,6 +600,57 @@ impl Binder {
         }
     }
 
+    /// The def a Java or Kotlin path written with its package names, as
+    /// `p.a.Queue.LIMIT` does: the longest start of the path that is a
+    /// package of a Java or Kotlin build, what that package declares next,
+    /// and that def's members. A path of package names alone names the
+    /// package. Of the builds that hold the package and declare the next
+    /// segment, the build of `place` wins, else the only other one, as an
+    /// import chooses; of several other builds none wins, and the path
+    /// names nothing.
+    pub(super) fn resolve_qualified(&self, place: Place, segments: &[String]) -> Option<usize> {
+        let module = place.module;
+        if !matches!(
+            self.tree.node(module).language,
+            Some(Language::Java | Language::Kotlin)
+        ) {
+            return None;
+        }
+        let own = self.package_root(module);
+        let builds = self.package_names.values().copied().filter(|&build| {
+            matches!(
+                self.tree.node(build).language,
+                Some(Language::Java | Language::Kotlin)
+            )
+        });
+        for split in (1..=segments.len()).rev() {
+            let (package, rest) = segments.split_at(split);
+            let found: Vec<(NodeId, usize)> = builds
+                .clone()
+                .filter_map(|build| {
+                    let package = package.iter().try_fold(build, |module, segment| {
+                        self.tree.find_child_by_name(module, segment)
+                    })?;
+                    let entry = match rest.first() {
+                        Some(name) => *self.module_decls.get(&package)?.get(name)?,
+                        None => *self.module_entries.get(&package)?,
+                    };
+                    Some((build, entry))
+                })
+                .collect();
+            let entry = match (found.iter().find(|&&(build, _)| build == own), &found[..]) {
+                (Some(&(_, entry)), _) | (None, &[(_, entry)]) => entry,
+                (None, []) => continue,
+                (None, _) => return None,
+            };
+            return rest
+                .iter()
+                .skip(1)
+                .try_fold(entry, |entry, member| self.member_any(entry, member));
+        }
+        None
+    }
+
     /// A single name as code at `place` sees it: what its file imports
     /// alone, which is nothing of the workspace when the import names
     /// something outside it, what its module declares, imports, holds and
@@ -624,6 +695,23 @@ impl Binder {
         self.package_names
             .get(name)
             .map(|&node| Target::Module(node))
+    }
+
+    /// Whether code at `place` sees `name` as something other than a
+    /// package of the workspace: what its file imports alone, found in the
+    /// workspace or not, what its module declares, imports, holds and
+    /// globs, or what its file's star imports bring in.
+    pub(super) fn sees(&self, place: Place, name: &str) -> bool {
+        let file = &self.files[place.file].imports;
+        file.alone.contains(name)
+            || file.named.contains_key(name)
+            || self.lookup_direct(place.module, name).is_some()
+            || file.starred.contains_key(name)
+            || file.globs.iter().any(|glob| {
+                self.module_exports
+                    .get(glob)
+                    .is_some_and(|e| e.contains_key(name))
+            })
     }
 
     /// A name in one module only, not in those around it.

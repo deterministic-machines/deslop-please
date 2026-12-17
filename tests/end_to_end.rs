@@ -902,6 +902,22 @@ fn a_target_features_or_rustflags_bring_in_the_code_behind_their_cfg() {
 }
 
 #[test]
+fn a_field_named_in_a_destructuring_pattern_leaks_like_a_field_that_is_read() {
+    let workspace = workspace("destructured_fields", None, "destructured-fields");
+    assert_eq!(
+        keys(&workspace),
+        [
+            "field-leak fx::q::Q::count",
+            "field-leak fx::q::Q::flag",
+            "field-leak fx::q::Q::inner",
+            "field-leak fx::q::Q::items",
+            "field-leak fx::q::Q::log",
+            "field-leak fx::q::Q::tag",
+        ]
+    );
+}
+
+#[test]
 fn a_field_reached_through_a_slice_or_an_array_leaks_like_one_reached_through_the_element() {
     let workspace = workspace("slice_receivers", None, "slice-receivers");
     assert_eq!(
@@ -1091,6 +1107,60 @@ fn typescript_array_mutation_untyped_getters_and_default_class_leaks_are_caught(
 }
 
 #[test]
+fn a_supertype_or_a_thrown_type_is_a_use_of_its_module() {
+    // `Alpha` calls `Beta()`; each `Beta` names its module only in its header.
+    let cycle = "module-cycle demo.com.example.a,demo.com.example.b";
+    let a = "src/main/java/com/example/a";
+    let java = "src/main/java/com/example/b/Beta.java";
+    let header = "package com.example.b;\n\nimport com.example.a.*;\n\n";
+    let variants = [
+        (
+            "extends",
+            java,
+            format!("{header}public class Beta extends Alpha {{}}\n"),
+        ),
+        (
+            "implements",
+            java,
+            format!(
+                "{header}public class Beta implements Api {{\n    public void call() {{}}\n}}\n"
+            ),
+        ),
+        (
+            "throws",
+            java,
+            format!("{header}public class Beta {{\n    void check() throws Fault {{}}\n}}\n"),
+        ),
+        (
+            "kotlin",
+            "src/main/kotlin/com/example/b/Beta.kt",
+            "package com.example.b\n\nimport com.example.a.Api\n\n\
+             class Beta : Api {\n    override fun call() {}\n}\n"
+                .to_owned(),
+        ),
+    ];
+    for (name, path, source) in variants {
+        let workspace = workspace("jvm", None, &format!("jvm_supertype_{name}"));
+        std::fs::remove_file(workspace.join(java)).unwrap();
+        std::fs::create_dir_all(workspace.join(a)).unwrap();
+        std::fs::write(
+            workspace.join(a).join("Api.java"),
+            "package com.example.a;\n\npublic interface Api {\n    void call();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join(a).join("Fault.java"),
+            "package com.example.a;\n\npublic class Fault extends Exception {}\n",
+        )
+        .unwrap();
+        let file = workspace.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, source).unwrap();
+        assert!(keys(&workspace).iter().any(|key| key == cycle), "{name}");
+    }
+}
+
+#[test]
 fn a_go_workspace_reports_a_field_leak_and_a_tangle_and_skips_test_files() {
     let workspace = workspace("go", None, "go");
     let result = run(&workspace, &[]);
@@ -1269,6 +1339,60 @@ fn an_expression_nested_thousands_deep_is_read_to_its_end() {
     let result = run(&workspace, &[]);
     assert_eq!(result.code, Some(1), "{}", result.stderr);
     assert!(result.stdout.contains("error[module-cycle]"));
+}
+
+#[test]
+fn a_byte_order_mark_before_the_package_keeps_a_file_in_its_package() {
+    // Editors on Windows start a UTF-8 file with U+FEFF.
+    let workspace = workspace("jvm", None, "jvm_bom");
+    start_with_byte_order_mark(
+        &workspace,
+        &[
+            "settings.gradle.kts",
+            "src/main/kotlin/com/example/a/Alpha.kt",
+            "src/main/java/com/example/b/Beta.java",
+        ],
+    );
+    let keys = keys(&workspace);
+    assert!(
+        keys.iter()
+            .any(|key| key == "module-cycle demo.com.example.a,demo.com.example.b"),
+        "{keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|key| key == "tangle demo.com.example.a.Alpha,demo.com.example.b.Beta"),
+        "{keys:?}"
+    );
+}
+
+#[test]
+fn a_byte_order_mark_before_a_manifest_changes_no_finding() {
+    for (fixture, files) in [
+        ("go", &["go.mod"][..]),
+        ("typescript", &["package.json"][..]),
+        ("mixed", &["go.mod", "package.json", "web/package.json"][..]),
+    ] {
+        let plain = keys(&workspace(
+            fixture,
+            None,
+            &format!("manifest_{fixture}_plain"),
+        ));
+        assert!(!plain.is_empty(), "{fixture}");
+        let marked = workspace(fixture, None, &format!("manifest_{fixture}_bom"));
+        start_with_byte_order_mark(&marked, files);
+        assert_eq!(keys(&marked), plain, "{fixture}");
+    }
+}
+
+/// Start each of `files` in `workspace` with U+FEFF, as editors on Windows
+/// start a UTF-8 file.
+fn start_with_byte_order_mark(workspace: &Path, files: &[&str]) {
+    for file in files {
+        let path = workspace.join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("\u{feff}{text}")).unwrap();
+    }
 }
 
 #[test]

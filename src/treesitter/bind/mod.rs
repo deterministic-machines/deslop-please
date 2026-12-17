@@ -13,6 +13,7 @@
 
 mod emit;
 mod env;
+mod overload;
 mod scope;
 mod types;
 
@@ -44,9 +45,13 @@ pub fn bind(
     binder.resolve_imports(&files, frontends);
     binder.bind_types(&files);
     binder.bind_jvm(&files);
+    binder.add_overloads(&files);
     binder.name_symbols(&files);
     for (index, file) in files.iter_mut().enumerate() {
         binder.bind_file(index, file);
+    }
+    for (file, at, ty) in binder.returned_field_types(&files) {
+        files[file].decls[at].def.ty = ty;
     }
     binder.emit(files)
 }
@@ -150,15 +155,21 @@ struct Binder {
     return_types: HashMap<usize, usize>,
     /// What each element of the tuple a function returns is.
     return_tuple_types: HashMap<usize, Vec<Option<usize>>>,
-    /// Kotlin's extensions: each extension function/property mapped to the
-    /// workspace type it extends.
-    extensions: HashMap<usize, usize>,
     /// Kotlin extensions declared in each module, indexed by their short name
     /// so overloaded extensions for different receiver types stay distinct.
     module_extensions: HashMap<NodeId, HashMap<String, Vec<env::Extension>>>,
     /// The workspace types a Java or Kotlin type extends and implements,
     /// whose members it has too.
     supertypes: HashMap<usize, Vec<usize>>,
+    /// The last names of the types outside the workspace a Kotlin type
+    /// extends and implements, whose extensions it may call.
+    outside_supertypes: HashMap<usize, Vec<String>>,
+    /// The name of every member of a workspace type, once Kotlin
+    /// extensions are known.
+    member_names: HashSet<String>,
+    /// The overloads of each Java and Kotlin function that has any, in the
+    /// order they are written.
+    overloads: HashMap<usize, Vec<overload::Overload>>,
     /// Imports of members of classes, until types know their members.
     member_imports: Vec<scope::MemberImport>,
     package_names: HashMap<String, NodeId>,
@@ -193,9 +204,11 @@ impl Binder {
             self_types: HashMap::new(),
             return_types: HashMap::new(),
             return_tuple_types: HashMap::new(),
-            extensions: HashMap::new(),
             module_extensions: HashMap::new(),
             supertypes: HashMap::new(),
+            outside_supertypes: HashMap::new(),
+            member_names: HashSet::new(),
+            overloads: HashMap::new(),
             member_imports: Vec::new(),
             symbols: HashSet::new(),
         }
@@ -296,14 +309,29 @@ impl Binder {
         }
     }
 
-    /// A module all of whose files are test code is test code.
+    /// A module all of whose files are test code is test code, unless main
+    /// code is beneath it: everything beneath a test module is test code, and
+    /// a Go, Java or Kotlin package, or a directory, holds its own files only.
+    /// A Rust module beneath test code needs no mark from here: its frontend
+    /// already gives its files the test code they are declared in.
     fn mark_test_only_modules(&mut self) {
         let mut modules: HashMap<NodeId, bool> = HashMap::new();
+        let mut main_beneath: HashSet<NodeId> = HashSet::new();
         for context in &self.files {
             *modules.entry(context.module).or_insert(true) &= context.test;
+            if !context.test {
+                for ancestor in self.tree.ancestors(context.module).skip(1) {
+                    if !main_beneath.insert(ancestor) {
+                        break;
+                    }
+                }
+            }
         }
         for (module, all_test) in modules {
-            if all_test && self.tree.node(module).kind == NodeKind::Module {
+            if all_test
+                && self.tree.node(module).kind == NodeKind::Module
+                && !main_beneath.contains(&module)
+            {
                 self.tree.node_mut(module).test = true;
             }
         }

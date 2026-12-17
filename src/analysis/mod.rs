@@ -74,6 +74,8 @@ pub struct Item {
     pub trait_impl: bool,
     /// A function whose first parameter is a receiver.
     pub takes_self: bool,
+    /// A function that makes a new value of the type it is written for.
+    pub constructor: bool,
     /// A field of a marker type, `PhantomData` or `PhantomPinned`, which
     /// holds nothing.
     pub holds_nothing: bool,

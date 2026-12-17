@@ -46,10 +46,7 @@ pub fn ir(
                 .files
                 .par_iter()
                 .map(|file| {
-                    // A file that is not valid UTF-8 is read lossily, not dropped
-                    // as empty: a decode error must not cost it its diagnostics.
-                    let bytes = std::fs::read(&file.abs_path).unwrap_or_default();
-                    let source = String::from_utf8_lossy(&bytes);
+                    let source = lang::read_source(&file.abs_path);
                     frontend_of(frontends, file.language).lower_file(file, &source, configuration)
                 })
                 .collect()
@@ -207,7 +204,7 @@ fn declares_cargo_workspace(manifest: &Path) -> bool {
 
 /// Whether `manifest` is a `package.json` declaring `"workspaces"`.
 fn declares_js_workspace(manifest: &Path) -> bool {
-    std::fs::read_to_string(manifest).is_ok_and(|text| {
+    lang::read_text(manifest).is_ok_and(|text| {
         serde_json::from_str::<serde_json::Value>(&text)
             .is_ok_and(|value| value.get("workspaces").is_some())
     })

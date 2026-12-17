@@ -317,4 +317,62 @@ export function run(queue: Queue, item: Item): void {
             "the call resolves to Queue::push"
         );
     }
+
+    #[test]
+    fn a_constructor_is_no_method_that_makes_a_class_guard_its_fields() {
+        let temp = TempWorkspace::new("constructor-guard");
+        let root = temp.path();
+        write(root, "package.json", r#"{"name":"app"}"#);
+        write(
+            root,
+            "src/event.ts",
+            r#"
+export class Event {
+  private tags: string[];
+  private name: string;
+  constructor(name: string) {
+    this.name = name.toLowerCase();
+    this.tags = [];
+  }
+  getTags(): string[] { return this.tags; }
+  getName(): string { return this.name; }
+}
+
+export class Batch {
+  private tags: string[] = [];
+  constructor(private limit: number) {}
+  getTags(): string[] { return this.tags; }
+  full(): boolean { return this.tags.length >= this.limit; }
+}
+"#,
+        );
+        write(
+            root,
+            "src/caller.ts",
+            r#"
+import { Batch, Event } from "./event";
+
+export function touch(event: Event, batch: Batch): void {
+  event.getTags().push("a");
+  batch.getTags().push("b");
+}
+"#,
+        );
+        let program = program_of(root, &TypeScriptFrontend::new(), &Configuration::default());
+        let leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        // A constructor and getters are no method that works on the fields.
+        assert!(
+            !leaks.iter().any(|key| key.contains("Event")),
+            "a class with only a constructor and getters guards nothing: {leaks:?}"
+        );
+        // A method of its own that uses them is.
+        assert!(
+            leaks.iter().any(|key| key.ends_with("Batch::tags")),
+            "a class with a working method guards its fields: {leaks:?}"
+        );
+    }
 }
