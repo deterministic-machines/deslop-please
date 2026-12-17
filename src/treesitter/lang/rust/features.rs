@@ -6,13 +6,13 @@
 //! workspace, and [`requested_for`] reads it back for one package.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use toml::Value;
 
-use super::cfg;
+use super::cfg::{self, CfgContext};
 use crate::configuration::Configuration;
 
 static REQUESTED: Mutex<BTreeMap<PathBuf, BTreeSet<String>>> = Mutex::new(BTreeMap::new());
@@ -22,18 +22,20 @@ const DEPENDENCY_TABLES: [&str; 3] = ["dependencies", "build-dependencies", "dev
 struct Member<'a> {
     directory: PathBuf,
     manifest: &'a Value,
-    name: Option<&'a str>,
 }
 
 struct Spec<'a> {
     path: Option<&'a str>,
     package: Option<&'a str>,
+    git: Option<&'a str>,
+    registry: Option<&'a str>,
     optional: bool,
     features: Vec<&'a str>,
 }
 
 /// The directories of the packages that `manifest` reaches by `path`,
-/// whether it writes the path itself or inherits it from the workspace.
+/// whether it writes the path itself or inherits it from the workspace, in
+/// any of its dependency tables.
 pub(crate) fn path_dependencies(
     root: &Path,
     root_manifest: &Value,
@@ -44,7 +46,9 @@ pub(crate) fn path_dependencies(
         .get("workspace")
         .and_then(|workspace| workspace.get("dependencies"))
         .and_then(Value::as_table);
-    dependency_entries(manifest)
+    // Cargo makes a member of a path dependency for any target, not only
+    // the checked one.
+    dependency_entries(manifest, &|_| true)
         .into_iter()
         .filter_map(|(dependency, entry)| {
             let (base, spec) = resolve_spec(root, directory, shared, dependency, entry);
@@ -75,10 +79,6 @@ pub(crate) fn unify(
         .map(|(directory, manifest)| Member {
             directory: directory.clone(),
             manifest,
-            name: manifest
-                .get("package")
-                .and_then(|package| package.get("name"))
-                .and_then(Value::as_str),
         })
         .collect();
     let by_directory: BTreeMap<PathBuf, usize> = members
@@ -86,36 +86,50 @@ pub(crate) fn unify(
         .enumerate()
         .map(|(index, member)| (key(&member.directory), index))
         .collect();
-    let by_name: BTreeMap<&str, usize> = members
-        .iter()
-        .enumerate()
-        .filter_map(|(index, member)| Some((member.name?, index)))
-        .collect();
     let shared = root_manifest
         .get("workspace")
         .and_then(|workspace| workspace.get("dependencies"))
         .and_then(Value::as_table);
+    let patches = root_manifest.get("patch").and_then(Value::as_table);
+    let context = CfgContext::new(configuration, BTreeSet::new());
+    let per_target = resolves_per_target(root_manifest);
+    let selected = |key: &str| !per_target || context.selects_target(configuration, key);
 
+    // Which member each dependency entry names is fixed, so it is resolved
+    // once, and a member is looked at again only when its requests grow: a
+    // chain of several hundred members then costs one pass, not one per link.
+    let edges: Vec<Vec<(&str, Spec, usize)>> = members
+        .iter()
+        .map(|member| {
+            dependency_entries(member.manifest, &selected)
+                .into_iter()
+                .filter_map(|(dependency, entry)| {
+                    let (base, spec) =
+                        resolve_spec(root, &member.directory, shared, dependency, entry);
+                    let directory = match spec.path {
+                        Some(path) => base.join(path),
+                        None => root.join(patched_path(patches, dependency, &spec)?),
+                    };
+                    let target = *by_directory.get(&key(&directory))?;
+                    Some((dependency, spec, target))
+                })
+                .collect()
+        })
+        .collect();
     let mut requested = vec![BTreeSet::<String>::new(); members.len()];
-    loop {
-        let mut changed = false;
-        for (index, member) in members.iter().enumerate() {
-            let enabled =
-                cfg::enabled_features_with(member.manifest, configuration, &requested[index]);
-            for (dependency, entry) in dependency_entries(member.manifest) {
-                let (base, spec) = resolve_spec(root, &member.directory, shared, dependency, entry);
-                let target = match spec.path {
-                    Some(path) => by_directory.get(&key(&base.join(path))),
-                    None => by_name.get(spec.package.unwrap_or(dependency)),
-                };
-                let Some(&target) = target else { continue };
-                for feature in requests(member.manifest, &enabled, dependency, &spec) {
-                    changed |= requested[target].insert(feature);
+    let mut queued = vec![true; members.len()];
+    let mut queue: VecDeque<usize> = (0..members.len()).collect();
+    while let Some(index) = queue.pop_front() {
+        queued[index] = false;
+        let manifest = members[index].manifest;
+        let enabled = cfg::enabled_features_with(manifest, configuration, &requested[index]);
+        for (dependency, spec, target) in &edges[index] {
+            for feature in requests(manifest, &enabled, dependency, spec) {
+                if requested[*target].insert(feature) && !queued[*target] {
+                    queued[*target] = true;
+                    queue.push_back(*target);
                 }
             }
-        }
-        if !changed {
-            break;
         }
     }
     if let Ok(mut store) = REQUESTED.lock() {
@@ -125,13 +139,71 @@ pub(crate) fn unify(
     }
 }
 
-fn dependency_entries(manifest: &Value) -> Vec<(&str, &Value)> {
+/// Whether Cargo's feature resolver 2 or later builds the workspace: it
+/// leaves out what a dependency for another target asks for, which
+/// resolver 1 unifies regardless. Resolver 2 is the default from edition
+/// 2021 on, but a virtual workspace has no edition and defaults to 1.
+fn resolves_per_target(root_manifest: &Value) -> bool {
+    let package = root_manifest.get("package");
+    let resolver = root_manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("resolver"))
+        .or_else(|| package?.get("resolver"))
+        .and_then(Value::as_str);
+    if let Some(resolver) = resolver {
+        return resolver != "1";
+    }
+    let edition = package.and_then(|package| package.get("edition"));
+    let edition = match edition {
+        Some(edition) if edition.get("workspace").is_some() => root_manifest
+            .get("workspace")
+            .and_then(|workspace| workspace.get("package"))
+            .and_then(|package| package.get("edition")),
+        other => other,
+    };
+    edition
+        .and_then(Value::as_str)
+        .and_then(|edition| edition.parse::<u32>().ok())
+        .is_some_and(|edition| edition >= 2021)
+}
+
+/// The path, relative to the workspace root, that a `[patch]` of the root
+/// manifest puts in place of a dependency without a `path` of its own. Such
+/// a dependency is a different package from a member of the same name
+/// unless a patch for its source says otherwise. A patch whose version does
+/// not fit the requirement goes unused in Cargo, which is not checked here.
+fn patched_path<'a>(
+    patches: Option<&'a toml::Table>,
+    dependency: &str,
+    spec: &Spec,
+) -> Option<&'a str> {
+    let source = spec.git.or(spec.registry).unwrap_or("crates-io");
+    let name = spec.package.unwrap_or(dependency);
+    patches?
+        .get(source)?
+        .as_table()?
+        .iter()
+        .find(|(key, patch)| patch.get("package").and_then(Value::as_str).unwrap_or(key) == name)?
+        .1
+        .get("path")?
+        .as_str()
+}
+
+/// The entries of every dependency table of `manifest`, and of every
+/// `[target.<key>]` table whose key `selected` accepts.
+fn dependency_entries<'a>(
+    manifest: &'a Value,
+    selected: &dyn Fn(&str) -> bool,
+) -> Vec<(&'a str, &'a Value)> {
     let mut tables: Vec<&Value> = Vec::new();
     for name in DEPENDENCY_TABLES {
         tables.extend(manifest.get(name));
     }
     if let Some(targets) = manifest.get("target").and_then(Value::as_table) {
-        for target in targets.values() {
+        for (key, target) in targets {
+            if !selected(key) {
+                continue;
+            }
             for name in DEPENDENCY_TABLES {
                 tables.extend(target.get(name));
             }
@@ -154,9 +226,12 @@ fn resolve_spec<'a>(
     dependency: &str,
     entry: &'a Value,
 ) -> (&'a Path, Spec<'a>) {
+    let field = |entry: &'a Value, name: &str| entry.get(name).and_then(Value::as_str);
     let own = Spec {
-        path: entry.get("path").and_then(Value::as_str),
-        package: entry.get("package").and_then(Value::as_str),
+        path: field(entry, "path"),
+        package: field(entry, "package"),
+        git: field(entry, "git"),
+        registry: field(entry, "registry"),
         optional: entry
             .get("optional")
             .and_then(Value::as_bool)
@@ -175,8 +250,10 @@ fn resolve_spec<'a>(
     (
         root,
         Spec {
-            path: base.get("path").and_then(Value::as_str),
-            package: base.get("package").and_then(Value::as_str),
+            path: field(base, "path"),
+            package: field(base, "package"),
+            git: field(base, "git"),
+            registry: field(base, "registry"),
             optional: own.optional,
             features,
         },
@@ -206,8 +283,18 @@ fn requests(
     let enabling = format!("dep:{dependency}");
     let plain = format!("{dependency}/");
     let weak = format!("{dependency}?/");
+    // An optional dependency has a feature of its own name unless some
+    // feature names it as `dep:<name>`; then a feature of that name, if
+    // any, is an ordinary one that does not turn the dependency on.
+    let implicit = !table.is_some_and(|table| {
+        table
+            .values()
+            .filter_map(Value::as_array)
+            .flatten()
+            .any(|entry| entry.as_str() == Some(enabling.as_str()))
+    });
     let mut out = Vec::new();
-    let mut active = !spec.optional || enabled.contains(dependency);
+    let mut active = !spec.optional || implicit && enabled.contains(dependency);
     let mut weak_features = Vec::new();
     for entry in entries {
         if entry == enabling {
@@ -290,6 +377,60 @@ pub(crate) fn nearest_manifest(file: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn manifest(text: &str) -> Value {
+        toml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn a_feature_requested_down_a_long_chain_listed_backwards_reaches_its_end() {
+        let root = std::env::temp_dir().join(format!("deslop-rust-chain-{}", std::process::id()));
+        let length = 400;
+        let members: Vec<(PathBuf, Value)> = (0..length)
+            .rev()
+            .map(|index| {
+                let next = index + 1;
+                let text = if next < length {
+                    format!(
+                        "[package]\nname = \"c{index}\"\n[features]\nf = [\"c{next}/f\"]\n\
+                         [dependencies]\nc{next} = {{ path = \"../c{next}\" }}\n"
+                    )
+                } else {
+                    format!("[package]\nname = \"c{index}\"\n[features]\nf = []\n")
+                };
+                (root.join(format!("c{index}")), manifest(&text))
+            })
+            .collect();
+        let mut configuration = Configuration::default();
+        configuration.features("f");
+        unify(&root, &manifest("[workspace]\n"), &members, &configuration);
+        let last = root.join(format!("c{}", length - 1));
+        assert_eq!(requested_for(&last).into_iter().collect::<Vec<_>>(), ["f"]);
+    }
+
+    #[test]
+    fn manifests_of_the_wrong_shape_request_nothing_and_do_not_panic() {
+        let root = std::env::temp_dir().join(format!("deslop-rust-odd-{}", std::process::id()));
+        let odd = [
+            "dependencies = 3\ntarget = \"x\"\nfeatures = []\n",
+            "[dependencies]\nb = 5\nc = { path = 7, features = \"gate\", optional = \"yes\" }\n",
+            "[target.\"cfg(\"]\ndependencies = { b = { path = \"../b\", features = [1, \"x\"] } }\n",
+            "[dependencies]\nb = { workspace = true }\nd = { workspace = \"yes\" }\n\
+             [features]\ndefault = 4\nx = [\"b?/\", \"/\", \"dep:\"]\n",
+            "[dependencies]\nb = { path = \"../../../../../../../../b\" }\n",
+        ];
+        let members: Vec<(PathBuf, Value)> = odd
+            .iter()
+            .enumerate()
+            .map(|(index, text)| (root.join(format!("m{index}")), manifest(text)))
+            .chain([(root.join("b"), manifest("[package]\nname = \"b\"\n"))])
+            .collect();
+        let root_manifest = manifest(
+            "[workspace]\nresolver = 2\ndependencies = { b = 3 }\npatch = { crates-io = 1 }\n",
+        );
+        unify(&root, &root_manifest, &members, &Configuration::default());
+        assert!(requested_for(&root.join("b")).is_subset(&["x".to_owned()].into()));
+    }
 
     #[test]
     fn features_for_a_file_come_from_its_package_manifest() {
