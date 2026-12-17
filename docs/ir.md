@@ -412,7 +412,8 @@ only holds its parts.
   extends and implements.
 - What a type extends and implements, and what a Java method's `throws`
   names, are its bounds. A Kotlin superclass written with a constructor
-  call is named by the call, and its bound asks for nothing.
+  call is named by the call, and its bound asks only for its type
+  arguments.
 - A member written without `this.` is a `field` of `local this`, or of the
   `name` of its class when it is static or the class is one around the
   code's own. A name the class does not declare is resolved by binding

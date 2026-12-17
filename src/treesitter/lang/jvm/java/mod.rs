@@ -718,12 +718,18 @@ class ClockTest {
         );
         write(
             root,
+            "src/main/java/com/example/a/Box.java",
+            "package com.example.a;\npublic class Box<T> {}\n",
+        );
+        write(
+            root,
             "src/main/java/com/example/b/Sub.java",
             r#"
 package com.example.b;
 
 import com.example.a.Api;
 import com.example.a.Base;
+import com.example.a.Box;
 import com.example.a.Fault;
 
 public class Sub extends Base implements Api {
@@ -739,6 +745,8 @@ public class Sub extends Base implements Api {
 }
 
 interface Wide extends Api {}
+
+class Boxed extends Box<Fault> {}
 "#,
         );
         let program = build(root);
@@ -754,5 +762,13 @@ interface Wide extends Api {}
         assert_eq!(references(&program, wide, api), 1, "`extends Api`");
         assert_eq!(references(&program, check, fault), 1, "`throws Fault`");
         assert_eq!(references(&program, anonymous, api), 1, "`new Api() {{}}`");
+        let boxed = item(&program, "Boxed", ItemKind::Type);
+        let boxes = item(&program, "Box", ItemKind::Type);
+        assert_eq!(
+            references(&program, boxed, boxes),
+            1,
+            "`extends Box<Fault>`"
+        );
+        assert_eq!(references(&program, boxed, fault), 1, "`<Fault>`");
     }
 }

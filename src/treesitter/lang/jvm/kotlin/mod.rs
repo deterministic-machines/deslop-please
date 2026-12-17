@@ -559,7 +559,7 @@ class SleepTest {
         write(
             root,
             "src/main/kotlin/k/a/Api.kt",
-            "package k.a\n\ninterface Api {\n    fun call()\n}\n",
+            "package k.a\n\ninterface Api {\n    fun call()\n}\n\nopen class Base<T>(n: Int)\n\nclass Item\n",
         );
         write(
             root,
@@ -568,12 +568,16 @@ class SleepTest {
 package k.b
 
 import k.a.Api
+import k.a.Base
+import k.a.Item
 
 class Sub : Api {
     override fun call() {}
 }
 
 class Delegating : Api by Sub()
+
+class Called : Base<Item>(1)
 
 fun anonymous(): Any = object : Api {
     override fun call() {}
@@ -587,6 +591,11 @@ fun anonymous(): Any = object : Api {
         assert_eq!(references(&program, sub, api), 1, "`: Api`");
         assert_eq!(references(&program, delegating, api), 1, "`: Api by`");
         assert_eq!(references(&program, delegating, sub), 1, "`by Sub()`");
+        let called = item(&program, "Called", ItemKind::Type);
+        let base = item(&program, "Base", ItemKind::Type);
+        let element = item(&program, "Item", ItemKind::Type);
+        assert_eq!(references(&program, called, base), 1, "`Base<Item>(1)`");
+        assert_eq!(references(&program, called, element), 1, "`<Item>`");
         let anonymous = item(&program, "anonymous", ItemKind::Function);
         assert_eq!(references(&program, anonymous, api), 1, "`object : Api`");
     }

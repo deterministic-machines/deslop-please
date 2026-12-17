@@ -345,13 +345,18 @@ impl<'s> Lowerer<'s> {
         for specifier in specifiers {
             for part in children(specifier) {
                 match part.kind() {
-                    // `Base(1)` names `Base` as the call it is.
+                    // `Base<Item>(1)` names `Base` as the call it is, which
+                    // writes no type arguments, so `Item` is still asked here.
                     "constructor_invocation" => {
                         types.extend(
                             children(part)
                                 .into_iter()
                                 .filter(|inner| TYPES.contains(&inner.kind()))
-                                .map(|inner| unasked(self.ty(inner))),
+                                .map(|inner| {
+                                    let mut ty = self.ty(inner);
+                                    ty.symbol = None;
+                                    ty
+                                }),
                         );
                         code.push(part);
                     }
