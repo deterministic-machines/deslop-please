@@ -8,13 +8,14 @@
 
 use crate::ir::{self, DefKind, Type};
 use crate::language::Language;
-use crate::tree::NodeId;
 use crate::treesitter::lowered::Lowered;
 
 use super::Binder;
+use super::scope::Place;
 
 /// A declared type as its language writes it: the path of what it names,
-/// and what that is applied to.
+/// and what that is applied to. A slice or an array is `[]` applied to its
+/// element in every language, a path no declared type can have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Written {
     pub path: Vec<String>,
@@ -71,14 +72,14 @@ const JVM_HOLDERS: [&str; 9] = [
     "Optional", "List", "Set", "Map", "HashMap", "Iterable", "Sequence", "Array", "Result",
 ];
 
-/// A Java or Kotlin type: an array as `Array`, a nullable type or a
+/// A Java or Kotlin type: an array as `[]`, a nullable type or a
 /// wildcard as what it may hold, and a collection of one type as a `List`.
 /// A function type gives lookup no declaration to start from.
 fn jvm_written(ty: &ir::Type) -> Option<Written> {
     let first = || ty.args.first().and_then(jvm_written);
     match ty.name.as_str() {
         "?" | "|" | "&" => first(),
-        "[]" => Some(Written::named(vec!["Array".to_owned()], vec![first()?])),
+        "[]" => Some(Written::named(vec!["[]".to_owned()], vec![first()?])),
         "fn" | "*" | "" => None,
         name if name.contains(['(', ')', '<', '>', '[', ' ']) => None,
         name => {
@@ -101,8 +102,8 @@ fn jvm_written(ty: &ir::Type) -> Option<Written> {
 }
 
 /// A TypeScript type's name for member lookup. Use the first type when
-/// syntax supplies several possibilities and normalize array shorthand to
-/// `Array<T>`. Structural types give lookup no declaration to start from.
+/// syntax supplies several possibilities and write array shorthand as
+/// `[]`. Structural types give lookup no declaration to start from.
 fn typescript_written(ty: &ir::Type) -> Option<Written> {
     let first = || ty.args.first().and_then(typescript_written);
     match ty.name.as_str() {
@@ -113,9 +114,7 @@ fn typescript_written(ty: &ir::Type) -> Option<Written> {
             .first()
             .filter(|arg| !arg.name.contains('.') && arg.args.is_empty())
             .and_then(typescript_written),
-        "[]" if ty.args.len() == 1 => {
-            Some(Written::named(vec!["Array".to_owned()], vec![first()?]))
-        }
+        "[]" if ty.args.len() == 1 => Some(Written::named(vec!["[]".to_owned()], vec![first()?])),
         "[]" => first(),
         "()" | "fn" | "new" | "{}" | "?:" | "infer" | "is" | "asserts" | "<>" | "=>" | "" => None,
         name if name.contains(['`', '{', '(', '<', '[', ' ']) => None,
@@ -150,16 +149,13 @@ fn python_written(ty: &ir::Type) -> Option<Written> {
 }
 
 /// A Swift type, with optionals, `some`/`any` and compositions seen through,
-/// and array/dictionary shorthand normalized to `Array<T>` and `Dictionary<K, V>`.
+/// array shorthand written as `[]` and dictionary shorthand as `Dictionary<K, V>`.
 fn swift_written(ty: &ir::Type) -> Option<Written> {
     let mut args = ty.args.iter();
     let named = |name: &str, args: Vec<Written>| Some(Written::named(vec![name.to_owned()], args));
     match ty.name.as_str() {
         "?" | "some" | "any" | "&" | "Type" => swift_written(args.next()?),
-        "[]" => named(
-            "Array",
-            args.next().and_then(swift_written).into_iter().collect(),
-        ),
+        "[]" => named("[]", vec![swift_written(args.next()?)?]),
         "[:]" => named("Dictionary", args.filter_map(swift_written).collect()),
         "()" => Some(Written::named(
             Vec::new(),
@@ -175,7 +171,7 @@ fn swift_written(ty: &ir::Type) -> Option<Written> {
 }
 
 /// A Go type, with pointers, variadic parameters and constraints seen
-/// through, and slices, arrays, maps and channels named `slice`, `array`,
+/// through, slices and arrays written as `[]`, and maps and channels named
 /// `Map` and `chan`. A function's several results are the first that is not
 /// an `error`.
 fn go_written(ty: &ir::Type) -> Option<Written> {
@@ -183,10 +179,7 @@ fn go_written(ty: &ir::Type) -> Option<Written> {
     let named = |name: &str, args: Vec<Written>| Some(Written::named(vec![name.to_owned()], args));
     match ty.name.as_str() {
         "*" | "..." | "~" | "|" => go_written(args.next()?),
-        "[]" => named(
-            "slice",
-            args.next().and_then(go_written).into_iter().collect(),
-        ),
+        "[]" => named("[]", vec![go_written(args.next()?)?]),
         "map" => named(
             "Map",
             vec![go_written(args.next()?)?, go_written(args.next()?)?],
@@ -199,10 +192,7 @@ fn go_written(ty: &ir::Type) -> Option<Written> {
             go_written(arg).filter(|found| found.path.last().map(String::as_str) != Some("error"))
         }),
         "fn" | "struct" | "interface" => None,
-        name if name.starts_with('[') => named(
-            "array",
-            args.next().and_then(go_written).into_iter().collect(),
-        ),
+        name if name.starts_with('[') => named("[]", vec![go_written(args.next()?)?]),
         "" => None,
         name => Some(Written::named(
             name.split('.').map(str::to_owned).collect(),
@@ -220,7 +210,7 @@ fn rust_written(ty: &ir::Type) -> Option<Written> {
         "+" => args.find_map(rust_written),
         "as" => rust_written(args.nth(1)?),
         "[]" => Some(Written::named(
-            Vec::new(),
+            vec!["[]".to_owned()],
             vec![rust_written(args.next()?)?],
         )),
         "()" => Some(Written::named(
@@ -271,6 +261,7 @@ fn element(ty: &Type) -> Option<Written> {
 
 /// What holds a value and is seen through to reach it.
 const HOLDERS: [&str; 42] = [
+    "[]",
     "Optional",
     "List",
     "Dict",
@@ -281,7 +272,6 @@ const HOLDERS: [&str; 42] = [
     "list",
     "dict",
     "set",
-    "slice",
     "Option",
     "Result",
     "Box",
@@ -374,11 +364,14 @@ impl Binder {
                     continue;
                 };
                 let entry = self.files[index].decls[at];
-                let module = self.scope_of(index, decl.scope);
-                if let Some(target) = self.resolve_written_raw(module, &ty, None)
+                let place = self.place(index, decl.scope);
+                if let Some(target) = self.resolve_written_raw(place, &ty, None)
                     && target != entry
                 {
                     self.type_aliases.insert(entry, target);
+                    if self.resolve_written_entry(place, &ty, None) != Some(target) {
+                        self.holding_aliases.insert(entry);
+                    }
                 }
             }
         }
@@ -390,7 +383,7 @@ impl Binder {
                     continue;
                 }
                 let entry = self.files[index].decls[at];
-                let module = self.scope_of(index, decl.scope);
+                let place = self.place(index, decl.scope);
                 let package = self.tree.package_of(self.entries[entry].owner);
                 let resolved = decl
                     .def
@@ -412,7 +405,7 @@ impl Binder {
                                 ))
                     })
                     .and_then(|ty| self.written(index, ty))
-                    .and_then(|ty| self.resolve_written_direct(module, &ty, None));
+                    .and_then(|ty| self.resolve_written_direct(place, &ty, None));
                 if let Some(target) = resolved {
                     self.self_types.insert(entry, target);
                 }
@@ -491,25 +484,25 @@ impl Binder {
         for (index, file) in files.iter().enumerate() {
             for (at, decl) in file.decls.iter().enumerate() {
                 let entry = self.files[index].decls[at];
-                let module = self.scope_of(index, decl.scope);
+                let place = self.place(index, decl.scope);
                 let self_type = self.self_type(entry);
                 let Some(ty) = decl.def.ty.as_ref().and_then(|ty| self.written(index, ty)) else {
                     continue;
                 };
                 match decl.def.kind {
                     DefKind::Field => {
-                        if let Some(target) = self.resolve_written(module, &ty, self_type) {
+                        if let Some(target) = self.resolve_written(place, &ty, self_type) {
                             self.field_types.insert(entry, target);
                         }
                     }
                     DefKind::Function => {
-                        if let Some(target) = self.resolve_written(module, &ty, self_type) {
+                        if let Some(target) = self.resolve_written(place, &ty, self_type) {
                             self.return_types.insert(entry, target);
                         } else if ty.path.is_empty() && !ty.args.is_empty() {
                             let elements: Vec<Option<usize>> = ty
                                 .args
                                 .iter()
-                                .map(|arg| self.resolve_written(module, arg, self_type))
+                                .map(|arg| self.resolve_written(place, arg, self_type))
                                 .collect();
                             if elements.iter().any(Option::is_some) {
                                 self.return_tuple_types.insert(entry, elements);
@@ -544,21 +537,30 @@ impl Binder {
             .insert(name.to_owned(), entry);
     }
 
-    /// The workspace type a declared type holds, written in `module`, with
+    /// The workspace type a declared type holds, written at `place`, with
     /// `Self` as `self_type`, aliases followed.
     pub(super) fn resolve_written(
         &self,
-        module: NodeId,
+        place: Place,
         ty: &Written,
         self_type: Option<usize>,
     ) -> Option<usize> {
-        self.resolve_written_raw(module, ty, self_type)
+        self.resolve_written_raw(place, ty, self_type)
             .map(|entry| self.resolve_alias(entry))
     }
 
     /// Follow type aliases to what they stand for, never in a loop.
-    pub(super) fn resolve_alias(&self, mut entry: usize) -> usize {
+    pub(super) fn resolve_alias(&self, entry: usize) -> usize {
+        self.follow_aliases(entry, true)
+    }
+
+    /// Follow type aliases, through those that stand for what their type
+    /// holds only when `through_holders`.
+    fn follow_aliases(&self, mut entry: usize, through_holders: bool) -> usize {
         for _ in 0..16 {
+            if !through_holders && self.holding_aliases.contains(&entry) {
+                break;
+            }
             match self.type_aliases.get(&entry) {
                 Some(&target) if target != entry => entry = target,
                 _ => break,
@@ -568,30 +570,31 @@ impl Binder {
     }
 
     /// Resolve `ty` directly without peeling holder wrappers (`Option<T>`,
-    /// `Array<T>`), used for `impl` / `extension` targets so `extension [Item]`
-    /// does not attach to `Item`.
+    /// `[T]`), used for `impl` / `extension` targets so `extension [Item]`
+    /// does not attach to `Item`. An alias that holds a type is not followed
+    /// either: `impl Sum for Qs` with `type Qs = [Q]` is not written for `Q`.
     pub(super) fn resolve_written_direct(
         &self,
-        module: NodeId,
+        place: Place,
         ty: &Written,
         self_type: Option<usize>,
     ) -> Option<usize> {
-        self.resolve_written_entry(module, ty, self_type)
-            .map(|entry| self.resolve_alias(entry))
+        self.resolve_written_entry(place, ty, self_type)
+            .map(|entry| self.follow_aliases(entry, false))
     }
 
     fn resolve_written_raw(
         &self,
-        module: NodeId,
+        place: Place,
         ty: &Written,
         self_type: Option<usize>,
     ) -> Option<usize> {
-        self.resolve_written_entry(module, peel_holder(ty), self_type)
+        self.resolve_written_entry(place, peel_holder(ty), self_type)
     }
 
     fn resolve_written_entry(
         &self,
-        module: NodeId,
+        place: Place,
         ty: &Written,
         self_type: Option<usize>,
     ) -> Option<usize> {
@@ -601,13 +604,13 @@ impl Binder {
         if ty.path.last().map(String::as_str) == Some("Self") {
             return self_type;
         }
-        let entry = if self.tree.node(module).language == Some(Language::Swift)
+        let entry = if self.tree.node(place.module).language == Some(Language::Swift)
             && let Some(st) = self_type
             && let Some(nested) = self.resolve_nested_from(st, &ty.path)
         {
             nested
         } else {
-            self.resolve_path(module, &ty.path)?
+            self.resolve_path(place, &ty.path)?
         };
         (self.entries[entry].kind == DefKind::Type).then_some(entry)
     }

@@ -179,8 +179,11 @@ constructor. The constructor has one spelling even when the type's
 A type's `sharing` describes what a copy of its value shares with the
 original. A `handle` carries access to storage, as a pointer or slice
 descriptor does. An `object` value holds a reference to an object with
-its own identity. A type that queries the type of an expression may have
-a `query` node holding that expression.
+its own identity. A `constant` is one of the values its type makes once,
+which every holder shares and none keeps. A def's `instances` of
+`constant` hold however a type that names the def is written. A type
+that queries the type of an expression may have a `query` node holding
+that expression.
 
 `form`, `sharing` and `query` are optional. A type with a name and no
 other information is valid. The name and symbol still follow the same
@@ -406,6 +409,10 @@ only holds its parts.
   workspace. What follows is a class there and its members:
   `import static a.Queue.LIMIT`, `import a.Queue.Inner`, and in Kotlin
   `import a.Channel.Factory.CONFLATED` through a named companion.
+  A file's imports are its own, not its module's, and a simple name is
+  read in the languages' order: what the file imports alone, then what
+  its module declares, then what its star imports bring in. A name the
+  file imports alone from outside the workspace names nothing of it.
 - An instance method and a constructor take `this` as an object receiver;
   a constructor is named `<init>`. A Kotlin property with a getter, or one
   an interface declares with no value, is a function that takes `this`;
@@ -432,7 +439,8 @@ only holds its parts.
   an assignment writes.
 - An array is an object of form `array`; a nullable Kotlin type has form
   `optional`. A class's instances and every type that is not a primitive
-  (`int`, Kotlin's `Int`) are objects.
+  (`int`, Kotlin's `Int`) are objects. An enum's instances and a Kotlin
+  `object` are constants.
 
 ## Encoding
 

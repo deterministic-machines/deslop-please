@@ -143,20 +143,23 @@ pub(in crate::analysis) fn shape(ty: &Type) -> Option<Shape> {
 }
 
 /// Whether copying the field's value still gives access to what it keeps.
+/// A constant its type makes keeps nothing of the field's, however the
+/// field's type is written.
 pub(in crate::analysis) fn is_reference_field(
     ty: &Type,
     shape: Option<&Shape>,
     instances: Option<Sharing>,
     types: &Types,
 ) -> bool {
-    match ty
-        .sharing
+    let constant = instances.filter(|&sharing| sharing == Sharing::Constant);
+    match constant
+        .or(ty.sharing)
         .or_else(|| shape.and_then(|shape| shape.sharing))
         .or(instances)
     {
         Some(Sharing::Handle) => true,
         Some(Sharing::Object) => shape.is_none_or(|shape| !is_plain_data(shape, types)),
-        None => false,
+        Some(Sharing::Constant) | None => false,
     }
 }
 

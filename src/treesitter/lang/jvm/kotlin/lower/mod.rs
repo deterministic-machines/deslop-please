@@ -325,10 +325,17 @@ impl<'s> Lowerer<'s> {
             self.member(member, index, place, &constructor, &mut parts);
         }
         self.code.leave_class();
+        // An enum makes each of its constants once, and an object is its only
+        // value: a field of either type holds a value it does not keep.
+        let instances = if object || has_token(node, self.source, "enum") {
+            ir::Sharing::Constant
+        } else {
+            ir::Sharing::Object
+        };
         let def = &mut self.out.decls[index].def;
         def.annotations = annotations;
         def.bounds = bounds;
-        def.instances = Some(ir::Sharing::Object);
+        def.instances = Some(instances);
         def.body = Some(ir::Node::new(Kind::Block, at).with(parts));
         Some(index)
     }
