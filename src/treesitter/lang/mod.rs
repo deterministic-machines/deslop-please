@@ -119,6 +119,48 @@ pub trait LanguageFrontend: Sync {
         from_module: NodeId,
         import: &Import,
     ) -> Option<ResolvedImport>;
+
+    /// What `import` names when its path may cross a name another import
+    /// binds, for an import `bind_import` left unbound. `through(module,
+    /// name)` is the module `name` reaches in `module`, as far as the
+    /// imports bound so far tell. A language whose paths cannot cross an
+    /// import names nothing more.
+    fn bind_import_through(
+        &self,
+        layout: &WorkspaceLayout,
+        from_file: &DiscoveredFile,
+        from_module: NodeId,
+        import: &Import,
+        through: &dyn Fn(NodeId, &str) -> Option<NodeId>,
+    ) -> Option<ResolvedImport> {
+        let _ = (layout, from_file, from_module, import, through);
+        None
+    }
+}
+
+/// The text of a source file. A file that is not valid UTF-8 is read
+/// lossily, not dropped as empty: a decode error must not cost it its
+/// diagnostics.
+pub(crate) fn read_source(path: &std::path::Path) -> String {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    without_byte_order_mark(text)
+}
+
+/// The text of a manifest or other file a frontend reads by hand.
+pub(crate) fn read_text(path: &std::path::Path) -> std::io::Result<String> {
+    std::fs::read_to_string(path).map(without_byte_order_mark)
+}
+
+/// `text` past the byte-order mark an editor may start a UTF-8 file with.
+/// U+FEFF is not whitespace, so it would hide the `package`, `module` or
+/// `{` that opens the file from a reader that matches text by hand.
+fn without_byte_order_mark(mut text: String) -> String {
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    text
 }
 
 /// A path relative to `base`, `/`-separated, with `.` components removed.

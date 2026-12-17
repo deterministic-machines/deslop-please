@@ -14,6 +14,7 @@
 mod cpp;
 mod emit;
 mod env;
+mod overload;
 mod scope;
 mod types;
 
@@ -28,6 +29,7 @@ use crate::tree::{NodeId, NodeKind, Tree};
 use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout};
 use crate::treesitter::lowered::{Lowered, Scope};
 
+use self::scope::{FileImports, Place};
 use self::types::Written;
 
 /// The IR of the workspace `layout` discovered, whose files are `files`.
@@ -44,11 +46,15 @@ pub fn bind(
     binder.resolve_imports(&files, frontends);
     binder.bind_types(&files);
     binder.bind_jvm(&files);
+    binder.add_overloads(&files);
     binder.index_cpp(&mut files);
     let definitions = binder.definitions();
     binder.name_symbols(&definitions, &files);
     for (index, file) in files.iter_mut().enumerate() {
         binder.bind_file(index, file);
+    }
+    for (file, at, ty) in binder.returned_field_types(&files) {
+        files[file].decls[at].def.ty = ty;
     }
     binder.emit(definitions, files)
 }
@@ -87,6 +93,8 @@ struct FileCtx {
     scopes: HashMap<Scope, NodeId>,
     /// The entry of each of its declarations.
     decls: Vec<usize>,
+    /// What it imports, in Java and Kotlin, whose imports are the file's.
+    imports: FileImports,
 }
 
 /// What a path segment names before it is turned into a def.
@@ -126,21 +134,30 @@ struct Binder {
     field_types: HashMap<usize, usize>,
     /// What a type alias (`type A = B`) stands for.
     type_aliases: HashMap<usize, usize>,
+    /// The aliases that stand for what their type holds (`type Qs = [Q]`
+    /// stands for `Q`), not for that type itself.
+    holding_aliases: HashSet<usize>,
     /// `Self` for what is written in an `impl` block.
     self_types: HashMap<usize, usize>,
     /// The workspace type a function returns.
     return_types: HashMap<usize, usize>,
     /// What each element of the tuple a function returns is.
     return_tuple_types: HashMap<usize, Vec<Option<usize>>>,
-    /// Kotlin's extensions: each extension function/property mapped to the
-    /// workspace type it extends.
-    extensions: HashMap<usize, usize>,
     /// Kotlin extensions declared in each module, indexed by their short name
     /// so overloaded extensions for different receiver types stay distinct.
     module_extensions: HashMap<NodeId, HashMap<String, Vec<env::Extension>>>,
     /// The workspace types a Java or Kotlin type extends and implements,
     /// whose members it has too.
     supertypes: HashMap<usize, Vec<usize>>,
+    /// The last names of the types outside the workspace a Kotlin type
+    /// extends and implements, whose extensions it may call.
+    outside_supertypes: HashMap<usize, Vec<String>>,
+    /// The name of every member of a workspace type, once Kotlin
+    /// extensions are known.
+    member_names: HashSet<String>,
+    /// The overloads of each Java and Kotlin function that has any, in the
+    /// order they are written.
+    overloads: HashMap<usize, Vec<overload::Overload>>,
     /// Imports of members of classes, until types know their members.
     member_imports: Vec<scope::MemberImport>,
     package_names: HashMap<String, NodeId>,
@@ -178,12 +195,15 @@ impl Binder {
             type_methods: HashMap::new(),
             field_types: HashMap::new(),
             type_aliases: HashMap::new(),
+            holding_aliases: HashSet::new(),
             self_types: HashMap::new(),
             return_types: HashMap::new(),
             return_tuple_types: HashMap::new(),
-            extensions: HashMap::new(),
             module_extensions: HashMap::new(),
             supertypes: HashMap::new(),
+            outside_supertypes: HashMap::new(),
+            member_names: HashSet::new(),
+            overloads: HashMap::new(),
             member_imports: Vec::new(),
             cpp_visible: HashMap::new(),
             cpp_names: HashMap::new(),
@@ -209,6 +229,14 @@ impl Binder {
             .get(&scope)
             .copied()
             .unwrap_or(context.module)
+    }
+
+    /// Where code in `scope` of file `file` is written.
+    fn place(&self, file: usize, scope: Scope) -> Place {
+        Place {
+            module: self.scope_of(file, scope),
+            file,
+        }
     }
 
     /// Register every file and its inline modules, and take the tree they
@@ -241,6 +269,7 @@ impl Binder {
                 discovered: found,
                 scopes,
                 decls: Vec::new(),
+                imports: FileImports::default(),
             });
         }
         // Names are looked up in the tree the inline modules are part of.
@@ -285,14 +314,29 @@ impl Binder {
         }
     }
 
-    /// A module all of whose files are test code is test code.
+    /// A module all of whose files are test code is test code, unless main
+    /// code is beneath it: everything beneath a test module is test code, and
+    /// a Go, Java or Kotlin package, or a directory, holds its own files only.
+    /// A Rust module beneath test code needs no mark from here: its frontend
+    /// already gives its files the test code they are declared in.
     fn mark_test_only_modules(&mut self) {
         let mut modules: HashMap<NodeId, bool> = HashMap::new();
+        let mut main_beneath: HashSet<NodeId> = HashSet::new();
         for context in &self.files {
             *modules.entry(context.module).or_insert(true) &= context.test;
+            if !context.test {
+                for ancestor in self.tree.ancestors(context.module).skip(1) {
+                    if !main_beneath.insert(ancestor) {
+                        break;
+                    }
+                }
+            }
         }
         for (module, all_test) in modules {
-            if all_test && self.tree.node(module).kind == NodeKind::Module {
+            if all_test
+                && self.tree.node(module).kind == NodeKind::Module
+                && !main_beneath.contains(&module)
+            {
                 self.tree.node_mut(module).test = true;
             }
         }

@@ -220,7 +220,7 @@ impl<'s> Lowerer<'s> {
                 _ => {}
             }
         }
-        bounds.extend(supertypes.iter().cloned().map(unasked));
+        bounds.extend(supertypes.iter().cloned());
         let interface = matches!(
             node.kind(),
             "interface_declaration" | "annotation_type_declaration"
@@ -290,7 +290,11 @@ impl<'s> Lowerer<'s> {
         let def = &mut self.out.decls[index].def;
         def.annotations = annotations;
         def.bounds = bounds;
-        def.instances = Some(ir::Sharing::Object);
+        def.instances = Some(if node.kind() == "enum_declaration" {
+            ir::Sharing::Constant
+        } else {
+            ir::Sharing::Object
+        });
         def.body = Some(ir::Node::new(Kind::Block, line(node)).with(parts));
         Some(index)
     }
@@ -543,11 +547,16 @@ impl<'s> Lowerer<'s> {
             .then(|| node.child_by_field_name("type"))
             .flatten()
             .map(|ty| self.ty(ty));
-        let bounds = self.type_parameters(node);
+        let mut bounds = self.type_parameters(node);
+        bounds.extend(self.thrown(node));
         let mut params = if is_static { Vec::new() } else { vec![this()] };
         let saved = self.code.begin(is_static);
+        let mut variadic = false;
         if let Some(list) = node.child_by_field_name("parameters") {
             params.extend(self.parameters(list));
+            variadic = children(list)
+                .iter()
+                .any(|parameter| parameter.kind() == "spread_parameter");
         }
         // A compact constructor's parameters are its record's components.
         if node.kind() == "compact_constructor_declaration" {
@@ -563,12 +572,14 @@ impl<'s> Lowerer<'s> {
         let bindings = self.code.end(saved);
         let decl = &mut self.out.decls[index];
         decl.def.params = params;
+        decl.def.constructor = constructor;
         decl.def.ty = ty;
         decl.def.bounds = bounds;
         decl.def.annotations = annotations;
         decl.def.implements = implements;
         decl.def.body = body;
         decl.bindings = bindings;
+        decl.variadic = variadic;
     }
 
     /// The parameters of a list, each declared a local of the code after it.
@@ -618,6 +629,16 @@ impl<'s> Lowerer<'s> {
             });
         }
         params
+    }
+
+    /// The types a method's `throws` clause names.
+    fn thrown(&mut self, node: Node<'_>) -> Vec<ir::Type> {
+        children(node)
+            .into_iter()
+            .filter(|child| child.kind() == "throws")
+            .flat_map(children)
+            .map(|ty| self.ty(ty))
+            .collect()
     }
 
     /// The bounds of a declaration's type parameters.

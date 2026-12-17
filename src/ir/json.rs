@@ -149,6 +149,7 @@ fn file_value(file: &File) -> Value {
     map.insert("module".into(), json!(file.module));
     put_flag(&mut map, "test", file.test);
     put_flag(&mut map, "bench", file.bench);
+    put_list(&mut map, "globs", file.globs.iter().map(|glob| json!(glob)));
     if let Some(body) = &file.body {
         map.insert("body".into(), node_value(body));
     }
@@ -162,6 +163,11 @@ fn read_file(value: &Value) -> Result<File, String> {
         module: string(value, "module").ok_or("a file in no module")?,
         test: flag(value, "test"),
         bench: flag(value, "bench"),
+        globs: list(value, "globs", |glob| {
+            glob.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "a glob that is not a string".to_owned())
+        })?,
         body: value.get("body").map(read_node).transpose()?,
     })
 }
@@ -186,6 +192,7 @@ fn def_value(def: &Def) -> Value {
     }
     put_flag(&mut map, "test", def.test);
     put_flag(&mut map, "exported", def.exported);
+    put_flag(&mut map, "constructor", def.constructor);
     if let Some(instances) = def.instances {
         map.insert("instances".into(), json!(instances.name()));
     }
@@ -221,6 +228,7 @@ fn read_def(value: &Value) -> Result<Def, String> {
         language: string(value, "language"),
         test: flag(value, "test"),
         exported: flag(value, "exported"),
+        constructor: flag(value, "constructor"),
         instances: value
             .get("instances")
             .and_then(Value::as_str)

@@ -300,6 +300,7 @@ impl Reader<'_, '_> {
             default_export: false,
             package_visible: false,
             trait_impl: false,
+            variadic: false,
         });
         self.out.decls.len() - 1
     }

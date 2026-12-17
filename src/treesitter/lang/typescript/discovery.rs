@@ -1,6 +1,5 @@
 //! Multi-package TypeScript/JavaScript workspace discovery.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
@@ -10,7 +9,8 @@ use super::is_source_file;
 use crate::Error;
 use crate::tree::{NodeId, NodeKind};
 use crate::treesitter::lang::{
-    DiscoveredFile, Language, WorkspaceLayout, matches_any_exclude, matches_any_glob, relative_path,
+    DiscoveredFile, Language, WorkspaceLayout, matches_any_exclude, matches_any_glob, read_text,
+    relative_path,
 };
 
 /// Directories never descended into, whatever `.gitignore` says.
@@ -95,7 +95,7 @@ fn read_package_json(dir: &Path) -> Result<Option<Value>, Error> {
     if !path.is_file() {
         return Ok(None);
     }
-    let text = fs::read_to_string(&path)
+    let text = read_text(&path)
         .map_err(|e| Error::new(format!("cannot read `{}`: {e}", path.display())))?;
     let value = serde_json::from_str(&text)
         .map_err(|e| Error::new(format!("invalid `{}`: {e}", path.display())))?;
@@ -139,7 +139,7 @@ fn pnpm_patterns(root: &Path) -> Result<(Vec<String>, Vec<String>), Error> {
     if !path.is_file() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let text = fs::read_to_string(&path)
+    let text = read_text(&path)
         .map_err(|e| Error::new(format!("cannot read `{}`: {e}", path.display())))?;
     let (mut includes, mut excludes) = (Vec::new(), Vec::new());
     let mut in_packages = false;

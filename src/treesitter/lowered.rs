@@ -51,6 +51,11 @@ pub struct Lowered {
     pub decls: Vec<Decl>,
     /// What is written in each module of the file outside any def.
     pub bodies: Vec<(Scope, ir::Node)>,
+    /// The decls whose written type or value does not say what using them
+    /// gives: a function whose return type names a type parameter, which
+    /// each call fills in, and a property delegated with `by`, whose value
+    /// is the delegate and not what it holds.
+    pub opaque: Vec<usize>,
 }
 
 impl Lowered {
@@ -72,6 +77,7 @@ impl Lowered {
             export_aliases: Vec::new(),
             decls: Vec::new(),
             bodies: Vec::new(),
+            opaque: Vec::new(),
         }
     }
 }
@@ -138,6 +144,9 @@ pub struct Decl {
     /// The types a Java or Kotlin type extends and implements, whose
     /// members it has as its own when it does not declare them.
     pub supertypes: Vec<ir::Type>,
+    /// A Java or Kotlin function one of whose parameters takes any number
+    /// of arguments: `Item... items`, `vararg items: Item`.
+    pub variadic: bool,
 }
 
 /// A local of a function, and what gives it its value.
@@ -154,6 +163,8 @@ pub enum Init {
     Value(ir::Node),
     /// Element `index` of the tuple a call returns: `let (a, b) = f()`.
     TupleElement { call: ir::Node, index: usize },
+    /// The field `name` of the struct or variant `path` a pattern takes apart: `Q { items, .. }`.
+    Field { path: Vec<String>, name: String },
     /// Payload `index` of a tuple variant: `Kind::Ready(v) => ..`.
     VariantPayload { path: Vec<String>, index: usize },
 }

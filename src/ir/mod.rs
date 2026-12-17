@@ -49,6 +49,9 @@ pub struct File {
     pub test: bool,
     /// It is a benchmark's, which times what it runs as its work.
     pub bench: bool,
+    /// What lies outside the workspace and gives the file every name it
+    /// holds, as its language names it: `java.time` for `import java.time.*`.
+    pub globs: Vec<Symbol>,
     /// What is written in it outside any def and any module written inside
     /// it: statements at the top of a script, macros among its items.
     pub body: Option<Node>,
@@ -118,6 +121,9 @@ pub struct Def {
     pub test: bool,
     /// The language lets code outside its module or type name it.
     pub exported: bool,
+    /// For a function: it makes a new value of the type it is written for,
+    /// which its receiver, if it has one, is while it runs.
+    pub constructor: bool,
     /// For a function: the trait or interface it is written to satisfy.
     pub implements: Option<Type>,
     /// A field's or constant's type, a function's return type, the type an
@@ -126,7 +132,8 @@ pub struct Def {
     /// A function's parameters in order; a receiver is the first.
     pub params: Vec<Param>,
     /// The types its generic parameters, its bounds and its `where` clause
-    /// name, and the supertypes a type is written to extend.
+    /// name, the supertypes a type is written to extend, and the exceptions
+    /// a function is written to throw.
     pub bounds: Vec<Type>,
     /// The attributes or decorators written on it.
     pub annotations: Vec<Node>,
@@ -150,6 +157,7 @@ impl Def {
             language: None,
             test: false,
             exported: false,
+            constructor: false,
             implements: None,
             ty: None,
             params: Vec::new(),

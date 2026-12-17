@@ -12,6 +12,7 @@ use crate::treesitter::lowered::{Import, ImportKind};
 /// The module `import`, written in `from_file`, names.
 pub(super) fn bind_import(
     resolver: &Resolver,
+    without_tsconfig: &Resolver,
     layout: &WorkspaceLayout,
     from_file: &DiscoveredFile,
     import: &Import,
@@ -21,8 +22,15 @@ pub(super) fn bind_import(
         return None;
     }
     // `resolve_file` applies `TsconfigDiscovery::Auto`, relative to the
-    // importing file's directory.
-    let resolution = resolver.resolve_file(&from_file.abs_path, specifier).ok()?;
+    // importing file's directory. When that tsconfig cannot be loaded every
+    // import fails on it, so the file resolves without one instead.
+    let resolution = match resolver.resolve_file(&from_file.abs_path, specifier) {
+        Ok(resolution) => resolution,
+        Err(_) if resolver.find_tsconfig(&from_file.abs_path).is_err() => without_tsconfig
+            .resolve_file(&from_file.abs_path, specifier)
+            .ok()?,
+        Err(_) => return None,
+    };
     let relative = workspace_relative(layout, resolution.path())?;
     let &module = layout.file_to_module.get(&relative)?;
     let (item_name, is_default, is_glob) = match &import.kind {

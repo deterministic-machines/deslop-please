@@ -29,6 +29,9 @@ fn print_file(out: &mut String, file: &File) {
     );
     flag(out, file.test, "test");
     flag(out, file.bench, "bench");
+    for glob in &file.globs {
+        let _ = write!(out, "  glob={glob}");
+    }
     out.push('\n');
     if let Some(body) = &file.body {
         print_node(out, body, 1);
@@ -51,6 +54,7 @@ fn print_def(out: &mut String, def: &Def) {
     }
     flag(out, def.test, "test");
     flag(out, def.exported, "exported");
+    flag(out, def.constructor, "constructor");
     out.push('\n');
     let indent = "  ";
     if let Some(implements) = &def.implements {

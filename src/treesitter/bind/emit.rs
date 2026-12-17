@@ -15,13 +15,16 @@ use crate::tree::NodeId;
 use crate::treesitter::lowered::{ASK, Import, ImportKind, InlineModule, Lowered, Scope, asks};
 
 use super::Binder;
-use super::env::{Env, Found, Reader, Recv};
+use super::env::{Env, Extended, Found, Outside, Reader, Recv};
+use super::scope::Place;
 
 /// Where the code being bound is written.
 struct Site<'a> {
-    module: NodeId,
+    place: Place,
     env: &'a Env,
     cpp: Option<super::cpp::Site<'a>>,
+    /// The Kotlin locals declared with a type outside the workspace.
+    outside: &'a Outside,
     scope: Scope,
     reader: Reader<'a>,
     /// Inside a Swift instance method, computed property, `init`, or `deinit`.
@@ -131,6 +134,12 @@ impl Binder {
             } else {
                 self.local_env(index, decl, self.files[index].decls[at], reader)
             };
+            let outside = match (language, decl.def.kind) {
+                (Language::Kotlin, kind) if kind != DefKind::Impl => {
+                    self.outside_locals(index, decl, self.files[index].decls[at])
+                }
+                _ => Outside::new(),
+            };
             let swift_implicit_self = language == Language::Swift
                 && (receiver.as_deref() == Some("self")
                     || (decl.def.kind == DefKind::Function
@@ -140,10 +149,11 @@ impl Binder {
                 && (decl.def.params.first().is_some_and(|p| p.name == "this")
                     || matches!(decl.def.kind, DefKind::Type | DefKind::Field));
             let mut site = Site {
-                module: self.scope_of(index, decl.scope),
+                place: self.place(index, decl.scope),
                 env: &env,
                 cpp: (language == Language::Cpp)
                     .then(|| self.cpp_site(index, at, &decl.def.params)),
+                outside: &outside,
                 scope: decl.scope,
                 reader,
                 swift_implicit_self,
@@ -175,11 +185,13 @@ impl Binder {
             }
         }
         let empty = Env::new();
+        let no_outside = Outside::new();
         for (scope, body) in bodies.iter_mut() {
             let mut site = Site {
-                module: self.scope_of(index, *scope),
+                place: self.place(index, *scope),
                 env: &empty,
                 cpp: (language == Language::Cpp).then(|| self.cpp_site(index, decls.len(), &[])),
+                outside: &no_outside,
                 scope: *scope,
                 reader: file_reader,
                 swift_implicit_self: false,
@@ -206,13 +218,20 @@ impl Binder {
         if let Some(cpp) = &mut site.cpp {
             self.bind_cpp_node(cpp, node, false);
         } else {
-            self.bind_node(site, node, false, None);
+            self.bind_node(site, node, None, None);
         }
     }
 
-    /// Bind `node` and what is inside it. `callee`: it is what a call calls;
-    /// `new`: the struct literal it is a field of.
-    fn bind_node(&self, site: &Site<'_>, node: &mut ir::Node, callee: bool, new: Option<&str>) {
+    /// Bind `node` and what is inside it. `args`: it is what a call of that
+    /// many arguments calls; `new`: the struct literal it is a field of.
+    fn bind_node(
+        &self,
+        site: &Site<'_>,
+        node: &mut ir::Node,
+        args: Option<usize>,
+        new: Option<&str>,
+    ) {
+        let callee = args.is_some();
         // In Swift, Java and Kotlin, bind a `Field`'s receiver child first so
         // implicit `self`/`this` bases (`items.add(x)`) are rewritten to
         // `Field("items", [Local("self"/"this")])` before `field_path` or
@@ -223,7 +242,7 @@ impl Binder {
         ) && node.kind == Kind::Field;
         if children_first {
             for child in &mut node.children {
-                self.bind_node(site, child, false, None);
+                self.bind_node(site, child, None, None);
             }
         }
         if asks(node.symbol.as_ref()) {
@@ -278,7 +297,9 @@ impl Binder {
                             .push(ir::Node::named(Kind::Local, node.line, "this"));
                     }
                 }
-                node.symbol = Some(self.entries[entry].symbol.clone());
+                node.symbol = self
+                    .overload(entry, args)
+                    .map(|entry| self.entries[entry].symbol.clone());
                 if let Some(ty) = &mut node.ty {
                     self.bind_type(site, ty);
                 }
@@ -294,7 +315,7 @@ impl Binder {
                         .as_ref()
                         .and_then(|value| {
                             self.member_ref(
-                                site.module,
+                                site.place,
                                 site.env,
                                 site.reader.language,
                                 value,
@@ -302,10 +323,11 @@ impl Binder {
                                 callee,
                             )
                         })
-                        .or_else(|| self.extension(site, value.as_ref(), node.name()))
-                        .map(|entry| self.entries[entry].symbol.clone());
+                        .or_else(|| self.extension(site, value.as_ref(), node.name()));
                     match found {
-                        Some(symbol) => Some(symbol),
+                        Some(entry) => self
+                            .overload(entry, args)
+                            .map(|entry| self.entries[entry].symbol.clone()),
                         // Go, Python, TypeScript and Swift write a module's or
                         // external type's member as a field of its name.
                         None if site.reader.language != Language::Rust => {
@@ -317,7 +339,7 @@ impl Binder {
                 Kind::Init => {
                     let value = Recv::Path(site.reader.segments(new.unwrap_or_default()));
                     self.member_ref(
-                        site.module,
+                        site.place,
                         site.env,
                         site.reader.language,
                         &value,
@@ -328,9 +350,15 @@ impl Binder {
                 }
                 _ => {
                     let path = site.reader.segments(node.name());
-                    self.implicit_extension(site, &path)
-                        .map(|entry| self.entries[entry].symbol.clone())
-                        .or_else(|| self.path_symbol(site, &path, callee))
+                    match self
+                        .implicit_extension(site, &path)
+                        .or_else(|| self.path_ref(site.place, site.env, &path))
+                    {
+                        Some(entry) => self
+                            .overload(entry, args)
+                            .map(|entry| self.entries[entry].symbol.clone()),
+                        None => self.external(site, &path, callee),
+                    }
                 }
             };
         }
@@ -340,9 +368,11 @@ impl Binder {
         if !children_first {
             let kind = node.kind;
             let name = node.name.clone();
+            let given = node.children.len().saturating_sub(1);
             for (at, child) in node.children.iter_mut().enumerate() {
                 let new = (kind == Kind::New).then_some(name.as_deref()).flatten();
-                self.bind_node(site, child, kind == Kind::Call && at == 0, new);
+                let args = (kind == Kind::Call && at == 0).then_some(given);
+                self.bind_node(site, child, args, new);
             }
         }
     }
@@ -367,27 +397,48 @@ impl Binder {
             return None;
         };
         let &this_ty = site.env.get("this")?;
-        self.extension_for(site.module, this_ty, name)
+        self.extension_for(site.place, Extended::Type(this_ty), name)
     }
 
-    /// The Kotlin extension in scope at `site` whose receiver type matches
-    /// `receiver` (or one of its supertypes).
+    /// The Kotlin extension in scope at `site` that a call on `receiver`
+    /// calls. A name that is no local and nothing of the workspace, written
+    /// with a capital, is a class or an object outside it.
     fn extension(&self, site: &Site<'_>, receiver: Option<&Recv>, name: &str) -> Option<usize> {
         if site.reader.language != Language::Kotlin {
             return None;
         }
-        let Found::Type(recv_ty) =
-            self.eval_receiver(site.module, site.env, site.reader.language, receiver?)?
-        else {
-            return None;
-        };
-        self.extension_for(site.module, recv_ty, name)
+        let receiver = receiver?;
+        let extended =
+            match self.eval_receiver(site.place, site.env, site.reader.language, receiver) {
+                Some(Found::Type(ty)) => Extended::Type(ty),
+                Some(Found::Module(_)) => return None,
+                None => match receiver {
+                    Recv::Local(name) if let Some(declared) = site.outside.get(name) => {
+                        Extended::Value(declared)
+                    }
+                    Recv::Path(path)
+                        if let [name] = path.as_slice()
+                            && let Some(declared) = site.outside.get(name) =>
+                    {
+                        Extended::Value(declared)
+                    }
+                    Recv::Path(path)
+                        if self.path_ref(site.place, site.env, path).is_none()
+                            && let Some(last) = path.last()
+                            && last.chars().next().is_some_and(char::is_uppercase) =>
+                    {
+                        Extended::Class(last)
+                    }
+                    _ => Extended::Unknown,
+                },
+            };
+        self.extension_for(site.place, extended, name)
     }
 
     /// The symbol of the def a path names, or the path it stands for outside
     /// the workspace.
     fn path_symbol(&self, site: &Site<'_>, path: &[String], callee: bool) -> Option<ir::Symbol> {
-        match self.path_ref(site.module, site.env, path) {
+        match self.path_ref(site.place, site.env, path) {
             Some(entry) => Some(self.entries[entry].symbol.clone()),
             None => self.external(site, path, callee),
         }
@@ -421,10 +472,18 @@ impl Binder {
         if matches!(site.reader.language, Language::Java | Language::Kotlin) {
             let mut full = match imported(site, first) {
                 Some(full) => full,
+                // What a star import of a package outside the workspace may
+                // give: `delay(100)` after `import kotlinx.coroutines.*`.
+                None if rest.is_empty()
+                    && callee
+                    && self.outside_globs(site.imports).next().is_some() =>
+                {
+                    vec![first.clone()]
+                }
                 None if rest.is_empty() => return None,
                 // A class of the workspace with no member of the name.
                 None if self
-                    .path_ref(site.module, site.env, std::slice::from_ref(first))
+                    .path_ref(site.place, site.env, std::slice::from_ref(first))
                     .is_some() =>
                 {
                     return None;
@@ -459,7 +518,7 @@ impl Binder {
                 || first.starts_with('.')
                 || self.package_names.contains_key(first)
                 || self
-                    .path_ref(site.module, site.env, std::slice::from_ref(first))
+                    .path_ref(site.place, site.env, std::slice::from_ref(first))
                     .is_some()
             {
                 return None;
@@ -506,6 +565,17 @@ impl Binder {
         full.extend(rest.iter().cloned());
         let symbol = full.join("::");
         (!self.symbols.contains(&symbol) && symbol != ASK).then_some(symbol)
+    }
+
+    /// The packages and classes outside the workspace that Java or Kotlin
+    /// `imports` take every name of: `java.time` for `import java.time.*`.
+    fn outside_globs<'i>(&'i self, imports: &'i [Import]) -> impl Iterator<Item = &'i [String]> {
+        imports
+            .iter()
+            .filter(|import| {
+                matches!(import.kind, ImportKind::Glob) && !self.in_jvm_package(&import.path)
+            })
+            .map(|import| import.path.as_slice())
     }
 
     /// Whether a Java or Kotlin path starts in a package of the workspace:
@@ -574,6 +644,13 @@ impl Binder {
                 module: self.module_symbol(context.module),
                 test: context.test,
                 bench: context.bench,
+                globs: match file.language {
+                    Language::Java | Language::Kotlin => self
+                        .outside_globs(&file.imports)
+                        .map(|path| path.join("."))
+                        .collect(),
+                    _ => Vec::new(),
+                },
                 body,
             });
         }
