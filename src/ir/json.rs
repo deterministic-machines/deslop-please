@@ -186,6 +186,7 @@ fn def_value(def: &Def) -> Value {
     }
     put_flag(&mut map, "test", def.test);
     put_flag(&mut map, "exported", def.exported);
+    put_flag(&mut map, "constructor", def.constructor);
     if let Some(instances) = def.instances {
         map.insert("instances".into(), json!(instances.name()));
     }
@@ -221,6 +222,7 @@ fn read_def(value: &Value) -> Result<Def, String> {
         language: string(value, "language"),
         test: flag(value, "test"),
         exported: flag(value, "exported"),
+        constructor: flag(value, "constructor"),
         instances: value
             .get("instances")
             .and_then(Value::as_str)

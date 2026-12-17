@@ -1,20 +1,23 @@
 //! `field-leak`: code that works on a field of a type it is not part of. A
 //! struct guards its fields when it keeps at least one of them to itself and
 //! has a method of its own with a `self` parameter, not a wrapper, that uses
-//! them. A marker field, a `PhantomData`, holds nothing to keep and plays no
-//! part. Then each of its fields that an outsider writes, borrows, indexes or
+//! them. A constructor that takes the value it makes as `self` is no such
+//! method: like `fn new() -> Self`, it only gives the fields their values.
+//! A marker field, a `PhantomData`, holds nothing to keep and plays no part.
+//! Then each of its fields that an outsider writes, borrows, indexes or
 //! calls a method on, directly or through a getter or setter, is known
 //! outside it. Reading a value is no leak, with or without a getter: a copy
-//! of a field, or a borrow of plain data. Whoever reads a value depends on
-//! what it is, not on how the struct keeps it. Neither is calling a method
-//! that passes the call on to a field, whose callers never see the field.
-//! Its insiders are its own definition and methods, wherever their `impl`
-//! blocks are, and the things in its tangle. Go has no constructors, so a
-//! function of its package that returns a new value of it is one: where it
-//! fills that value, through a local it made the value in and returns, it is
-//! an insider too. Fields that syntax-only analysis cannot prove are kept
-//! inside their type (`may_escape`) do not count as kept, though they can
-//! still be reported as leaks when another field is kept.
+//! of a field, a borrow of plain data, or a call on an enum's constant, which
+//! no field keeps. Whoever reads a value depends on what it is, not on how
+//! the struct keeps it. Neither is calling a method that passes the call on
+//! to a field, whose callers never see the field. Its insiders are its own
+//! definition and methods, wherever their `impl` blocks are, and the things
+//! in its tangle. Go has no constructors, so a function of its package that
+//! returns a new value of it is one: where it fills that value, through a
+//! local it made the value in and returns, it is an insider too. Fields that
+//! syntax-only analysis cannot prove are kept inside their type
+//! (`may_escape`) do not count as kept, though they can still be reported as
+//! leaks when another field is kept.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -112,12 +115,14 @@ pub fn check(program: &Program, graph: &Graph, scope: Option<NodeId>) -> Vec<Dia
 }
 
 /// Whether `usage` is by a method with a `self` parameter: one that works on
-/// its type's fields.
+/// its type's fields. A constructor's `self` is the value it makes.
 fn works(program: &Program, usage: &Use) -> bool {
     program.references[usage.reference]
         .holder
         .map(|holder| &program.items[holder.index()])
-        .is_some_and(|holder| holder.kind == ItemKind::Function && holder.takes_self)
+        .is_some_and(|holder| {
+            holder.kind == ItemKind::Function && holder.takes_self && !holder.constructor
+        })
 }
 
 /// What a picture of a leak of `field` says of the other `fields` of its
@@ -384,5 +389,16 @@ mod tests {
             item.takes_self = false;
         }
         assert_eq!(keys(&sample), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_constructor_that_takes_the_value_it_makes_is_no_working_method() {
+        let (mut sample, _, head) = queue();
+        // `full`, the queue's only method that takes `self`.
+        let full = ItemId::new(head.index() + 2);
+        sample.program.items[full.index()].constructor = true;
+        assert_eq!(keys(&sample), Vec::<String>::new());
+        sample.program.items[full.index()].constructor = false;
+        assert_eq!(keys(&sample), ["p::queue::RunQueue::items"]);
     }
 }

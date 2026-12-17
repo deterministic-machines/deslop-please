@@ -54,7 +54,21 @@ impl Overload {
 impl Binder {
     /// The overloads of every Java and Kotlin function that has any.
     pub(super) fn add_overloads(&mut self, files: &[Lowered]) {
-        type Key = (NodeId, Option<usize>, String, Option<usize>);
+        // Extensions of different types are different functions, not
+        // overloads of one: `String.twice()` and `Int.twice()`.
+        let extended: HashMap<usize, (Option<usize>, &str)> = self
+            .module_extensions
+            .values()
+            .flat_map(HashMap::values)
+            .flatten()
+            .map(|ext| (ext.entry, (ext.receiver, ext.extended.as_str())))
+            .collect();
+        type Key<'a> = (
+            NodeId,
+            Option<usize>,
+            String,
+            Option<(Option<usize>, &'a str)>,
+        );
         let mut sets: HashMap<Key, Vec<Overload>> = HashMap::new();
         for (index, file) in files.iter().enumerate() {
             if !matches!(file.language, Language::Java | Language::Kotlin) {
@@ -70,7 +84,7 @@ impl Binder {
                     found.owner,
                     found.parent,
                     decl.name.clone(),
-                    self.extensions.get(&entry).copied(),
+                    extended.get(&entry).copied(),
                 );
                 sets.entry(key).or_default().push(Overload::of(entry, decl));
             }

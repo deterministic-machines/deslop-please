@@ -333,6 +333,10 @@ impl<'s> Lowerer<'s> {
         let bindings = self.bindings(node);
         let decl = &mut self.out.decls[index];
         decl.def.exported = parent.is_none();
+        // `__init__` fills the instance it gets as `self`; it makes no
+        // method that works on the fields.
+        decl.def.constructor =
+            name == "__init__" && params.first().is_some_and(|param| param.receiver);
         decl.def.params = params;
         decl.def.annotations = annotations;
         decl.def.ty = ty;

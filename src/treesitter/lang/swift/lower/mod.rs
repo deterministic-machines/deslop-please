@@ -713,6 +713,7 @@ impl Lowerer<'_> {
         let line = self.line(node);
         let decl = &mut self.out.decls[index];
         decl.def.params = params;
+        decl.def.constructor = true;
         decl.def.ty = Some(ir::Type::new("Self", line));
         decl.def.bounds = bounds;
         decl.def.body = body;

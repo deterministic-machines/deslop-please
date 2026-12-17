@@ -86,6 +86,7 @@ pub(crate) fn lower(file: &DiscoveredFile, source: &str) -> Lowered {
         source,
         code: Context::default(),
         out: lowered,
+        generics: Vec::new(),
     };
     for node in children(tree.root_node()) {
         lowerer.top_level(node);
@@ -97,6 +98,8 @@ pub(super) struct Lowerer<'s> {
     pub source: &'s str,
     pub code: Context,
     pub out: Lowered,
+    /// The type parameters of the types and the function being lowered.
+    generics: Vec<String>,
 }
 
 impl<'s> Lowerer<'s> {
@@ -244,6 +247,22 @@ impl<'s> Lowerer<'s> {
         bounds
     }
 
+    /// The names of the type parameters `node` declares: `T` of `<T : Any>`.
+    fn type_parameter_names(&self, node: Node<'_>) -> Vec<String> {
+        children(node)
+            .into_iter()
+            .filter(|list| list.kind() == "type_parameters")
+            .flat_map(children)
+            .filter(|parameter| parameter.kind() == "type_parameter")
+            .filter_map(|parameter| {
+                children(parameter)
+                    .into_iter()
+                    .find(|part| part.kind() == "type_identifier")
+            })
+            .map(|name| self.text(name).to_owned())
+            .collect()
+    }
+
     /// A class, an interface or an object, and everything it declares,
     /// under `parent` when it is written in one.
     fn type_declaration(&mut self, node: Node<'_>, parent: Option<usize>) -> Option<usize> {
@@ -253,6 +272,8 @@ impl<'s> Lowerer<'s> {
         let index = self.declare(&name, DefKind::Type, parent, node);
         let annotations = self.annotations(node);
         let mut bounds = self.type_parameters(node);
+        let generics = self.generics.len();
+        self.generics.extend(self.type_parameter_names(node));
         let object = node.kind() == "object_declaration";
         let interface = has_token(node, self.source, "interface");
         let parameters: Vec<Node<'_>> = children(node)
@@ -281,7 +302,7 @@ impl<'s> Lowerer<'s> {
 
         // What it extends and implements, and the arguments it passes on.
         let (supertypes, code) = self.heritage(node);
-        bounds.extend(supertypes.iter().cloned().map(unasked));
+        bounds.extend(supertypes.iter().cloned());
         self.out.decls[index].supertypes = supertypes.iter().cloned().map(unasked).collect();
         class.supertypes = supertypes;
         self.code.enter_class(class);
@@ -325,10 +346,18 @@ impl<'s> Lowerer<'s> {
             self.member(member, index, place, &constructor, &mut parts);
         }
         self.code.leave_class();
+        self.generics.truncate(generics);
+        // An enum makes each of its constants once, and an object is its only
+        // value: a field of either type holds a value it does not keep.
+        let instances = if object || has_token(node, self.source, "enum") {
+            ir::Sharing::Constant
+        } else {
+            ir::Sharing::Object
+        };
         let def = &mut self.out.decls[index].def;
         def.annotations = annotations;
         def.bounds = bounds;
-        def.instances = Some(ir::Sharing::Object);
+        def.instances = Some(instances);
         def.body = Some(ir::Node::new(Kind::Block, at).with(parts));
         Some(index)
     }
@@ -345,12 +374,18 @@ impl<'s> Lowerer<'s> {
         for specifier in specifiers {
             for part in children(specifier) {
                 match part.kind() {
+                    // `Base<Item>(1)` names `Base` as the call it is, which
+                    // writes no type arguments, so `Item` is still asked here.
                     "constructor_invocation" => {
                         types.extend(
                             children(part)
                                 .into_iter()
                                 .filter(|inner| TYPES.contains(&inner.kind()))
-                                .map(|inner| self.ty(inner)),
+                                .map(|inner| {
+                                    let mut ty = self.ty(inner);
+                                    ty.symbol = None;
+                                    ty
+                                }),
                         );
                         code.push(part);
                     }
@@ -548,6 +583,7 @@ impl<'s> Lowerer<'s> {
         let bindings = self.code.end(saved);
         let decl = &mut self.out.decls[index];
         decl.def.params = params;
+        decl.def.constructor = true;
         decl.def.annotations = annotations;
         decl.def.body = Some(ir::Node::ungroup(at, body));
         decl.bindings = bindings;
@@ -582,6 +618,17 @@ impl<'s> Lowerer<'s> {
         });
         let ty = returned.map(|ty| self.ty(ty));
         let bounds = self.type_parameters(node);
+        // `fun <T> first(xs: List<T>): T` returns what each call gives `T`.
+        let generics = self.generics.len();
+        self.generics.extend(self.type_parameter_names(node));
+        if ty.as_ref().is_some_and(|ty| {
+            ty.walk()
+                .iter()
+                .any(|part| self.generics.contains(&part.name))
+        }) {
+            self.out.opaque.push(index);
+        }
+        self.generics.truncate(generics);
         let is_static = matches!(place, Place::Top | Place::Static);
         let saved = self.code.begin(is_static);
         let mut params = Vec::new();
@@ -723,11 +770,21 @@ impl<'s> Lowerer<'s> {
             return;
         };
         let extended = self.receiver(node);
+        let value = self.property_value(node);
+        // Without a type written, what follows `=` says it; what follows
+        // `by` holds the value, and is not it.
+        let delegated = children(node)
+            .into_iter()
+            .any(|part| part.kind() == "property_delegate");
         let ty = children(declaration)
             .into_iter()
             .find(|part| TYPES.contains(&part.kind()))
-            .map(|ty| self.ty(ty));
-        let value = self.property_value(node);
+            .map(|ty| self.ty(ty))
+            .or_else(|| {
+                value
+                    .filter(|_| !delegated)
+                    .and_then(|value| self.value_type(value))
+            });
         let accessors = accessors(node);
         let getter = accessors
             .iter()
@@ -749,6 +806,9 @@ impl<'s> Lowerer<'s> {
             DefKind::Field
         };
         let index = self.declare(name, kind, owner, node);
+        if delegated {
+            self.out.opaque.push(index);
+        }
         let annotations = self.annotations(node);
         let implements = self.implements(node);
         let saved = self.code.begin(is_static && extended.is_none());

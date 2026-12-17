@@ -136,6 +136,47 @@ const r2 = require('./r2');
 }
 
 #[test]
+fn only_a_class_constructor_is_a_constructor() {
+    let lowered = lowered(
+        "src/queue.ts",
+        r#"
+export class Queue {
+  constructor(private limit: number) {}
+}
+export class Ring {
+  "constructor"() {}
+}
+export class Factory {
+  static constructor(): void {}
+}
+export class Table {
+  ["constructor"](): void {}
+}
+"#,
+    );
+    let constructors: Vec<(&str, bool)> = named(&lowered, "constructor")
+        .into_iter()
+        .map(|(_, decl)| {
+            let parent = decl.parent.map_or("", |parent| &lowered.decls[parent].name);
+            (parent, decl.def.constructor)
+        })
+        .collect();
+    assert_eq!(
+        constructors,
+        [("Queue", true), ("Ring", true), ("Factory", false),]
+    );
+    let (table, _) = decl(&lowered, "Table");
+    assert!(
+        lowered
+            .decls
+            .iter()
+            .filter(|decl| decl.parent == Some(table))
+            .all(|decl| !decl.def.constructor),
+        "a computed `constructor` is a method"
+    );
+}
+
+#[test]
 fn a_class_writes_fields_constructor_fields_accessors_and_methods() {
     let lowered = lowered(
         "src/queue.ts",

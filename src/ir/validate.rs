@@ -68,6 +68,9 @@ pub fn validate(workspace: &Workspace) -> Vec<String> {
         if def.kind == DefKind::Package && def.language.is_none() {
             problems.push(format!("package `{symbol}` has no language"));
         }
+        if def.constructor && def.kind != DefKind::Function {
+            problems.push(format!("`{symbol}` is a constructor but no function"));
+        }
         let types = def
             .ty
             .iter()
