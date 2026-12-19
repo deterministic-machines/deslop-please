@@ -4,7 +4,10 @@
 //! are its source files and its directories that hold source files; a file's
 //! lines are all of them, blank and comment lines too; test code counts like
 //! any other. A directory concerns a crate or module when one of its files is
-//! below it.
+//! below it. A directory that only holds package roots, as a flat Cargo
+//! workspace's `crates/` does, is not wide however many packages it holds:
+//! each package's name is the lookup path, and grouping them would hide it.
+//! The directories inside each package are checked as usual.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,10 +43,59 @@ pub fn check(program: &Program, scope: Option<NodeId>) -> Vec<Diagnostic> {
     diagnostics.extend(
         directories
             .iter()
-            .filter(|(_, (members, below))| *below && members.len() > MOST_MEMBERS)
+            .filter(|(directory, (members, below))| {
+                *below
+                    && members.len() > MOST_MEMBERS
+                    && !holds_only_packages(program, directory, members)
+            })
             .map(|(directory, (members, _))| wide_directory(program, directory, members)),
     );
     diagnostics
+}
+
+/// Whether every member of `directory` is the root of a distinct package:
+/// a directory whose source files all belong to one package, and which holds
+/// every source file of that package. A member that is a file, holds files
+/// of several packages, or holds only part of a package makes the directory
+/// a mixed one, checked as usual.
+fn holds_only_packages(program: &Program, directory: &str, members: &BTreeSet<&str>) -> bool {
+    let inside = if directory.is_empty() {
+        String::new()
+    } else {
+        format!("{directory}/")
+    };
+    let mut packages = BTreeSet::new();
+    for member in members {
+        if !member.ends_with('/') {
+            return false;
+        }
+        let root = format!("{inside}{member}");
+        let mut package = None;
+        for file in program
+            .files
+            .iter()
+            .filter(|file| file.path.starts_with(&root))
+        {
+            let Some(owner) = program.tree.package_of(file.module) else {
+                return false;
+            };
+            match package {
+                None => package = Some(owner),
+                Some(found) if found != owner => return false,
+                Some(_) => {}
+            }
+        }
+        let Some(package) = package else {
+            return false;
+        };
+        let spills_out = program.files.iter().any(|file| {
+            program.tree.package_of(file.module) == Some(package) && !file.path.starts_with(&root)
+        });
+        if spills_out || !packages.insert(package) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Each directory that holds `path`, outermost first, `""` for the root, with
@@ -273,6 +325,49 @@ mod tests {
         assert_eq!(keys(&sample, Some(modules[0])), both);
         assert_eq!(keys(&sample, Some(modules[1])), ["wide-directory src/"]);
         assert_eq!(keys(&sample, Some(q)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_directory_of_package_roots_is_not_wide() {
+        let mut sample = Sample::new();
+        let mut first = None;
+        for n in 1..=16 {
+            let tree = &mut sample.program.tree;
+            let package = tree.child(tree.root(), NodeKind::Package, &format!("member{n}"));
+            first.get_or_insert(package);
+            sample.file(package, &format!("crates/member{n}/src/lib.rs"), 1);
+        }
+        assert_eq!(keys(&sample, None), Vec::<String>::new());
+        // Inside a package, the check still applies.
+        let first = first.expect("sixteen packages were made");
+        for name in letters(15) {
+            sample.file(first, &format!("crates/member1/src/{name}.rs"), 1);
+        }
+        assert_eq!(keys(&sample, None), ["wide-directory crates/member1/src/"]);
+    }
+
+    #[test]
+    fn a_mixed_directory_of_packages_is_wide() {
+        let mut sample = Sample::new();
+        for n in 1..=16 {
+            let tree = &mut sample.program.tree;
+            let package = tree.child(tree.root(), NodeKind::Package, &format!("member{n}"));
+            sample.file(package, &format!("crates/member{n}/src/lib.rs"), 1);
+            if n == 1 {
+                // A source file beside the packages makes `crates/` mixed.
+                sample.file(package, "crates/shared.rs", 1);
+            }
+        }
+        assert_eq!(keys(&sample, None), ["wide-directory crates/"]);
+    }
+
+    #[test]
+    fn directories_of_one_package_are_wide() {
+        let (mut sample, p) = crate_p();
+        for name in letters(16) {
+            sample.file(p, &format!("src/{name}/mod.rs"), 1);
+        }
+        assert_eq!(keys(&sample, None), ["wide-directory src/"]);
     }
 
     #[test]
