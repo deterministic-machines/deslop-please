@@ -639,6 +639,49 @@ fn a_long_file_and_a_wide_directory_are_reported_until_they_are_split() {
 }
 
 #[test]
+fn a_flat_cargo_workspace_of_many_members_is_not_wide() {
+    let workspace = Path::new(env!("CARGO_TARGET_TMPDIR")).join("flat_workspace");
+    if workspace.exists() {
+        std::fs::remove_dir_all(&workspace).unwrap();
+    }
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    for n in 1..=16 {
+        let member = workspace.join(format!("crates/member{n}"));
+        std::fs::create_dir_all(member.join("src")).unwrap();
+        std::fs::write(
+            member.join("Cargo.toml"),
+            format!("[package]\nname = \"member{n}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        std::fs::write(member.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+    }
+    let result = run(&workspace, &["--lang", "rust"]);
+    assert_eq!(result.code, Some(0), "{}", result.stdout);
+    assert!(result.stdout.contains(&format!("{TOOL}: ok")));
+
+    // A wide directory inside one member is still reported.
+    let src = workspace.join("crates/member1/src");
+    let declared: String = (1..=15).map(|n| format!("mod part{n};\n")).collect();
+    std::fs::write(src.join("lib.rs"), declared).unwrap();
+    for n in 1..=15 {
+        std::fs::write(
+            src.join(format!("part{n}.rs")),
+            format!("pub struct Part{n};\n"),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        configured_keys(&workspace, &["--lang", "rust"]),
+        ["wide-directory crates/member1/src/"]
+    );
+}
+
+#[test]
 fn the_allow_file_suppresses_only_existing_entries_and_notes_what_is_fixed() {
     let workspace = workspace("field_leak", None, "allow");
     let allow = workspace.with_extension("allow");
