@@ -53,7 +53,7 @@ fn is_lifetime(ty: &ir::Type) -> bool {
 pub(super) fn written(language: Language, ty: &ir::Type) -> Option<Written> {
     match language {
         Language::Go => go_written(ty),
-        Language::Python => python_written(ty),
+        Language::Python | Language::GDScript => python_written(ty),
         Language::TypeScript => typescript_written(ty),
         Language::Rust => rust_written(ty),
         // C++ looks up types in the including file and its lexical namespace.

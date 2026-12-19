@@ -54,6 +54,18 @@ const GO: &[(&str, Clock)] = &[
     ("testing/synctest.Run", Fake),
 ];
 
+/// Godot's clocks, and the waits a script starts on them. A timer a node
+/// makes, `get_tree().create_timer`, is called on a value no name gives,
+/// and is not here.
+const GDSCRIPT: &[(&str, Clock)] = &[
+    ("OS.delay_msec", Real),
+    ("OS.delay_usec", Real),
+    ("Time.get_ticks_msec", Real),
+    ("Time.get_ticks_usec", Real),
+    ("Time.get_unix_time_from_system", Real),
+    ("Time.get_datetime_dict_from_system", Real),
+];
+
 const PYTHON: &[(&str, Clock)] = &[
     ("time.sleep", Real),
     ("asyncio.sleep", Real),
@@ -194,6 +206,7 @@ fn keeping_time(language: Language) -> &'static [(&'static str, Clock)] {
         Language::TypeScript => TYPESCRIPT,
         Language::Swift => SWIFT,
         Language::Java | Language::Kotlin => JVM,
+        Language::GDScript => GDSCRIPT,
     }
 }
 
