@@ -1,0 +1,11 @@
+; Engine configuration file.
+config_version=5
+
+[application]
+
+config/name="Fixture"
+
+[autoload]
+
+Game="*res://scripts/core/game.gd"
+Menu="*res://scenes/menu.tscn"

@@ -1,5 +1,5 @@
 //! End-to-end tests of `deslop-please` on small workspaces across Rust,
-//! TypeScript/JavaScript, Go, Python, Swift, Java and Kotlin.
+//! TypeScript/JavaScript, Go, Python, Swift, Java, Kotlin and GDScript.
 //!
 //! A fixture family is a base workspace in `tests/fixtures/<family>` and its
 //! variants in `tests/variants/<family>/<variant>`, each holding only the files
@@ -1372,6 +1372,10 @@ fn a_byte_order_mark_before_a_manifest_changes_no_finding() {
         ("go", &["go.mod"][..]),
         ("typescript", &["package.json"][..]),
         ("mixed", &["go.mod", "package.json", "web/package.json"][..]),
+        (
+            "gdscript",
+            &["project.godot", "scripts/core/run_queue.gd"][..],
+        ),
     ] {
         let plain = keys(&workspace(
             fixture,
@@ -1651,7 +1655,7 @@ fn outside_a_workspace_or_with_a_missing_language_reports_error() {
     assert_eq!(outside.code, Some(2));
     assert!(
         outside.stderr.contains(
-            "no Rust, TypeScript, Go, Python, Swift, Java, Kotlin or C++ workspace found"
+            "no Rust, TypeScript, Go, Python, Swift, Java, Kotlin, C++ or GDScript workspace found"
         ),
         "{}",
         outside.stderr
@@ -1687,6 +1691,36 @@ fn swift_workspace_reports_field_leaks_and_time_in_test_without_spawning_swift()
             "field-leak Core/Queue/Queue::items",
             "time-in-test ShopTests/ShopTests::testPushWaits",
         ]
+    );
+}
+
+/// A Godot project: an autoload and a `class_name` are global, a `preload`
+/// names a script, `addons` and a `.gdignore`d directory are not read.
+#[test]
+fn gdscript_project_reports_leaks_cycles_and_clocks() {
+    let godot = workspace("gdscript", None, "gdscript-end-to-end");
+    let result = run_without_path(&godot, &["--lang", "gdscript"]);
+    assert_eq!(result.code, Some(1), "stderr: {}", result.stderr);
+    assert_eq!(
+        keys(&godot),
+        [
+            "field-leak scripts/core/game/Game::_secret",
+            "field-leak scripts/core/game/Game::money",
+            "field-leak scripts/core/game/Game::queue",
+            "field-leak scripts/core/run_queue/RunQueue::head",
+            "field-leak scripts/core/run_queue/RunQueue::items",
+            "module-cycle scripts/ui,scripts/world",
+            "time-in-test tests/test_queue/test_full",
+        ]
+    );
+    let money = result
+        .stdout
+        .split("error[")
+        .find(|diagnostic| diagnostic.contains("`Game::money`"))
+        .expect("the leak of Game::money");
+    assert!(
+        money.contains("2 places in 2 modules") && !money.contains("addons"),
+        "{money}"
     );
 }
 

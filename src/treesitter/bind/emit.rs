@@ -580,6 +580,15 @@ impl Binder {
                 .join(".");
             return (!self.symbols.contains(&symbol)).then_some(symbol);
         }
+        // A GDScript import names a script of the workspace, never a path
+        // outside it: a name outside is an engine class or singleton.
+        if site.reader.language == Language::GDScript {
+            if rest.is_empty() || imported(site, first).is_some() {
+                return None;
+            }
+            let symbol = path.join(".");
+            return (!self.symbols.contains(&symbol)).then_some(symbol);
+        }
         if site.reader.language == Language::Python {
             let mut full = match imported(site, first) {
                 Some(full) => full,

@@ -1,6 +1,7 @@
 //! Language frontend abstraction and workspace layout discovery types.
 
 pub mod cpp;
+pub mod gdscript;
 pub mod go;
 pub(crate) mod jvm;
 pub mod python;
@@ -91,7 +92,7 @@ pub enum ResolvedImport {
 }
 
 /// Language frontend trait implemented by the Rust, TypeScript, Go, Python,
-/// Swift, Java, Kotlin and C++ frontends.
+/// Swift, Java, Kotlin, C++ and GDScript frontends.
 pub trait LanguageFrontend: Sync {
     fn language(&self) -> Language;
 

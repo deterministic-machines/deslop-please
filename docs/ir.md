@@ -120,6 +120,11 @@ of the file's `globs`, which say where a name written as it is may come
 from: `java.time.Instant.now` is `Instant.now` read through `java.time`. It
 writes none for a path into a package of the workspace.
 
+In GDScript, a name outside the workspace is an engine class or singleton,
+written as it is when it has more than one segment: `Time.get_ticks_msec`.
+It writes none for a name one segment long, nor for one a script of the
+workspace gives through `class_name`, an autoload or a `preload`.
+
 ## Def
 
 One for each package, module, type, `impl` block, function, field, variant and
@@ -501,6 +506,30 @@ only holds its parts.
   operand.
 - A function pointer has form `pointer`. Its pointee is `fn` with two
   arguments, the tuple of parameter types and the return type.
+
+### GDScript
+
+- The directory holding `project.godot` is the root. Each of its top-level
+  directories is a `package`, the directories below are `module`s, and each
+  script is a module of its own. `addons`, the editor's caches and a
+  directory with a `.gdignore` are not read. A `test`, `tests` or `autotest`
+  directory, and a `test_*.gd` or `*_test.gd` script, hold test code.
+- A script is a `type` def of its module, named by its `class_name`, else
+  its autoload, else its file in `PascalCase`. What it `extends` is a bound
+  and a supertype, whose members it has. A `var` is a field, a `const` and a
+  value of an unnamed `enum` a constant, a `func` and a `signal` a function.
+  A named `enum` is a type of the module with variants, and an inner `class`
+  a type of the module. A name with a leading `_` is not `exported`.
+- A `func` that is not `static` takes `self` as an object receiver. A member
+  named without `self.`, and a name no local or global gives in a script
+  that extends one of the workspace, is a `field` of `local self`. A setter
+  and a getter are closures in the type's body.
+- A name that a `class_name` or an autoload of `project.godot` makes global,
+  a constant that `preload`s or `load`s a script, and an `extends` by path
+  import the type the script is. `T.new(a)` is a call of an `other` named
+  `new` holding `T`. `as` is a `view`, and a local cast with it has its type.
+- A built-in type whose values are copied (`int`, `String`, `Vector3`) is
+  shared by no one; any other type is an object.
 
 ## Encoding
 

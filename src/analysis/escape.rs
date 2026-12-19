@@ -71,7 +71,7 @@ pub(super) fn mark(program: &mut Program, code: &Code<'_>) {
 
 /// Whether code at `site` can see `field`: inside its module in Rust, inside
 /// its package in Go, Java, Kotlin and C++, inside its file in Swift
-/// (`private`/`fileprivate`), anywhere in TypeScript and Python. A Java or
+/// (`private`/`fileprivate`), anywhere in TypeScript, Python and GDScript. A Java or
 /// Kotlin package is the build module, which holds every place a field that is
 /// package-private, `internal` or `private` can be named.
 fn seen_from(
@@ -92,7 +92,7 @@ fn seen_from(
             (Some(field_file), Some(site_file)) => field_file == site_file,
             _ => tree.package_of(site.from) == tree.package_of(owner),
         },
-        Some(Language::TypeScript | Language::Python) | None => true,
+        Some(Language::TypeScript | Language::Python | Language::GDScript) | None => true,
     }
 }
 

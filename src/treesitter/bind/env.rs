@@ -159,12 +159,14 @@ impl Reader<'_> {
         match (self.language, node.kind) {
             (Language::Go, Kind::Local) if Some(node.name()) == self.receiver => Recv::SelfValue,
             (Language::Go, Kind::Name) => Recv::Path(self.segments(node.name())),
-            // A Python name is a path when it is a class's, as its capital
-            // says, or an import's; otherwise a variable of its module.
-            (Language::Python, Kind::Name | Kind::Local) if node.name() == "self" => {
+            // A Python or GDScript name is a path when it is a class's, as its
+            // capital says, or an import's; otherwise a variable of its module.
+            (Language::Python | Language::GDScript, Kind::Name | Kind::Local)
+                if node.name() == "self" =>
+            {
                 Recv::SelfValue
             }
-            (Language::Python, Kind::Name)
+            (Language::Python | Language::GDScript, Kind::Name)
                 if node.name().chars().next().is_some_and(char::is_uppercase)
                     || self.imported(node.name()) =>
             {
@@ -246,17 +248,21 @@ impl Reader<'_> {
             (
                 Language::Go
                 | Language::Python
+                | Language::GDScript
                 | Language::TypeScript
                 | Language::Swift
                 | Language::Java
                 | Language::Kotlin,
                 Kind::Local,
             ) => Callee::Path(vec![node.name().to_owned()]),
-            // `new X()` calls what `X` names.
-            (Language::TypeScript | Language::Java, Kind::Other) if node.name() == "new" => node
-                .children
-                .first()
-                .map_or(Callee::Path(Vec::new()), |made| self.callee(made)),
+            // `new X()` and GDScript's `X.new()` call what `X` names.
+            (Language::TypeScript | Language::Java | Language::GDScript, Kind::Other)
+                if node.name() == "new" =>
+            {
+                node.children
+                    .first()
+                    .map_or(Callee::Path(Vec::new()), |made| self.callee(made))
+            }
             // A Go index in call position may supply a type argument.
             (Language::Go, Kind::Index) if node.name().is_empty() => node
                 .children
@@ -294,7 +300,10 @@ impl Reader<'_> {
                 Some(Value::Chain { base, fields })
             }
             Kind::Local | Kind::Name
-                if matches!(self.language, Language::Go | Language::Python) =>
+                if matches!(
+                    self.language,
+                    Language::Go | Language::Python | Language::GDScript
+                ) =>
             {
                 Some(Value::Var(node.name().to_owned()))
             }
@@ -305,7 +314,13 @@ impl Reader<'_> {
             }
             // Taking a Go address preserves the underlying type for lookup.
             Kind::Ref | Kind::Address => self.value(node.children.first()?),
-            _ if matches!(self.language, Language::Go | Language::Python) => None,
+            _ if matches!(
+                self.language,
+                Language::Go | Language::Python | Language::GDScript
+            ) =>
+            {
+                None
+            }
             _ => self.value(self.wrapped(node)?),
         }
     }
@@ -415,12 +430,16 @@ impl Binder {
     }
 
     /// Record Kotlin extensions (with the workspace type they extend, if any) and
-    /// Java/Kotlin type supertypes across all files first, then infer untyped
-    /// field types once every type's hierarchy and extensions are known.
+    /// Java, Kotlin and GDScript type supertypes across all files first, then
+    /// infer untyped field types once every type's hierarchy and extensions
+    /// are known.
     pub(super) fn bind_jvm(&mut self, files: &[Lowered]) {
         // Pass 1: extensions and supertypes across all JVM files.
         for (index, file) in files.iter().enumerate() {
-            if !matches!(file.language, Language::Java | Language::Kotlin) {
+            if !matches!(
+                file.language,
+                Language::Java | Language::Kotlin | Language::GDScript
+            ) {
                 continue;
             }
             for (at, decl) in file.decls.iter().enumerate() {
@@ -492,7 +511,10 @@ impl Binder {
         for _ in 0..4 {
             let mut changed = false;
             for (index, file) in files.iter().enumerate() {
-                if !matches!(file.language, Language::Java | Language::Kotlin) {
+                if !matches!(
+                    file.language,
+                    Language::Java | Language::Kotlin | Language::GDScript
+                ) {
                     continue;
                 }
                 let reader = Reader {
@@ -513,8 +535,8 @@ impl Binder {
                     let place = self.place(index, decl.scope);
                     let env: Env = self
                         .self_type(entry)
-                        .map(|ty| ("this".to_owned(), ty))
                         .into_iter()
+                        .flat_map(|ty| [("this".to_owned(), ty), ("self".to_owned(), ty)])
                         .collect();
                     if let Some(ty) =
                         self.init_type(reader, place, &env, &Init::Value(body.clone()))

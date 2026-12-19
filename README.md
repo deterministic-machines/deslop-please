@@ -27,7 +27,7 @@ Nix:
 nix run github:deterministic-machines/deslop-please
 ```
 
-Supports Rust, TypeScript, JavaScript, Go, Python, Swift, Java, Kotlin and C++. More languages are welcome as long as they have a [`tree-sitter`](https://tree-sitter.github.io/tree-sitter/) grammar.
+Supports Rust, TypeScript, JavaScript, Go, Python, Swift, Java, Kotlin, C++ and GDScript. More languages are welcome as long as they have a [`tree-sitter`](https://tree-sitter.github.io/tree-sitter/) grammar.
 
 ```bash
 > deslop-please
@@ -47,7 +47,7 @@ error[field-leak]: `RunQueue::items` is known outside `RunQueue`: 4 places in 2 
 deslop-please: 65535 errors, well done!
 ```
 
-Pass `--lang` to check one language (`rust`, `typescript`/`ts`/`js`, `go`, `python`/`py`, `swift`, `java`, `kotlin`/`kt`, `cpp`/`c++`):
+Pass `--lang` to check one language (`rust`, `typescript`/`ts`/`js`, `go`, `python`/`py`, `swift`, `java`, `kotlin`/`kt`, `cpp`/`c++`, `gdscript`/`gd`):
 
 ```bash
 deslop-please --lang ts
@@ -70,6 +70,13 @@ configured include paths are outside this initial coverage. Clock checks
 recognize qualified uses of standard chrono clocks and thread sleeps in
 `test/`, `tests/`, and files whose names begin with `test_` or whose stems end
 with `_test` or `_tests`.
+
+For GDScript, run `deslop-please --lang gdscript` in or below the directory
+holding `project.godot`, which is the workspace root. Each script is a module
+holding one type; `class_name`, autoloads, `preload`/`load` constants and
+`extends` by path are read as imports of the script they name. `addons/`, the
+editor's caches and directories with a `.gdignore` are not read. Engine types
+and members are not modelled, so only workspace scripts resolve.
 
 ### It's not my fault 
 

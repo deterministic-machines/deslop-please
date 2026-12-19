@@ -1,5 +1,5 @@
 //! Architectural linter for Rust, TypeScript/JavaScript, Go, Python, Swift,
-//! Java, Kotlin and C++ workspaces: enforces deep modules and narrow interfaces.
+//! Java, Kotlin, C++ and GDScript workspaces: enforces deep modules and narrow interfaces.
 
 mod allow;
 mod analysis;
@@ -66,13 +66,14 @@ fn usage() -> String {
         "\
 usage: {TOOL} [crate_or_mod] [--allow <path>] [--update-allow <path>]
        [--ignore <lint>]
-       [--lang <rust|typescript|go|python|swift|java|kotlin|cpp>] [--target <triple>]
+       [--lang <rust|typescript|go|python|swift|java|kotlin|cpp|gdscript>]
+       [--target <triple>]
        [-F, --features <features>] [--all-features] [--no-default-features]
        [--json | --sarif] [--write-ir <path> | --from-ir <path>]
 
 Runs the lints (module-cycle, tangle, field-leak, shallow-module,
 wide-directory, long-file, time-in-test) on the Rust, TypeScript/JavaScript,
-Go, Python, Swift, Java, Kotlin and C++ workspace.
+Go, Python, Swift, Java, Kotlin, C++ and GDScript workspace.
 
 options:
   <crate_or_mod>               check only one crate, package, or module
@@ -82,9 +83,9 @@ options:
                                or as a comma-separated list (e.g. wide-directory)
   --lang <lang>                read only this language: `rust`, `typescript`
                                (`ts`, `js`, `javascript`), `go`, `python`
-                               (`py`), `swift`, `java`, `kotlin` (`kt`), or `cpp` (`c++`); may
-                               be given more than once; the default reads every
-                               language found
+                               (`py`), `swift`, `java`, `kotlin` (`kt`), `cpp`
+                               (`c++`), or `gdscript` (`gd`); may be given more
+                               than once; the default reads every language found
   --json                       write diagnostics as JSON to stdout
   --sarif                      write diagnostics as SARIF 2.1.0 to stdout
   --write-ir <path>            write the workspace's IR to <path> (see
@@ -208,7 +209,7 @@ fn parse_arguments(arguments: &[String]) -> Result<Options, String> {
                 for name in value.split(',').filter(|name| !name.is_empty()) {
                     let language = Language::parse(name).ok_or_else(|| {
                         format!(
-                            "'{name}' is not a language: use 'rust', 'typescript', 'go', 'python', 'swift', 'java', 'kotlin' or 'cpp'"
+                            "'{name}' is not a language: use 'rust', 'typescript', 'go', 'python', 'swift', 'java', 'kotlin', 'cpp' or 'gdscript'"
                         )
                     })?;
                     if !options.languages.contains(&language) {
