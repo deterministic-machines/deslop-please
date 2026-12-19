@@ -117,6 +117,27 @@ pub(crate) fn discover(
         };
         package_modules(layout, root, &spec, configuration);
     }
+    // A renamed dependency is known only once every package it may name
+    // is registered, and only the depending package may write the name.
+    for (directory, manifest) in &members {
+        let Some(spec) = package_spec(directory, manifest) else {
+            continue;
+        };
+        let Some(&from) = layout.package_names.get(&spec.name) else {
+            continue;
+        };
+        for (alias, package) in
+            features::renamed_dependencies(root, &root_manifest, directory, manifest)
+        {
+            if let Some(&target) = layout.package_names.get(&package) {
+                layout
+                    .package_aliases
+                    .entry(from)
+                    .or_default()
+                    .insert(alias, target);
+            }
+        }
+    }
     Ok(())
 }
 

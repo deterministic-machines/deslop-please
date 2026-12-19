@@ -41,6 +41,11 @@ pub struct WorkspaceLayout {
     pub file_to_module: HashMap<String, NodeId>,
     /// Map from package name (and crate-normalized snake_case name for Rust) to package `NodeId`.
     pub package_names: HashMap<String, NodeId>,
+    /// By depending package, the name a renamed dependency is written
+    /// under (`a = { package = "aa", .. }` lets that package write `a::`)
+    /// and the package it names. A rename is local to the depending
+    /// package, so it cannot live in `package_names`.
+    pub package_aliases: HashMap<NodeId, HashMap<String, NodeId>>,
     /// The files of benchmark targets, by workspace-relative path: test
     /// code whose work is to time what it runs.
     pub benchmarks: HashSet<String>,
@@ -57,9 +62,20 @@ impl WorkspaceLayout {
             files: Vec::new(),
             file_to_module: HashMap::new(),
             package_names: HashMap::new(),
+            package_aliases: HashMap::new(),
             benchmarks: HashSet::new(),
             crate_roots: HashMap::new(),
         }
+    }
+
+    /// The package `name` names as code in package `from` writes it: a
+    /// dependency that package renamed wins over the workspace-wide name.
+    pub fn package_named(&self, from: NodeId, name: &str) -> Option<NodeId> {
+        self.package_aliases
+            .get(&from)
+            .and_then(|aliases| aliases.get(name))
+            .copied()
+            .or_else(|| self.package_names.get(name).copied())
     }
 }
 

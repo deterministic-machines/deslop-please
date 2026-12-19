@@ -182,6 +182,7 @@ struct Binder {
     /// Imports of members of classes, until types know their members.
     member_imports: Vec<scope::MemberImport>,
     package_names: HashMap<String, NodeId>,
+    package_aliases: HashMap<NodeId, HashMap<String, NodeId>>,
     /// C++ lookup uses declarations in the file and its transitive headers.
     cpp_visible: HashMap<usize, HashMap<usize, usize>>,
     cpp_names: HashMap<String, Vec<usize>>,
@@ -198,6 +199,7 @@ impl Binder {
     fn new(layout: WorkspaceLayout) -> Binder {
         Binder {
             package_names: layout.package_names.clone(),
+            package_aliases: layout.package_aliases.clone(),
             layout,
             tree: Tree::new(),
             files: Vec::new(),
@@ -242,6 +244,16 @@ impl Binder {
         (0..self.entries.len())
             .filter(|entry| !self.redeclarations.contains_key(entry))
             .collect()
+    }
+
+    /// The package `name` names as code in package `from` writes it: a
+    /// dependency that package renamed wins over the workspace-wide name.
+    fn package_named(&self, from: NodeId, name: &str) -> Option<NodeId> {
+        self.package_aliases
+            .get(&from)
+            .and_then(|aliases| aliases.get(name))
+            .copied()
+            .or_else(|| self.package_names.get(name).copied())
     }
 
     /// The module `scope` of file `file` is.

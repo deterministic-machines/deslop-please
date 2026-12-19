@@ -72,8 +72,8 @@ fn resolve_path(
         "crate" => from_file.package_id,
         "self" => from_module,
         "super" => parent(from_module)?,
-        name => match layout.package_names.get(name) {
-            Some(&package) => package,
+        name => match layout.package_named(from_file.package_id, name) {
+            Some(package) => package,
             None => child(from_module, name)
                 .or_else(|| tree.find_child_by_name(from_file.module_id, name))
                 .or_else(|| tree.find_child_by_name(from_file.package_id, name))?,

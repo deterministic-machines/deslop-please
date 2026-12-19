@@ -57,6 +57,30 @@ pub(crate) fn path_dependencies(
         .collect()
 }
 
+/// The dependencies `manifest` renames with `package = ".."`, as the name
+/// its code writes (with `-` normalised to `_`, as a crate name is) and
+/// the package that name stands for, in any dependency table, target
+/// tables included, and inherited from `[workspace.dependencies]` alike.
+pub(crate) fn renamed_dependencies(
+    root: &Path,
+    root_manifest: &Value,
+    directory: &Path,
+    manifest: &Value,
+) -> Vec<(String, String)> {
+    let shared = root_manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(Value::as_table);
+    dependency_entries(manifest, &|_| true)
+        .into_iter()
+        .filter_map(|(dependency, entry)| {
+            let (_, spec) = resolve_spec(root, directory, shared, dependency, entry);
+            let package = spec.package?;
+            Some((dependency.replace('-', "_"), package.to_owned()))
+        })
+        .collect()
+}
+
 /// The features that dependents request of the package in `directory`.
 pub(crate) fn requested_for(directory: &Path) -> BTreeSet<String> {
     let key = key(directory);
