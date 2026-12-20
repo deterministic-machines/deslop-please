@@ -592,10 +592,14 @@ impl Binder {
         // library, comes into it from another crate, though the two share
         // the package's node.
         let place = match target {
-            Target::Module(node) if self.package_names.get(first) == Some(&node) => Place {
-                module: self.tree.root(),
-                ..place
-            },
+            Target::Module(node)
+                if self.package_named(self.package_root(place.module), first) == Some(node) =>
+            {
+                Place {
+                    module: self.tree.root(),
+                    ..place
+                }
+            }
             _ => place,
         };
         for segment in rest {
@@ -732,9 +736,8 @@ impl Binder {
         {
             return Some(Target::Entry(entry));
         }
-        self.package_names
-            .get(name)
-            .map(|&node| Target::Module(node))
+        self.package_named(self.package_root(module), name)
+            .map(Target::Module)
     }
 
     /// Whether code at `place` sees `name` as something other than a

@@ -665,7 +665,9 @@ impl Binder {
             return (!self.symbols.contains(&symbol) && symbol != ASK).then_some(symbol);
         }
         if matches!(first.as_str(), "crate" | "self" | "super" | "Self" | "")
-            || self.package_names.contains_key(first)
+            || self
+                .package_named(self.package_root(site.place.module), first)
+                .is_some()
         {
             return None;
         }
@@ -677,9 +679,10 @@ impl Binder {
         if full
             .first()
             .is_some_and(|first| matches!(first.as_str(), "crate" | "self" | "super"))
-            || full
-                .first()
-                .is_some_and(|first| self.package_names.contains_key(first))
+            || full.first().is_some_and(|first| {
+                self.package_named(self.package_root(site.place.module), first)
+                    .is_some()
+            })
         {
             return None;
         }
