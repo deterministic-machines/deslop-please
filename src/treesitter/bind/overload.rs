@@ -1,4 +1,4 @@
-//! Overloads: Java and Kotlin functions of one name, written in one class,
+//! Overloads: Java, Kotlin and C# functions of one name, written in one class,
 //! or at the top of one package for one receiver. A name finds one of them;
 //! a call then names the one that takes as many arguments as it gives, with
 //! no regard to their types. When the count leaves more than one, or none,
@@ -26,7 +26,7 @@ pub(super) struct Overload {
 }
 
 impl Overload {
-    fn of(entry: usize, decl: &Decl) -> Overload {
+    pub(super) fn of(entry: usize, decl: &Decl) -> Overload {
         // `this`, a receiver or what an extension extends, is no argument.
         let params = decl.def.params.iter().filter(|param| param.name != "this");
         let given = params.clone().count();
@@ -46,13 +46,13 @@ impl Overload {
         }
     }
 
-    fn takes(self, args: usize) -> bool {
+    pub(super) fn takes(self, args: usize) -> bool {
         self.least <= args && self.most.is_none_or(|most| args <= most)
     }
 }
 
 impl Binder {
-    /// The overloads of every Java and Kotlin function that has any.
+    /// The overloads of every Java, Kotlin and C# function that has any.
     pub(super) fn add_overloads(&mut self, files: &[Lowered]) {
         // Extensions of different types are different functions, not
         // overloads of one: `String.twice()` and `Int.twice()`.
@@ -71,7 +71,10 @@ impl Binder {
         );
         let mut sets: HashMap<Key, Vec<Overload>> = HashMap::new();
         for (index, file) in files.iter().enumerate() {
-            if !matches!(file.language, Language::Java | Language::Kotlin) {
+            if !matches!(
+                file.language,
+                Language::Java | Language::Kotlin | Language::CSharp
+            ) {
                 continue;
             }
             for (at, decl) in file.decls.iter().enumerate() {
@@ -80,6 +83,10 @@ impl Binder {
                 }
                 let entry = self.files[index].decls[at];
                 let found = &self.entries[entry];
+                // Another part of a `partial` method is no overload of it.
+                if found.decl != Some((index, at)) {
+                    continue;
+                }
                 let key = (
                     found.owner,
                     found.parent,
@@ -94,6 +101,12 @@ impl Binder {
                 self.overloads.insert(overload.entry, set.clone());
             }
         }
+    }
+
+    /// `entry` and its overloads, or none when it has none.
+    pub(super) fn overloads_of(&self, entry: usize) -> impl Iterator<Item = usize> + '_ {
+        let set = self.overloads.get(&entry).into_iter().flatten();
+        set.map(|overload| overload.entry)
     }
 
     /// The function a use of `entry` names: `entry` when it has no

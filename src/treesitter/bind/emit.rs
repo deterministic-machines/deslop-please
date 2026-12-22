@@ -757,7 +757,18 @@ impl Binder {
                     .1 = inline.line;
             }
             for (at, decl) in file.decls.into_iter().enumerate() {
-                decl_defs[context.decls[at]] = Some(decl.def);
+                let entry = context.decls[at];
+                let mut part = decl.def;
+                match &mut decl_defs[entry] {
+                    Some(def) => {
+                        // The def is where its entry was made.
+                        if self.entries[entry].decl == Some((index, at)) {
+                            std::mem::swap(def, &mut part);
+                        }
+                        join(def, part);
+                    }
+                    first => *first = Some(part),
+                }
             }
             out_files.push(ir::File {
                 path: file.path,
@@ -826,6 +837,38 @@ impl Binder {
     }
 }
 
+/// Add to `def` what another part of it says: a C# `partial` type is one def.
+/// What the other says is given the line of `def`, whose file it is not in.
+fn join(def: &mut ir::Def, mut part: ir::Def) {
+    fn move_node(node: &mut ir::Node, line: u32) {
+        node.line = line;
+        if let Some(ty) = &mut node.ty {
+            move_type(ty, line);
+        }
+        for child in &mut node.children {
+            move_node(child, line);
+        }
+    }
+    fn move_type(ty: &mut ir::Type, line: u32) {
+        ty.line = line;
+        for arg in &mut ty.args {
+            move_type(arg, line);
+        }
+    }
+    let line = def.line;
+    let nodes = part.annotations.iter_mut().chain(&mut part.body);
+    nodes.for_each(|node| move_node(node, line));
+    part.bounds.iter_mut().for_each(|ty| move_type(ty, line));
+    def.exported |= part.exported;
+    def.bounds.append(&mut part.bounds);
+    def.annotations.append(&mut part.annotations);
+    match (&mut def.body, part.body) {
+        (Some(body), Some(part)) => body.children.extend(part.children),
+        (body @ None, part) => *body = part,
+        _ => {}
+    }
+}
+
 /// The path `name` stands for at `site`, by an import in its module or in
 /// one around it in the same file.
 fn imported(site: &Site<'_>, name: &str) -> Option<Vec<String>> {
@@ -891,7 +934,7 @@ fn binding(import: &Import, language: Language) -> Option<(&str, Vec<String>)> {
 }
 
 /// The path a chain of fields on a name writes: `time.Sleep`.
-fn field_path(node: &ir::Node) -> Option<Vec<String>> {
+pub(super) fn field_path(node: &ir::Node) -> Option<Vec<String>> {
     let mut path = Vec::new();
     let mut current = node;
     while current.kind == Kind::Field {

@@ -1,0 +1,6 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Demo", "src\Demo\Demo.csproj", "{6B8B7C61-0F0E-4B0A-9C41-0D8C1C1A7E01}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Demo.Tests", "tests\Demo.Tests\Demo.Tests.csproj", "{6B8B7C61-0F0E-4B0A-9C41-0D8C1C1A7E02}"
+EndProject

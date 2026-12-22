@@ -120,6 +120,12 @@ of the file's `globs`, which say where a name written as it is may come
 from: `java.time.Instant.now` is `Instant.now` read through `java.time`. It
 writes none for a path into a package of the workspace.
 
+In C#, a name outside the workspace is written as the path an alias gives its
+first segment, then the rest, or as it is written when it has more than one
+segment: `Task.Delay`, `System.DateTime.UtcNow`, and `Clock.Now` after `using
+Clock = System.DateTimeOffset;` is `System.DateTimeOffset.Now`. It writes none
+for a path into a namespace or a type of the workspace.
+
 ## Def
 
 One for each package, module, type, `impl` block, function, field, variant and
@@ -501,6 +507,53 @@ only holds its parts.
   operand.
 - A function pointer has form `pointer`. Its pointee is `fn` with two
   arguments, the tuple of parameter types and the return type.
+
+### C#
+
+- A directory with a `.csproj` is a `package`, named by that file. The
+  segments of the namespaces its files declare are its modules, wherever the
+  files are, past the project's root namespace: in the project `Shop.Core`,
+  `namespace Shop.Core.Queue` is the module `Queue`. Files that a tool wrote
+  are left out.
+- Classes, structs, records, interfaces, enums, unions and delegates are
+  types. The parts of a `partial` type are one def, written where the part in
+  the file named for it is; what another part extends or runs has that line.
+  `Result` and `Result<T>` are two types. `public` and `protected`, and an
+  interface's members, are exported, when what they are in is.
+- A property that only stores a value is a field. One with code of its own, or
+  one an interface or an abstract class declares, is a function that takes
+  `this`, its getter's code before its setter's, with a parameter `value` when
+  it has a setter. So is an event, which other types only add handlers to.
+  An indexer is a function named `this[]`. What is `const`, or static and never
+  written again, is a constant.
+- A constructor is named `<init>`, and calls `base` or `this` first when it
+  says so. The parameters of a primary constructor are fields, a record's
+  exported ones. What a static constructor runs is the type's body, and the
+  statements at the top of a program are their file's.
+- A method written `override` or for an interface it names implements that.
+  One that has the name of a member of an interface of the workspace, which
+  its type implements, implements it too.
+- An extension method's first parameter is what it is called on, and is no
+  receiver; the functions of an `extension` block take the block's. A call
+  names one by what its value holds. When that is unknown, it names the only
+  extension of the name in scope, unless a type of the workspace has a member
+  of that name.
+- A name is looked up in the types around the code and what they extend, then
+  in the namespaces around it, the innermost first, then through the file's
+  and the project's `using`s, in the projects that its own refers to. A member
+  of the code's own type written alone is a `field` of `local this`.
+- A sequence is not its element: `List<Queue>` gives a `Queue` to `foreach`,
+  an index, `First()`, and the lambda of `Where`, and its `Count` is its own.
+  A dictionary gives its values, a `Task` what it is awaited for, a tuple and
+  a record their parts.
+- `new Queue { Limit = 2 }` is a `new` of an `init` for each member. With
+  arguments it is an `other` named `new` holding the call and then the
+  `init`s, as `with` holds its value and then them. `new()` makes the type
+  its declaration, or the function that returns it, writes.
+- `a?.b` is a `field` of `a`, and `x!` is `x`. A cast and `as` are views. `ref x`
+  and `out x` take an address, and `out var x` is a `let`. A pattern binds a
+  `let` for each name and holds a `field` for each member it reads. A query is
+  a `loop` named `query`, and a local function a closure bound by a `let`.
 
 ## Encoding
 
