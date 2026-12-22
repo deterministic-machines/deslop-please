@@ -55,6 +55,8 @@ pub(super) const TYPES: Types = Types {
     holders: &["Optional", "AtomicReference"],
     handed_out: &HANDED_OUT,
     scalars: &SCALARS,
+    state_types: &["Optional", "boolean", "Boolean"],
+    state_lits: &["true", "false", "null"],
     ..Types::EMPTY
 };
 

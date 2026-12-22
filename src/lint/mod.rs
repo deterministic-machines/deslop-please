@@ -10,6 +10,7 @@ mod distributive;
 mod layout;
 mod leaks;
 mod shallow;
+mod states;
 mod tangles;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -35,6 +36,7 @@ pub enum Lint {
     LongFile,
     TimeInTest,
     DistributiveSum,
+    StateSoup,
 }
 
 impl Lint {
@@ -48,6 +50,7 @@ impl Lint {
             Lint::LongFile => "long-file",
             Lint::TimeInTest => "time-in-test",
             Lint::DistributiveSum => "distributive-sum",
+            Lint::StateSoup => "state-soup",
         }
     }
 
@@ -61,6 +64,7 @@ impl Lint {
             "long-file" => Some(Lint::LongFile),
             "time-in-test" => Some(Lint::TimeInTest),
             "distributive-sum" => Some(Lint::DistributiveSum),
+            "state-soup" => Some(Lint::StateSoup),
             _ => None,
         }
     }
@@ -150,6 +154,7 @@ pub fn check(program: &Program, scope: Option<NodeId>) -> Vec<Diagnostic> {
     diagnostics.extend(layout::check(program, scope));
     diagnostics.extend(clocks::check(program, scope));
     diagnostics.extend(distributive::check(program, scope));
+    diagnostics.extend(states::check(program, scope));
     diagnostics.sort_by(|a, b| a.lint.cmp(&b.lint).then_with(|| a.key.cmp(&b.key)));
     diagnostics
 }

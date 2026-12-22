@@ -13,6 +13,7 @@ pub(super) const METHODS: Methods = Methods {
     mutates: &MUTATING,
     passes: &PASSES,
     overwrites: &OVERWRITES,
+    state_writes: &["take", "replace", "insert"],
     ..Methods::EMPTY
 };
 
@@ -97,6 +98,9 @@ pub(super) const TYPES: Types = Types {
     lender_endings: &[("ReadGuard", false), ("Guard", true), ("Mut", true)],
     plain: &PLAIN,
     scalars: &SCALARS,
+    state_types: &["Option", "bool"],
+    state_lits: &["true", "false", "None"],
+    state_constructors: &["Some"],
 };
 
 const SCALARS: [&str; 16] = [

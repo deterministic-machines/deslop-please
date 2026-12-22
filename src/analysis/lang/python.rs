@@ -37,6 +37,8 @@ pub(super) const METHODS: Methods = Methods {
 pub(super) const TYPES: Types = Types {
     plain: &PLAIN,
     scalars: &SCALARS,
+    state_types: &["Optional", "bool", "NoneType"],
+    state_lits: &["True", "False", "None"],
     ..Types::EMPTY
 };
 

@@ -23,6 +23,13 @@ pub(in crate::analysis) struct Types {
     /// Other types whose values are plain data: a borrow of a scalar or of
     /// one of these reads a value, no matter how the owning type keeps it.
     pub plain: &'static [&'static str],
+    /// Type names denoting boolean or optional state flags.
+    pub state_types: &'static [&'static str],
+    /// Literal names representing explicit state transitions (`true`, `false`,
+    /// `None`, `null`, `undefined`, `nil`).
+    pub state_lits: &'static [&'static str],
+    /// Constructor calls wrapping a present optional value (`Some`).
+    pub state_constructors: &'static [&'static str],
 }
 
 impl Types {
@@ -35,6 +42,9 @@ impl Types {
         lender_endings: &[],
         plain: &[],
         scalars: &[],
+        state_types: &[],
+        state_lits: &[],
+        state_constructors: &[],
     };
 
     /// Whether a type of this name lends what it was made from, and if so

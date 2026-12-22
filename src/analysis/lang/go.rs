@@ -14,6 +14,8 @@ pub(super) const METHODS: Methods = Methods {
 pub(super) const TYPES: Types = Types {
     plain: &PLAIN,
     scalars: &SCALARS,
+    state_types: &["bool"],
+    state_lits: &["true", "false", "nil"],
     ..Types::EMPTY
 };
 

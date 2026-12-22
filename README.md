@@ -112,6 +112,7 @@ deslop-please --from-ir workspace.ir.jsonl
     - `module-cycle` & `tangle`: what is the indented layer of abstraction? Which module should be at which layer?
     - `field-leak` & `shallow-module`: Why we have these fields/functions at all? What are the patterns of use? Can they be hidden behind a narrow interface? Don't fix each leak one at a time, fix them holistically.
     - `distributive-sum`: if every variant carries the same fields, lift those fields onto an outer struct.
+    - `state-soup`: when `Option` and `bool` fields are checked and updated in lockstep, replace them with one state enum so invalid combinations cannot be built.
     - `time-in-test`: what is the test waiting for? Wait for that itself, or pass the clock in and let the test set it.
     - Draw a diagram to help user understand the before and proposed after structure.
 ```
@@ -151,6 +152,12 @@ A test that sleeps or reads the clock is guessing at a timing the interface does
 When every variant of an enum repeats the same fields, every caller has to unpack that same header in every match arm.
 
 ![distributive-sum: before, DragEvent repeats node and before in Started, Committed and Cancelled; after, struct DragEvent holds node and before once over a smaller DragKind enum](docs/distributive-sum.svg)
+
+### state-soup
+
+Paired `Option` and `bool` fields that are checked and updated in lockstep leave room for combinations that should never happen.
+
+![state-soup: before, Vitality checks and writes crisis and dead in lockstep, leaving an invalid fourth combination; after, a three-variant State enum represents only valid states](docs/state-soup.svg)
 
 ## License
 

@@ -17,6 +17,8 @@ pub(super) const METHODS: Methods = Methods {
 pub(super) const TYPES: Types = Types {
     scalars: &SCALARS,
     plain: &["Date", "RegExp"],
+    state_types: &["boolean"],
+    state_lits: &["true", "false", "null", "undefined"],
     ..Types::EMPTY
 };
 

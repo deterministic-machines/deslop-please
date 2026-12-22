@@ -39,6 +39,8 @@ const PLAIN: [&str; 9] = [
 pub(super) const TYPES: Types = Types {
     scalars: &SCALARS,
     plain: &PLAIN,
+    state_types: &["Optional", "Bool"],
+    state_lits: &["true", "false", "nil"],
     ..Types::EMPTY
 };
 

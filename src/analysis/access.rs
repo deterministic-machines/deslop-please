@@ -21,6 +21,7 @@ pub(super) struct Methods {
     pub writes_first_argument: &'static [&'static str],
     pub passes: &'static [&'static str],
     pub overwrites: &'static [&'static str],
+    pub state_writes: &'static [&'static str],
 }
 
 impl Methods {
@@ -32,6 +33,7 @@ impl Methods {
         writes_first_argument: &[],
         passes: &[],
         overwrites: &[],
+        state_writes: &[],
     };
 
     fn call(&self, name: &str, arguments: usize) -> Access {
