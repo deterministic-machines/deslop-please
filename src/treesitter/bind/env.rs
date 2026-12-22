@@ -437,9 +437,8 @@ impl Binder {
                     let receiver = self.extended_type(place, &ty, self.self_type(entry));
                     let extended = outside_name(&ty);
                     let owner = self.entries[entry].owner;
-                    self.module_extensions
-                        .entry(owner)
-                        .or_default()
+                    self.module_mut(owner)
+                        .extensions
                         .entry(decl.name.clone())
                         .or_default()
                         .push(Extension {
@@ -479,7 +478,11 @@ impl Binder {
         }
         // A Kotlin call on a value of a type not known may call a member of
         // any workspace type.
-        if !self.module_extensions.is_empty() {
+        if self
+            .modules
+            .values()
+            .any(|scope| !scope.extensions.is_empty())
+        {
             self.member_names = self
                 .type_methods
                 .values()
@@ -812,9 +815,8 @@ impl Binder {
     /// Whether `entry` is a Kotlin extension.
     pub(super) fn is_extension(&self, entry: usize) -> bool {
         let found = &self.entries[entry];
-        self.module_extensions
-            .get(&found.owner)
-            .and_then(|names| names.get(&found.name))
+        self.module(found.owner)
+            .and_then(|scope| scope.extensions.get(&found.name))
             .is_some_and(|extensions| extensions.iter().any(|ext| ext.entry == entry))
     }
 
@@ -839,9 +841,8 @@ impl Binder {
     fn extension_levels(&self, place: Place, name: &str) -> Vec<(&[Extension], bool)> {
         let module = place.module;
         let declared_in = |owner: NodeId, name: &str| {
-            self.module_extensions
-                .get(&owner)
-                .and_then(|names| names.get(name))
+            self.module(owner)
+                .and_then(|scope| scope.extensions.get(name))
                 .map(|candidates| (candidates.as_slice(), owner != module))
         };
         let of_import = |imported: usize| {

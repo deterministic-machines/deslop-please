@@ -105,10 +105,12 @@ impl Binder {
 
     /// The symbol of a package or a module; `.` for the workspace.
     fn module_symbol(&self, module: NodeId) -> String {
-        self.module_entries.get(&module).map_or_else(
-            || self.tree.display(module),
-            |&entry| self.entries[entry].symbol.clone(),
-        )
+        self.module(module)
+            .and_then(|scope| scope.entry)
+            .map_or_else(
+                || self.tree.display(module),
+                |entry| self.entries[entry].symbol.clone(),
+            )
     }
 
     /// The symbol of every node and type in file `index` that asks for one.
@@ -717,9 +719,8 @@ impl Binder {
                     None => {
                         return at > 0
                             && self
-                                .module_decls
-                                .get(&module)
-                                .is_some_and(|decls| decls.contains_key(segment));
+                                .module(module)
+                                .is_some_and(|scope| scope.decls.contains_key(segment));
                     }
                 }
             }

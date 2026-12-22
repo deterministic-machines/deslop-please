@@ -57,9 +57,9 @@ impl Binder {
         // Extensions of different types are different functions, not
         // overloads of one: `String.twice()` and `Int.twice()`.
         let extended: HashMap<usize, (Option<usize>, &str)> = self
-            .module_extensions
+            .modules
             .values()
-            .flat_map(HashMap::values)
+            .flat_map(|scope| scope.extensions.values())
             .flatten()
             .map(|ext| (ext.entry, (ext.receiver, ext.extended.as_str())))
             .collect();
