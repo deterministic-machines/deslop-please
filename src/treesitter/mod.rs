@@ -89,8 +89,11 @@ fn load<T>(
     let mut frontends: Vec<&dyn LanguageFrontend> = all
         .into_iter()
         .filter(|frontend| {
-            (languages.is_empty() || languages.contains(&frontend.language()))
-                && frontend.detect(&root)
+            let requested = languages.contains(&frontend.language());
+            if !languages.is_empty() && !requested {
+                return false;
+            }
+            frontend.detect(&root) || (requested && frontend.detect_standalone(&root))
         })
         .collect();
     // A foreign workspace can contain C++ fixtures and vendored libraries.
