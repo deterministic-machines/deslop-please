@@ -11,7 +11,7 @@ use crate::lint::{Diagnostic, Lint, Location, Picture};
 const SCHEMA: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 const VERSION: &str = "2.1.0";
 
-const ALL_LINTS: [Lint; 9] = [
+const ALL_LINTS: [Lint; 10] = [
     Lint::ModuleCycle,
     Lint::Tangle,
     Lint::FieldLeak,
@@ -20,6 +20,7 @@ const ALL_LINTS: [Lint; 9] = [
     Lint::LongFile,
     Lint::TimeInTest,
     Lint::DistributiveSum,
+    Lint::SplitProduct,
     Lint::StateSoup,
 ];
 
@@ -84,6 +85,9 @@ fn short_description(lint: Lint) -> &'static str {
         Lint::LongFile => "A source file exceeds the maximum line count",
         Lint::TimeInTest => "A test waits for real time to pass or reads the real clock",
         Lint::DistributiveSum => "An enum repeats identical fields across its record variants",
+        Lint::SplitProduct => {
+            "A type splits into disconnected field-method clusters or parallel co-keyed maps/arrays"
+        }
         Lint::StateSoup => {
             "Option and bool fields are co-tested and lockstep-mutated instead of forming an enum"
         }

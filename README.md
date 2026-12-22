@@ -113,6 +113,7 @@ deslop-please --from-ir workspace.ir.jsonl
     - `field-leak` & `shallow-module`: Why we have these fields/functions at all? What are the patterns of use? Can they be hidden behind a narrow interface? Don't fix each leak one at a time, fix them holistically.
     - `distributive-sum`: if every variant carries the same fields, lift those fields onto an outer struct.
     - `state-soup`: when `Option` and `bool` fields are checked and updated in lockstep, replace them with one state enum so invalid combinations cannot be built.
+    - `split-product`: split a type whose fields break into unrelated halves, and merge parallel maps or arrays that share a key into one map of structs.
     - `time-in-test`: what is the test waiting for? Wait for that itself, or pass the clock in and let the test set it.
     - Draw a diagram to help user understand the before and proposed after structure.
 ```
@@ -158,6 +159,12 @@ When every variant of an enum repeats the same fields, every caller has to unpac
 Paired `Option` and `bool` fields that are checked and updated in lockstep leave room for combinations that should never happen.
 
 ![state-soup: before, Vitality checks and writes crisis and dead in lockstep, leaving an invalid fourth combination; after, a three-variant State enum represents only valid states](docs/state-soup.svg)
+
+### split-product
+
+Parallel maps indexed by the same keys split one record across separate tables, and a large type whose methods fall into unrelated groups welds two types into one.
+
+![split-product: before, SymTab keeps kinds, slots and flags in three parallel maps indexed by the same key; after, one entries map stores an Entry struct per key](docs/split-product.svg)
 
 ## License
 

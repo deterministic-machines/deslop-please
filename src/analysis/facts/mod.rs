@@ -2,9 +2,11 @@
 //! for the compositional lints.
 
 mod distributive;
+mod products;
 mod states;
 
 pub use distributive::VariantFieldFact;
+pub use products::{CoKeyedGroupFact, ContainerKind};
 pub use states::{CouplingKind, StatePairEvent};
 
 use super::code::Code;
@@ -14,12 +16,14 @@ use crate::ir::{self, Kind, Node};
 #[derive(Debug, Default)]
 pub struct Facts {
     pub variant_fields: Vec<VariantFieldFact>,
+    pub co_keyed_groups: Vec<CoKeyedGroupFact>,
     pub state_pairs: Vec<StatePairEvent>,
 }
 
 pub(super) fn extract(workspace: &ir::Workspace, program: &Program, code: &Code<'_>) -> Facts {
     Facts {
         variant_fields: distributive::extract(workspace, program),
+        co_keyed_groups: products::extract(workspace, program, code),
         state_pairs: states::extract(workspace, program, code),
     }
 }

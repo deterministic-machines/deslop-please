@@ -288,3 +288,206 @@ class ModelPool:
     assert!(py_keys[0].ends_with("ModelPool"), "{py_keys:?}");
     assert_ir_parity_with(&py_ws, "state_soup_py", &["--lang", "py"]);
 }
+
+#[test]
+fn split_product_catches_parallel_maps_and_disconnected_clusters() {
+    let toml = cargo_toml("split_prod");
+    let before = temp_workspace(
+        "split_before",
+        &[
+            ("Cargo.toml", &toml),
+            (
+                "src/lib.rs",
+                r#"
+use std::collections::HashMap;
+
+pub struct SymTab {
+    kinds: HashMap<String, u32>,
+    slots: HashMap<String, u32>,
+    flags: HashMap<String, bool>,
+}
+
+impl SymTab {
+    pub fn insert_all(&mut self, name: String, k: u32, s: u32, f: bool) {
+        self.kinds.insert(name.clone(), k);
+        self.slots.insert(name.clone(), s);
+        self.flags.insert(name, f);
+    }
+}
+
+pub struct TwoMaps {
+    a: HashMap<String, u32>,
+    b: HashMap<String, u32>,
+}
+
+impl TwoMaps {
+    pub fn put(&mut self, key: String, x: u32, y: u32) {
+        self.a.insert(key.clone(), x);
+        self.b.insert(key, y);
+    }
+}
+
+// Sparse per-kind side-tables indexed in mutually exclusive match arms must not
+// chain into a parallel-map diagnostic.
+pub enum EntryKind { Field, Func, Type }
+pub struct SparseIndex {
+    field_ty: HashMap<usize, u32>,
+    func_ret: HashMap<usize, u32>,
+    type_super: HashMap<usize, u32>,
+}
+
+impl SparseIndex {
+    pub fn record(&mut self, id: usize, kind: EntryKind, val: u32) {
+        match kind {
+            EntryKind::Field => { self.field_ty.insert(id, val); }
+            EntryKind::Func => { self.func_ret.insert(id, val); }
+            EntryKind::Type => { self.type_super.insert(id, val); }
+        }
+    }
+}
+
+// Distinct struct instances in one function must not merge their map fields.
+pub struct ScopeMaps {
+    decls: HashMap<String, u32>,
+    exports: HashMap<String, u32>,
+    package_decls: HashMap<String, u32>,
+}
+
+pub fn record_across_two_scopes(a: &mut ScopeMaps, b: &mut ScopeMaps, name: String, id: u32) {
+    a.decls.insert(name.clone(), id);
+    a.exports.insert(name.clone(), id);
+    b.package_decls.insert(name, id);
+}
+
+// Chained early-return fallback probes across disjoint tables are mutually
+// exclusive lookups, rather than parallel columns for the same entry.
+impl ScopeMaps {
+    pub fn lookup(&self, name: &str) -> Option<u32> {
+        if let Some(&v) = self.decls.get(name) {
+            return Some(v);
+        }
+        if let Some(&v) = self.exports.get(name) {
+            return Some(v);
+        }
+        if let Some(&v) = self.package_decls.get(name) {
+            return Some(v);
+        }
+        None
+    }
+}
+
+pub struct SplitGod {
+    a1: i32, a2: i32, a3: i32, a4: i32, a5: i32, a6: i32,
+    b1: i32, b2: i32, b3: i32, b4: i32, b5: i32, b6: i32,
+}
+
+impl SplitGod {
+    pub fn sum_a1(&self) -> i32 { self.a1 + self.a2 + self.a3 }
+    pub fn sum_a2(&self) -> i32 { self.a3 + self.a4 + self.a5 }
+    pub fn sum_a3(&self) -> i32 { self.a5 + self.a6 + self.a1 }
+    pub fn sum_b1(&self) -> i32 { self.b1 + self.b2 + self.b3 }
+    pub fn sum_b2(&self) -> i32 { self.b3 + self.b4 + self.b5 }
+    pub fn sum_b3(&self) -> i32 { self.b5 + self.b6 + self.b1 }
+}
+"#,
+            ),
+        ],
+    );
+
+    assert_eq!(
+        lint_keys(&before, "split-product", &[]),
+        vec![
+            "split_prod::SplitGod:cohesion",
+            "split_prod::SymTab:parallel:map:String:flags",
+        ]
+    );
+    assert_ir_parity(&before, "split_product");
+
+    let after = temp_workspace(
+        "split_after",
+        &[
+            ("Cargo.toml", &toml),
+            (
+                "src/lib.rs",
+                r#"
+use std::collections::HashMap;
+pub struct SymEntry { pub kind: u32, pub slot: u32, pub flag: bool }
+pub struct SymTab { entries: HashMap<String, SymEntry> }
+impl SymTab {
+    pub fn insert_all(&mut self, name: String, entry: SymEntry) {
+        self.entries.insert(name, entry);
+    }
+}
+pub struct PartA { a1: i32, a2: i32, a3: i32, a4: i32, a5: i32, a6: i32 }
+impl PartA {
+    pub fn sum_a1(&self) -> i32 { self.a1 + self.a2 + self.a3 }
+    pub fn sum_a2(&self) -> i32 { self.a3 + self.a4 + self.a5 }
+    pub fn sum_a3(&self) -> i32 { self.a5 + self.a6 + self.a1 }
+}
+pub struct PartB { b1: i32, b2: i32, b3: i32, b4: i32, b5: i32, b6: i32 }
+impl PartB {
+    pub fn sum_b1(&self) -> i32 { self.b1 + self.b2 + self.b3 }
+    pub fn sum_b2(&self) -> i32 { self.b3 + self.b4 + self.b5 }
+    pub fn sum_b3(&self) -> i32 { self.b5 + self.b6 + self.b1 }
+}
+"#,
+            ),
+        ],
+    );
+    assert!(lint_keys(&after, "split-product", &[]).is_empty());
+
+    let go_ws = temp_workspace(
+        "split_go",
+        &[
+            ("go.mod", "module example.com/symtab\n\ngo 1.22\n"),
+            (
+                "symtab.go",
+                r#"
+package symtab
+
+type SymTab struct {
+	kinds map[string]int
+	slots map[string]int
+	flags map[string]bool
+}
+
+func (t *SymTab) Set(name string, k int, s int, f bool) {
+	t.kinds[name] = k
+	t.slots[name] = s
+	t.flags[name] = f
+}
+"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        lint_keys(&go_ws, "split-product", &[]),
+        vec!["example.com/symtab/SymTab:parallel:map:string:flags"]
+    );
+    assert_ir_parity(&go_ws, "split_go");
+
+    let ts_ws = temp_workspace(
+        "split_ts",
+        &[(
+            "src/symtab.ts",
+            r#"
+export class SymTab {
+    kinds: Map<string, number> = new Map();
+    slots: Map<string, number> = new Map();
+    flags: Map<string, boolean> = new Map();
+
+    set(name: string, k: number, s: number, f: boolean): void {
+        this.kinds.set(name, k);
+        this.slots.set(name, s);
+        this.flags.set(name, f);
+    }
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        lint_keys(&ts_ws, "split-product", &["--lang", "ts"]),
+        vec!["split_ts/src/symtab/SymTab:parallel:map:string:flags"]
+    );
+    assert_ir_parity_with(&ts_ws, "split_ts", &["--lang", "ts"]);
+}

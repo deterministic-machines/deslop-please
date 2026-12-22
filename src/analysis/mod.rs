@@ -26,7 +26,7 @@ use crate::ir;
 
 pub use crate::language::Language;
 pub use crate::tree::{NodeId, NodeKind, Tree};
-pub use facts::{CouplingKind, Facts};
+pub use facts::{ContainerKind, CouplingKind, Facts};
 
 /// A workspace as the lints read it.
 #[derive(Debug, Default)]

@@ -30,6 +30,8 @@ pub(in crate::analysis) struct Types {
     pub state_lits: &'static [&'static str],
     /// Constructor calls wrapping a present optional value (`Some`).
     pub state_constructors: &'static [&'static str],
+    /// Keyed associative map container names (`HashMap`, `BTreeMap`, `Map`, `dict`).
+    pub maps: &'static [&'static str],
 }
 
 impl Types {
@@ -45,6 +47,7 @@ impl Types {
         state_types: &[],
         state_lits: &[],
         state_constructors: &[],
+        maps: &[],
     };
 
     /// Whether a type of this name lends what it was made from, and if so

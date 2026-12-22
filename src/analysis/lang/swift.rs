@@ -41,6 +41,7 @@ pub(super) const TYPES: Types = Types {
     plain: &PLAIN,
     state_types: &["Optional", "Bool"],
     state_lits: &["true", "false", "nil"],
+    maps: &["Dictionary"],
     ..Types::EMPTY
 };
 
@@ -76,5 +77,6 @@ const MUTATING: [&str; 26] = [
 
 pub(super) const METHODS: Methods = Methods {
     mutates: &MUTATING,
+    map_keys: &["removeValue", "updateValue"],
     ..Methods::EMPTY
 };

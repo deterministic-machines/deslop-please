@@ -71,7 +71,8 @@ usage: {TOOL} [crate_or_mod] [--allow <path>] [--update-allow <path>]
        [--json | --sarif] [--write-ir <path> | --from-ir <path>]
 
 Runs the lints (module-cycle, tangle, field-leak, shallow-module,
-wide-directory, long-file, time-in-test, distributive-sum, state-soup) on the Rust, TypeScript/JavaScript,
+wide-directory, long-file, time-in-test, distributive-sum, split-product,
+state-soup) on the Rust, TypeScript/JavaScript,
 Go, Python, Swift, Java, Kotlin and C++ workspace.
 
 options:
@@ -193,7 +194,8 @@ fn parse_arguments(arguments: &[String]) -> Result<Options, String> {
                         format!(
                             "'{name}' is not a lint: use 'module-cycle', 'tangle', \
                              'field-leak', 'shallow-module', 'wide-directory', \
-                             'long-file', 'time-in-test', 'distributive-sum' or 'state-soup'"
+                             'long-file', 'time-in-test', 'distributive-sum', \
+                             'split-product' or 'state-soup'"
                         )
                     })?;
                     if !options.ignored_lints.contains(&lint) {

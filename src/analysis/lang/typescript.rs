@@ -11,6 +11,7 @@ const MUTATING: [&str; 12] = [
 
 pub(super) const METHODS: Methods = Methods {
     mutates: &MUTATING,
+    map_keys: &["get", "set", "has", "delete"],
     ..Methods::EMPTY
 };
 
@@ -19,6 +20,7 @@ pub(super) const TYPES: Types = Types {
     plain: &["Date", "RegExp"],
     state_types: &["boolean"],
     state_lits: &["true", "false", "null", "undefined"],
+    maps: &["Map", "WeakMap"],
     ..Types::EMPTY
 };
 

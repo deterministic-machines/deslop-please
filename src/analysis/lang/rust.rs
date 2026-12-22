@@ -14,6 +14,14 @@ pub(super) const METHODS: Methods = Methods {
     passes: &PASSES,
     overwrites: &OVERWRITES,
     state_writes: &["take", "replace", "insert"],
+    map_keys: &[
+        "get",
+        "get_mut",
+        "insert",
+        "entry",
+        "remove",
+        "contains_key",
+    ],
     ..Methods::EMPTY
 };
 
@@ -101,6 +109,7 @@ pub(super) const TYPES: Types = Types {
     state_types: &["Option", "bool"],
     state_lits: &["true", "false", "None"],
     state_constructors: &["Some"],
+    maps: &["BTreeMap", "HashMap", "IndexMap", "FxHashMap"],
 };
 
 const SCALARS: [&str; 16] = [

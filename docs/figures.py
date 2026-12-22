@@ -307,3 +307,25 @@ for fn in (can, cri, die):
 a.edge(state, enum_box, 'thin')
 a.note(375, 35, 'one enum holds only 3 valid states', 'end')
 write('state-soup', 'state-soup: before, Vitality checks and writes crisis and dead in lockstep, leaving an invalid fourth combination; after, a three-variant State enum represents only valid states', b, a)
+
+# split-product: parallel maps keyed by the same key -> one map of structs
+b = Panel(0)
+insert = b.code(86, 176, 'insert(key)', ['kinds[key] = k', 'slots[key] = s', 'flags[key] = f'])
+b.box(188, 62, 190, 228, 'SymTab')
+kinds = b.node(283, 122, 'kinds: Map<K, u32>', 'badbox', w=164, h=30)
+slots = b.node(283, 182, 'slots: Map<K, u32>', 'badbox', w=164, h=30)
+flags = b.node(283, 242, 'flags: Map<K, bool>', 'badbox', w=164, h=30)
+for m in (kinds, slots, flags):
+    b.edge(insert, m, 'bad')
+b.note(375, 35, '3 maps indexed by the same key', 'end')
+a = Panel(400)
+insert = a.code(82, 126, 'insert(key)', ['entries[key]', '= Entry(..)'])
+a.box(174, 62, 204, 108, 'SymTab')
+entries = a.node(276, 126, 'entries: Map<K, Entry>', 'goodbox', w=186, h=30)
+entry = a.box(174, 194, 204, 96, 'Entry')
+for x, f in [(216, 'kind'), (276, 'slot'), (336, 'flag')]:
+    a.node(x, 250, f, 'mod', w=52, h=24)
+a.edge(insert, entries, 'good')
+a.edge(entries, entry, 'thin')
+a.note(375, 35, '1 map holds all 3 fields per key', 'end')
+write('split-product', 'split-product: before, SymTab keeps kinds, slots and flags in three parallel maps indexed by the same key; after, one entries map stores an Entry struct per key', b, a)

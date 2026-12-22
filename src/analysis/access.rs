@@ -22,6 +22,7 @@ pub(super) struct Methods {
     pub passes: &'static [&'static str],
     pub overwrites: &'static [&'static str],
     pub state_writes: &'static [&'static str],
+    pub map_keys: &'static [&'static str],
 }
 
 impl Methods {
@@ -34,6 +35,7 @@ impl Methods {
         passes: &[],
         overwrites: &[],
         state_writes: &[],
+        map_keys: &[],
     };
 
     fn call(&self, name: &str, arguments: usize) -> Access {
