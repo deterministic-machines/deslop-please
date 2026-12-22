@@ -53,8 +53,8 @@ pub fn check(program: &Program, graph: &Graph, scope: Option<NodeId>) -> Vec<Dia
     let mut working: HashSet<ItemId> = HashSet::new();
     for usage in &graph.uses {
         let field = &program.items[usage.item.index()];
-        let Some(owner) =
-            graph.thing_of[usage.item.index()].filter(|_| field.kind == ItemKind::Field)
+        let Some(owner) = graph.thing_of[usage.item.index()]
+            .filter(|_| field.kind == ItemKind::Field && !field.holds_nothing)
         else {
             continue;
         };
@@ -389,6 +389,26 @@ mod tests {
             item.takes_self = false;
         }
         assert_eq!(keys(&sample), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_method_that_only_touches_a_marker_does_no_work() {
+        let (mut sample, _, head) = queue();
+        // `full`, the queue's only method that takes `self`, now touches
+        // only its `PhantomData`.
+        let full = ItemId::new(head.index() + 2);
+        sample
+            .program
+            .references
+            .retain(|reference| reference.holder != Some(full));
+        let queue = sample.program.items[head.index()].owner;
+        let run_queue = sample.program.items[head.index()].parent.unwrap();
+        let marker = sample.member(run_queue, queue, "RunQueue::_owner", ItemKind::Field);
+        sample.program.items[marker.index()].holds_nothing = true;
+        sample.refer(full, marker);
+        assert_eq!(keys(&sample), Vec::<String>::new());
+        sample.program.items[marker.index()].holds_nothing = false;
+        assert_eq!(keys(&sample), ["p::queue::RunQueue::items"]);
     }
 
     #[test]
