@@ -60,6 +60,7 @@ impl Sample {
             owner,
             module: None,
             file: file.map(FileId::new),
+            line: 1,
             kind,
             parent: None,
             trait_impl: false,

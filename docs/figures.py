@@ -254,3 +254,27 @@ a.edge(drains, spawn, 'thin')
 a.edge(drains, join, 'good')
 a.note(375, 35, 'drains waits until the work is done', 'end')
 write('time-in-test', 'time-in-test: before, the test drains starts its work and sleeps 100 ms, hoping the work is done; after, it joins the thread the work runs on and waits exactly as long as the work takes', b, a)
+
+# distributive-sum: every variant repeats the same fields -> move shared fields to an outer struct
+b = Panel(0)
+b.box(22, 54, 354, 242, 'enum DragEvent')
+for y, name, extra in [
+    (82, 'Started', 'anchor: f32'),
+    (154, 'Committed', 'after: f32'),
+    (226, 'Cancelled', None),
+]:
+    b.box(36, y, 326, 64, name)
+    b.node(91, y + 42, 'node: u32', 'badbox', w=86, h=24)
+    b.node(193, y + 42, 'before: f32', 'badbox', w=102, h=24)
+    if extra:
+        b.node(303, y + 42, extra, 'mod', w=102, h=24)
+b.note(375, 35, 'node and before repeat in 3 variants', 'end')
+a = Panel(400)
+a.box(22, 54, 354, 242, 'struct DragEvent')
+a.node(126, 98, 'node: u32', 'goodbox', w=96, h=26)
+a.node(256, 98, 'before: f32', 'goodbox', w=112, h=26)
+a.box(38, 128, 322, 156, 'kind: enum DragKind')
+for y, label in [(172, 'Started { anchor: f32 }'), (212, 'Committed { after: f32 }'), (252, 'Cancelled')]:
+    a.node(199, y, label, 'mod', w=244, h=28)
+a.note(375, 35, 'shared fields move once to the struct', 'end')
+write('distributive-sum', 'distributive-sum: before, DragEvent repeats node and before in Started, Committed and Cancelled; after, struct DragEvent holds node and before once over a smaller DragKind enum', b, a)

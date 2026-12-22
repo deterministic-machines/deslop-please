@@ -189,3 +189,46 @@ pub(in crate::analysis) fn is_scalar(ty: &Shape, types: &Types) -> bool {
             .last()
             .is_some_and(|name| types.scalars.contains(&name.as_str()))
 }
+
+/// Canonical structural key for `ty`, preserving resolved symbols and type
+/// forms (`&T`, `&mut T`, `[T; N]`, `[T]`, `(A, B)`, `Option<T>`, unions,
+/// maps, channels) while ignoring lifetimes.
+pub(in crate::analysis) fn type_key(ty: &Type) -> Option<String> {
+    let args: Vec<String> = ty
+        .args
+        .iter()
+        .filter(|arg| arg.form != Some(Form::Lifetime))
+        .filter_map(type_key)
+        .collect();
+    match ty.form {
+        Some(Form::Lifetime) => return None,
+        Some(Form::Reference) if args.len() == 1 => return Some(format!("&{}", args[0])),
+        Some(Form::MutableReference) if args.len() == 1 => {
+            return Some(format!("&mut {}", args[0]));
+        }
+        Some(Form::Pointer) if args.len() == 1 => return Some(format!("*{}", args[0])),
+        Some(Form::Slice) if args.len() == 1 => return Some(format!("[{}]", args[0])),
+        Some(Form::Array) if args.len() >= 2 => {
+            return Some(format!("[{}; {}]", args[0], args[1..].join(",")));
+        }
+        Some(Form::Array) if args.len() == 1 => return Some(format!("[{}]", args[0])),
+        Some(Form::Tuple) => return Some(format!("({})", args.join(", "))),
+        Some(Form::Optional) if args.len() == 1 => return Some(format!("Option<{}>", args[0])),
+        Some(Form::Union) if !args.is_empty() => return Some(args.join(" | ")),
+        Some(Form::Intersection) if !args.is_empty() => return Some(args.join(" & ")),
+        Some(Form::Map) if args.len() >= 2 => {
+            return Some(format!("Map<{}, {}>", args[0], args[1]));
+        }
+        Some(Form::Channel) if args.len() == 1 => return Some(format!("chan<{}>", args[0])),
+        _ => {}
+    }
+    let name = ty.symbol.as_deref().unwrap_or(ty.name.as_str());
+    if name.is_empty() {
+        return None;
+    }
+    if args.is_empty() {
+        Some(name.to_owned())
+    } else {
+        Some(format!("{name}<{}>", args.join(", ")))
+    }
+}

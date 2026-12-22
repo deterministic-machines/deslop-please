@@ -6,6 +6,7 @@
 
 mod clocks;
 mod cycles;
+mod distributive;
 mod layout;
 mod leaks;
 mod shallow;
@@ -33,6 +34,7 @@ pub enum Lint {
     WideDirectory,
     LongFile,
     TimeInTest,
+    DistributiveSum,
 }
 
 impl Lint {
@@ -45,6 +47,7 @@ impl Lint {
             Lint::WideDirectory => "wide-directory",
             Lint::LongFile => "long-file",
             Lint::TimeInTest => "time-in-test",
+            Lint::DistributiveSum => "distributive-sum",
         }
     }
 
@@ -57,6 +60,7 @@ impl Lint {
             "wide-directory" => Some(Lint::WideDirectory),
             "long-file" => Some(Lint::LongFile),
             "time-in-test" => Some(Lint::TimeInTest),
+            "distributive-sum" => Some(Lint::DistributiveSum),
             _ => None,
         }
     }
@@ -119,6 +123,11 @@ pub enum Picture {
         test: String,
         calls: Vec<(usize, String)>,
     },
+    /// An item and the named groups it splits into or repeats across.
+    Groups {
+        owner: String,
+        rows: Vec<(String, String)>,
+    },
 }
 
 /// A member of a circle, and its tie to the next one.
@@ -140,6 +149,7 @@ pub fn check(program: &Program, scope: Option<NodeId>) -> Vec<Diagnostic> {
     diagnostics.extend(shallow::check(program, &graph, scope));
     diagnostics.extend(layout::check(program, scope));
     diagnostics.extend(clocks::check(program, scope));
+    diagnostics.extend(distributive::check(program, scope));
     diagnostics.sort_by(|a, b| a.lint.cmp(&b.lint).then_with(|| a.key.cmp(&b.key)));
     diagnostics
 }
@@ -359,6 +369,29 @@ fn full_name(program: &Program, graph: &Graph, thing: ThingId) -> String {
     let name = without_generics(&program.items[thing.item.index()].name);
     let separator = separator(&program.tree, thing.home);
     format!("{}{separator}{name}", program.tree.display(thing.home))
+}
+
+/// Qualified path of an item (`my_crate::mod::Item`), without generic arguments.
+fn item_path(program: &Program, id: ItemId) -> String {
+    let item = &program.items[id.index()];
+    let sep = separator(&program.tree, item.owner);
+    let name = without_generics(&item.name);
+    format!("{}{sep}{name}", program.tree.display(item.owner))
+}
+
+/// Definition location of an item when recorded in the IR.
+fn item_location(program: &Program, id: ItemId) -> Option<Location> {
+    let item = &program.items[id.index()];
+    item.file.map(|file| Location {
+        file: program.files[file.index()].path.clone(),
+        line: item.line.max(1),
+    })
+}
+
+/// Last `::` or `.`-separated segment of a name, without generic arguments.
+fn short_name(name: &str) -> &str {
+    let after_colon = name.rsplit("::").next().unwrap_or(name);
+    after_colon.rsplit('.').next().unwrap_or(after_colon)
 }
 
 /// `a, b, c, +2 more`: at most [`HELD_IN_MIND`] of `names`.

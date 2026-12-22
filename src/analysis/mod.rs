@@ -14,6 +14,7 @@ mod access;
 mod clock;
 mod code;
 mod escape;
+pub mod facts;
 mod fresh;
 mod items;
 mod lang;
@@ -25,6 +26,7 @@ use crate::ir;
 
 pub use crate::language::Language;
 pub use crate::tree::{NodeId, NodeKind, Tree};
+pub use facts::Facts;
 
 /// A workspace as the lints read it.
 #[derive(Debug, Default)]
@@ -39,6 +41,8 @@ pub struct Program {
     pub wrappers: HashMap<ItemId, Wrapper>,
     /// Every call in test code that waits on the real clock or reads it.
     pub clock_uses: Vec<ClockUse>,
+    /// Structural facts extracted from the IR for compositional lints.
+    pub facts: Facts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -67,6 +71,7 @@ pub struct Item {
     /// The module it is, for a module or a package.
     pub module: Option<NodeId>,
     pub file: Option<FileId>,
+    pub line: u32,
     pub kind: ItemKind,
     /// What it is written for: its def's `of`.
     pub parent: Option<ItemId>,
@@ -186,6 +191,7 @@ pub fn analyze(workspace: &ir::Workspace) -> Program {
     wrappers::relax(&mut program, &code, &accesses);
     escape::mark(&mut program, &code);
     program.clock_uses = clock::uses(&program, &code);
+    program.facts = facts::extract(workspace, &program, &code);
     program
 }
 

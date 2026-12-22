@@ -206,7 +206,7 @@ fn sarif_output_reports_diagnostics() {
     assert_eq!(run_obj["tool"]["driver"]["name"], TOOL);
     assert_eq!(
         run_obj["tool"]["driver"]["rules"].as_array().unwrap().len(),
-        7
+        8
     );
     assert_eq!(run_obj["results"], serde_json::json!([]));
 

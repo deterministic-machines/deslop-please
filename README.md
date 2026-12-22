@@ -111,6 +111,7 @@ deslop-please --from-ir workspace.ir.jsonl
 -  Errors flagged by `deslop-please` must be fixed from first principles, don't do mechanical moves to hide them.
     - `module-cycle` & `tangle`: what is the indented layer of abstraction? Which module should be at which layer?
     - `field-leak` & `shallow-module`: Why we have these fields/functions at all? What are the patterns of use? Can they be hidden behind a narrow interface? Don't fix each leak one at a time, fix them holistically.
+    - `distributive-sum`: if every variant carries the same fields, lift those fields onto an outer struct.
     - `time-in-test`: what is the test waiting for? Wait for that itself, or pass the clock in and let the test set it.
     - Draw a diagram to help user understand the before and proposed after structure.
 ```
@@ -144,6 +145,12 @@ Deep modules hide the details from you and your agents, so you only need to care
 A test that sleeps or reads the clock is guessing at a timing the interface doesn't tell it.
 
 ![time-in-test: before, the test drains starts its work and sleeps 100 ms, hoping the work is done; after, it joins the thread the work runs on and waits exactly as long as the work takes](docs/time-in-test.svg)
+
+### distributive-sum
+
+When every variant of an enum repeats the same fields, every caller has to unpack that same header in every match arm.
+
+![distributive-sum: before, DragEvent repeats node and before in Started, Committed and Cancelled; after, struct DragEvent holds node and before once over a smaller DragKind enum](docs/distributive-sum.svg)
 
 ## License
 

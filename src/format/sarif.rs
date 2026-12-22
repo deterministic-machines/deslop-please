@@ -11,7 +11,7 @@ use crate::lint::{Diagnostic, Lint, Location, Picture};
 const SCHEMA: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 const VERSION: &str = "2.1.0";
 
-const ALL_LINTS: [Lint; 7] = [
+const ALL_LINTS: [Lint; 8] = [
     Lint::ModuleCycle,
     Lint::Tangle,
     Lint::FieldLeak,
@@ -19,6 +19,7 @@ const ALL_LINTS: [Lint; 7] = [
     Lint::WideDirectory,
     Lint::LongFile,
     Lint::TimeInTest,
+    Lint::DistributiveSum,
 ];
 
 pub fn render(diagnostics: &[Diagnostic]) -> String {
@@ -81,6 +82,7 @@ fn short_description(lint: Lint) -> &'static str {
         Lint::WideDirectory => "A directory holds too many files and subdirectories",
         Lint::LongFile => "A source file exceeds the maximum line count",
         Lint::TimeInTest => "A test waits for real time to pass or reads the real clock",
+        Lint::DistributiveSum => "An enum repeats identical fields across its record variants",
     }
 }
 

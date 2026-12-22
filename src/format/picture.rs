@@ -39,6 +39,7 @@ pub fn draw(picture: &Picture, paint: &Paint) -> Vec<String> {
             most,
         } => bars(&[(label, *length, true)], *most, paint),
         Picture::Calls { test, calls } => clock_calls(test, calls, paint),
+        Picture::Groups { owner, rows } => groups(owner, rows, paint),
     };
     lines
         .into_iter()
@@ -155,6 +156,30 @@ fn clock_calls(test: &str, calls: &[(usize, String)], paint: &Paint) -> Vec<Stri
             "┣━▶"
         };
         lines.push(format!("  {} {count:>digits$}  {call}", paint.error(arm)));
+    }
+    lines
+}
+
+/// An item and its named rows, aligned under it with box-drawing arms.
+fn groups(owner: &str, rows: &[(String, String)], paint: &Paint) -> Vec<String> {
+    let width = rows
+        .iter()
+        .map(|(label, _)| label.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut lines = vec![owner.to_owned()];
+    for (index, (label, detail)) in rows.iter().enumerate() {
+        let arm = if index + 1 == rows.len() {
+            "┗━"
+        } else {
+            "┣━"
+        };
+        let pad = " ".repeat(width.saturating_sub(label.chars().count()));
+        lines.push(format!(
+            "  {} {}{pad}  {detail}",
+            paint.error(arm),
+            paint.bold(label),
+        ));
     }
     lines
 }
@@ -329,6 +354,25 @@ mod tests {
             [
                 "                            2000",
                 "    lines  ████████████████████│████████████████████⋯ 9000",
+            ]
+        );
+    }
+
+    #[test]
+    fn groups_align_labels_under_their_owner() {
+        let picture = Picture::Groups {
+            owner: "dist::DragEvent".into(),
+            rows: vec![
+                ("shared".into(), "node, before".into()),
+                ("variants".into(), "3 of 3 (Start, Commit, Cancel)".into()),
+            ],
+        };
+        assert_eq!(
+            plain(&picture),
+            [
+                "    dist::DragEvent",
+                "      ┣━ shared    node, before",
+                "      ┗━ variants  3 of 3 (Start, Commit, Cancel)",
             ]
         );
     }

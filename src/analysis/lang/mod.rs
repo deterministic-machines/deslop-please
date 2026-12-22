@@ -61,7 +61,7 @@ pub(super) fn types(language: Option<Language>) -> &'static Types {
 pub(super) use body::{Body, body};
 pub(super) use receiver::{Receiver, receiver};
 pub(super) use types::{
-    OPTIONAL, Shape, Types, is_plain_data, is_reference_field, is_scalar, shape,
+    OPTIONAL, Shape, Types, is_plain_data, is_reference_field, is_scalar, shape, type_key,
 };
 
 /// Whether a name is used on its own.

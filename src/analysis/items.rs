@@ -153,6 +153,7 @@ fn item(def: &ir::Def, index: &Index<'_>, tree: &Tree) -> Item {
             .as_deref()
             .filter(|_| module.is_none())
             .and_then(|file| index.files.get(file).copied()),
+        line: def.line,
         kind,
         parent: index.item(def.of.as_deref()),
         trait_impl: def.implements.is_some(),
