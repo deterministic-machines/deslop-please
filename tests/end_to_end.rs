@@ -1676,6 +1676,41 @@ fn outside_a_workspace_or_with_a_missing_language_reports_error() {
 }
 
 #[test]
+fn explicit_lang_discovers_standalone_typescript_and_python_respecting_gitignore() {
+    let dir = std::env::temp_dir().join(format!("{TOOL}-standalone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write(&dir, ".gitignore", "ignored/\n");
+    write(
+        &dir,
+        "scripts/helper.py",
+        "def ok() -> int:\n    return 1\n",
+    );
+    write(&dir, "web/app.ts", "export const ok = 1;\n");
+    write(&dir, "ignored/skip.ts", "export const skip = 2;\n");
+
+    let py = run(&dir, &["--lang", "py"]);
+    assert_eq!(py.code, Some(0), "{}", py.stderr);
+    assert!(py.stderr.is_empty(), "{}", py.stderr);
+
+    let ts = run(&dir, &["--lang", "ts"]);
+    assert_eq!(ts.code, Some(0), "{}", ts.stderr);
+    assert!(ts.stderr.is_empty(), "{}", ts.stderr);
+
+    // Only gitignored or fixture files must not activate standalone discovery.
+    let ignored_only =
+        std::env::temp_dir().join(format!("{TOOL}-standalone-ignored-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ignored_only);
+    write(&ignored_only, ".gitignore", "ignored/\n");
+    write(&ignored_only, "ignored/skip.ts", "export const x = 1;\n");
+    write(&ignored_only, "fixtures/sample.ts", "export const y = 2;\n");
+    let skipped = run(&ignored_only, &["--lang", "ts"]);
+    assert_eq!(skipped.code, Some(2));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ignored_only);
+}
+
+#[test]
 fn swift_workspace_reports_field_leaks_and_time_in_test_without_spawning_swift() {
     let swift = workspace("swift", None, "swift-end-to-end");
     let result = run_without_path(&swift, &["--lang", "swift"]);

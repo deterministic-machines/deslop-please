@@ -9,8 +9,8 @@ use super::is_source_file;
 use crate::Error;
 use crate::tree::{NodeId, NodeKind};
 use crate::treesitter::lang::{
-    DiscoveredFile, Language, WorkspaceLayout, matches_any_exclude, matches_any_glob, read_text,
-    relative_path,
+    DiscoveredFile, Language, WorkspaceLayout, has_standalone_files, matches_any_exclude,
+    matches_any_glob, read_text, relative_path,
 };
 
 /// Directories never descended into, whatever `.gitignore` says.
@@ -24,7 +24,16 @@ const SKIP_DIRECTORIES: &[&str] = &[
     ".turbo",
     "coverage",
     ".git",
+    "target",
+    "vendor",
+    ".venv",
+    "venv",
 ];
+
+/// True when `root` holds at least one non-fixture, non-ignored JS/TS source file.
+pub(super) fn has_standalone_sources(root: &Path) -> bool {
+    has_standalone_files(root, SKIP_DIRECTORIES, &[], is_source_file)
+}
 
 /// A discovered package: its display name, its directory, and its workspace-relative path.
 struct PackageDir {

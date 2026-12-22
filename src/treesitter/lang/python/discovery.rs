@@ -11,7 +11,8 @@ use toml::Value;
 use crate::Error;
 use crate::tree::NodeKind;
 use crate::treesitter::lang::{
-    DiscoveredFile, Language, WorkspaceLayout, matches_any_exclude, matches_any_glob, relative_path,
+    DiscoveredFile, Language, WorkspaceLayout, has_standalone_files, matches_any_exclude,
+    matches_any_glob, relative_path,
 };
 
 /// Directories never descended into, whatever `.gitignore` says.
@@ -27,10 +28,19 @@ const SKIP_DIRECTORIES: &[&str] = &[
     "dist",
     ".git",
     "node_modules",
+    "target",
+    "vendor",
 ];
 
 /// Directory suffixes that hold installed package metadata.
 const SKIP_DIRECTORY_SUFFIXES: &[&str] = &[".egg-info"];
+
+/// True when `root` holds at least one non-fixture, non-ignored `.py` file.
+pub(super) fn has_standalone_sources(root: &Path) -> bool {
+    has_standalone_files(root, SKIP_DIRECTORIES, SKIP_DIRECTORY_SUFFIXES, |name| {
+        name.ends_with(".py")
+    })
+}
 
 /// Discover every Python package and module under `root`, filling `layout`.
 pub(super) fn discover(root: &Path, layout: &mut WorkspaceLayout) -> Result<(), Error> {

@@ -53,6 +53,9 @@ Pass `--lang` to check one language (`rust`, `typescript`/`ts`/`js`, `go`, `pyth
 deslop-please --lang ts
 ```
 
+Passing `--lang ts` or `--lang py` also scans standalone TypeScript, JavaScript,
+or Python trees that lack a root manifest.
+
 For C++, run `deslop-please --lang cpp` from the source root or inside a
 CMake project. A nested CMake directory with its own `project(...)` starts
 a separate scan. Directories form the module tree. The frontend reads `.cc`,
