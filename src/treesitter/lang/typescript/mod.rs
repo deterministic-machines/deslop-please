@@ -59,6 +59,10 @@ impl LanguageFrontend for TypeScriptFrontend {
         .any(|name| root.join(name).is_file())
     }
 
+    fn detect_standalone(&self, root: &Path) -> bool {
+        discovery::has_standalone_sources(root)
+    }
+
     fn discover(
         &self,
         root: &Path,

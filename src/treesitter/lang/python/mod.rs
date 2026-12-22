@@ -32,6 +32,10 @@ impl LanguageFrontend for PythonFrontend {
             || holds_python(&root.join("src"))
     }
 
+    fn detect_standalone(&self, root: &Path) -> bool {
+        discovery::has_standalone_sources(root)
+    }
+
     fn discover(
         &self,
         root: &Path,

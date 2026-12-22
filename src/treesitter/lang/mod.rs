@@ -98,6 +98,12 @@ pub trait LanguageFrontend: Sync {
     /// Check if `root` contains a project of this language.
     fn detect(&self, root: &std::path::Path) -> bool;
 
+    /// Check if `root` holds nested standalone sources for an explicit
+    /// `--lang` selection when no root manifest is present.
+    fn detect_standalone(&self, _root: &std::path::Path) -> bool {
+        false
+    }
+
     /// Populate packages, module hierarchy, and discovered source files into `layout`.
     fn discover(
         &self,
@@ -150,6 +156,46 @@ pub(crate) fn read_source(path: &std::path::Path) -> String {
     let text = String::from_utf8(bytes)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
     without_byte_order_mark(text)
+}
+
+/// True when `root` holds at least one non-fixture, non-ignored file matched
+/// by `matches_file` within a shallow walk (respecting `.gitignore` even
+/// outside a `.git` repository).
+pub(crate) fn has_standalone_files(
+    root: &std::path::Path,
+    skip_dirs: &'static [&'static str],
+    skip_suffixes: &'static [&'static str],
+    matches_file: impl Fn(&str) -> bool,
+) -> bool {
+    const EXTRA_SKIP: &[&str] = &[
+        "fixtures",
+        "testdata",
+        "docs",
+        "book",
+        "reference",
+        "references",
+    ];
+    let mut walk = ignore::WalkBuilder::new(root);
+    walk.standard_filters(true);
+    walk.require_git(false);
+    walk.follow_links(false);
+    walk.max_depth(Some(5));
+    walk.filter_entry(move |entry| {
+        if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            let name = entry.file_name().to_string_lossy();
+            if skip_dirs.contains(&name.as_ref())
+                || EXTRA_SKIP.contains(&name.as_ref())
+                || skip_suffixes.iter().any(|suffix| name.ends_with(suffix))
+            {
+                return false;
+            }
+        }
+        true
+    });
+    walk.build().flatten().any(|entry| {
+        entry.file_type().is_some_and(|kind| kind.is_file())
+            && matches_file(&entry.file_name().to_string_lossy())
+    })
 }
 
 /// The text of a manifest or other file a frontend reads by hand.
