@@ -2,7 +2,7 @@
 //! seeing it, so that `field-leak` does not count them as kept:
 //!
 //! 1. a field the language lets outsiders name (Rust `pub`, Go capitalized,
-//!    Java or C++ `public` or `protected`, Kotlin neither `private` nor
+//!    Java, C++ or C# `public` or `protected`, Kotlin neither `private` nor
 //!    `internal`),
 //! 2. a field whose name an access names that no producer placed, written
 //!    where the field can be seen from, and
@@ -42,6 +42,7 @@ pub(super) fn mark(program: &mut Program, code: &Code<'_>) {
             language,
             Some(
                 Language::Cpp
+                    | Language::CSharp
                     | Language::Rust
                     | Language::Go
                     | Language::Swift
@@ -70,10 +71,11 @@ pub(super) fn mark(program: &mut Program, code: &Code<'_>) {
 }
 
 /// Whether code at `site` can see `field`: inside its module in Rust, inside
-/// its package in Go, Java, Kotlin and C++, inside its file in Swift
+/// its package in Go, Java, Kotlin, C++ and C#, inside its file in Swift
 /// (`private`/`fileprivate`), anywhere in TypeScript and Python. A Java or
-/// Kotlin package is the build module, which holds every place a field that is
-/// package-private, `internal` or `private` can be named.
+/// Kotlin package is the build module, and a C# one the project, which holds
+/// every place a field that is package-private, `internal` or `private` can be
+/// named.
 fn seen_from(
     program: &Program,
     field: ItemId,
@@ -85,9 +87,9 @@ fn seen_from(
     let tree = &program.tree;
     match language {
         Some(Language::Rust) => tree.is_within(site.from, owner),
-        Some(Language::Go | Language::Java | Language::Kotlin | Language::Cpp) => {
-            tree.package_of(site.from) == tree.package_of(owner)
-        }
+        Some(
+            Language::Go | Language::Java | Language::Kotlin | Language::Cpp | Language::CSharp,
+        ) => tree.package_of(site.from) == tree.package_of(owner),
         Some(Language::Swift) => match (item.file, site.file) {
             (Some(field_file), Some(site_file)) => field_file == site_file,
             _ => tree.package_of(site.from) == tree.package_of(owner),

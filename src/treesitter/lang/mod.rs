@@ -1,6 +1,7 @@
 //! Language frontend abstraction and workspace layout discovery types.
 
 pub mod cpp;
+pub(crate) mod csharp;
 pub mod go;
 pub(crate) mod jvm;
 pub mod python;
@@ -47,6 +48,8 @@ pub struct WorkspaceLayout {
     /// By workspace-relative path, the root file of the Rust crate a file is
     /// part of. A package's crate roots share its node but not their imports.
     pub crate_roots: HashMap<String, String>,
+    /// What each C# project's file says of it, by its package.
+    pub csharp_projects: HashMap<NodeId, csharp::Project>,
 }
 
 impl WorkspaceLayout {
@@ -59,6 +62,7 @@ impl WorkspaceLayout {
             package_names: HashMap::new(),
             benchmarks: HashSet::new(),
             crate_roots: HashMap::new(),
+            csharp_projects: HashMap::new(),
         }
     }
 }
@@ -91,7 +95,7 @@ pub enum ResolvedImport {
 }
 
 /// Language frontend trait implemented by the Rust, TypeScript, Go, Python,
-/// Swift, Java, Kotlin and C++ frontends.
+/// Swift, Java, Kotlin, C++ and C# frontends.
 pub trait LanguageFrontend: Sync {
     fn language(&self) -> Language;
 

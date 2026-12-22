@@ -12,6 +12,7 @@
 //! cannot place keeps no symbol.
 
 mod cpp;
+mod csharp;
 mod emit;
 mod env;
 mod lambda;
@@ -45,7 +46,9 @@ pub fn bind(
     binder.add_modules();
     binder.add_declarations(&files);
     binder.resolve_imports(&files, frontends);
+    binder.index_csharp(&files);
     binder.bind_types(&files);
+    binder.bind_csharp_types(&files);
     binder.bind_jvm(&files);
     binder.add_overloads(&files);
     binder.index_cpp(&mut files);
@@ -53,7 +56,10 @@ pub fn bind(
     binder.name_symbols(&definitions, &files);
     binder.bind_lambdas(&files);
     for (index, file) in files.iter_mut().enumerate() {
-        binder.bind_file(index, file);
+        match file.language {
+            Language::CSharp => binder.bind_csharp_file(index, file),
+            _ => binder.bind_file(index, file),
+        }
     }
     for (file, at, ty) in binder.returned_field_types(&files) {
         files[file].decls[at].def.ty = ty;
@@ -165,7 +171,7 @@ struct Binder {
     /// Kotlin extensions declared in each module, indexed by their short name
     /// so overloaded extensions for different receiver types stay distinct.
     module_extensions: HashMap<NodeId, HashMap<String, Vec<env::Extension>>>,
-    /// The workspace types a Java or Kotlin type extends and implements,
+    /// The workspace types a Java, Kotlin or C# type extends and implements,
     /// whose members it has too.
     supertypes: HashMap<usize, Vec<usize>>,
     /// What each Kotlin function gives the lambdas it takes, by its symbol.
@@ -176,8 +182,8 @@ struct Binder {
     /// The name of every member of a workspace type, once Kotlin
     /// extensions are known.
     member_names: HashSet<String>,
-    /// The overloads of each Java and Kotlin function that has any, in the
-    /// order they are written.
+    /// The overloads of each Java, Kotlin and C# function that has any, in
+    /// the order they are written.
     overloads: HashMap<usize, Vec<overload::Overload>>,
     /// Imports of members of classes, until types know their members.
     member_imports: Vec<scope::MemberImport>,
@@ -187,6 +193,7 @@ struct Binder {
     cpp_names: HashMap<String, Vec<usize>>,
     /// C++ classes with base classes, which may declare names lookup cannot see.
     cpp_derived: HashSet<usize>,
+    csharp: csharp::Names,
     /// Declarations represented in the IR by another entry's definition.
     redeclarations: HashMap<usize, usize>,
     cpp_value_types: HashMap<usize, cpp::ValueType>,
@@ -231,6 +238,7 @@ impl Binder {
             cpp_visible: HashMap::new(),
             cpp_names: HashMap::new(),
             cpp_derived: HashSet::new(),
+            csharp: csharp::Names::default(),
             redeclarations: HashMap::new(),
             cpp_value_types: HashMap::new(),
             symbols: HashSet::new(),
@@ -310,6 +318,16 @@ impl Binder {
         scopes: &mut HashMap<Scope, NodeId>,
     ) {
         let tree = &mut self.layout.tree;
+        if file.language == Language::CSharp {
+            let package = tree.package_of(module).unwrap_or(module);
+            let project = self.layout.csharp_projects.get(&package).cloned();
+            let project = project.unwrap_or_default();
+            for (index, namespace) in file.inline_modules.iter().enumerate() {
+                let node = project.module(tree, package, &namespace.name);
+                scopes.insert(Scope::Inline(index), node);
+            }
+            return;
+        }
         let mut pending: Vec<usize> = (0..file.inline_modules.len()).collect();
         loop {
             let mut remaining = Vec::new();

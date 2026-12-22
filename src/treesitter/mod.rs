@@ -1,5 +1,5 @@
 //! In-process workspace loader: a Cargo, TypeScript/JavaScript, Go, Python,
-//! Swift, C++, or Maven/Gradle (Java, Kotlin) workspace is read with `toml`,
+//! Swift, C++, C#, or Maven/Gradle (Java, Kotlin) workspace is read with `toml`,
 //! `serde_json`, and `tree-sitter` alone — no external compiler, language
 //! server, or toolchain subprocess — and lowered to the IR.
 //!
@@ -20,6 +20,7 @@ use crate::Error;
 use crate::configuration::Configuration;
 use crate::treesitter::lang::Language;
 use crate::treesitter::lang::cpp::{self, CppFrontend};
+use crate::treesitter::lang::csharp::{self, CSharpFrontend};
 use crate::treesitter::lang::go::GoFrontend;
 use crate::treesitter::lang::jvm::JvmFrontend;
 use crate::treesitter::lang::python::PythonFrontend;
@@ -84,8 +85,17 @@ fn load<T>(
     let swift = SwiftFrontend;
     let java = JvmFrontend::new(Language::Java);
     let kotlin = JvmFrontend::new(Language::Kotlin);
-    let all: [&dyn LanguageFrontend; 7] =
-        [&rust, &typescript, &go, &python, &swift, &java, &kotlin];
+    let csharp = CSharpFrontend;
+    let all: [&dyn LanguageFrontend; 8] = [
+        &rust,
+        &typescript,
+        &go,
+        &python,
+        &swift,
+        &java,
+        &kotlin,
+        &csharp,
+    ];
     let mut frontends: Vec<&dyn LanguageFrontend> = all
         .into_iter()
         .filter(|frontend| {
@@ -93,6 +103,18 @@ fn load<T>(
                 && frontend.detect(&root)
         })
         .collect();
+    // Solutions and projects are often written below the root, and so are the
+    // samples of another language's workspace: look there only when nothing
+    // else is found or C# is asked for.
+    let csharp_found = frontends
+        .iter()
+        .any(|frontend| frontend.language() == Language::CSharp);
+    if !csharp_found
+        && (languages.contains(&Language::CSharp) || languages.is_empty() && frontends.is_empty())
+        && csharp::has_source(&root)
+    {
+        frontends.push(&csharp);
+    }
     // A foreign workspace can contain C++ fixtures and vendored libraries.
     // Only auto-select C++ alongside it when the root itself indicates C++.
     if cpp_requested
@@ -106,7 +128,7 @@ fn load<T>(
     }
     if frontends.is_empty() {
         let asked = if languages.is_empty() {
-            "Rust, TypeScript, Go, Python, Swift, Java, Kotlin or C++".to_owned()
+            "Rust, TypeScript, Go, Python, Swift, Java, Kotlin, C++ or C#".to_owned()
         } else {
             languages
                 .iter()
@@ -141,9 +163,16 @@ fn frontend_of<'a>(
 /// promoted to its enclosing workspace root of the same ecosystem (`[workspace]`
 /// in `Cargo.toml`, `pnpm-workspace.yaml` / `"workspaces"` in `package.json`,
 /// `go.work`, `[tool.uv.workspace]` in `pyproject.toml`, or a Gradle settings
-/// file or a `pom.xml` with `<modules>`, the outermost one).
+/// file, a `pom.xml` with `<modules>` or a C# solution, the outermost one).
 fn workspace_root(start: &Path, languages: &[Language]) -> PathBuf {
     for directory in start.ancestors() {
+        // A project of C# may have the `package.json` of its pages in it.
+        if languages == [Language::CSharp] {
+            if csharp::is_project(directory) {
+                return csharp::workspace_root(directory).to_path_buf();
+            }
+            continue;
+        }
         let cmake_project =
             || directory.join("CMakeLists.txt").is_file() && CppFrontend.detect(directory);
         if languages == [Language::Cpp] && cmake_project() {
@@ -189,6 +218,9 @@ fn workspace_root(start: &Path, languages: &[Language]) -> PathBuf {
         }
         if directory.join("Package.swift").is_file() || has_xcode_project(directory) {
             return directory.to_path_buf();
+        }
+        if csharp::is_project(directory) {
+            return csharp::workspace_root(directory).to_path_buf();
         }
         if jvm::is_build(directory) || jvm::is_build_root(directory) {
             return directory

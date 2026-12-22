@@ -1,5 +1,5 @@
 //! End-to-end tests of `deslop-please` on small workspaces across Rust,
-//! TypeScript/JavaScript, Go, Python, Swift, Java and Kotlin.
+//! TypeScript/JavaScript, Go, Python, Swift, Java, Kotlin, C++ and C#.
 //!
 //! A fixture family is a base workspace in `tests/fixtures/<family>` and its
 //! variants in `tests/variants/<family>/<variant>`, each holding only the files
@@ -1651,7 +1651,7 @@ fn outside_a_workspace_or_with_a_missing_language_reports_error() {
     assert_eq!(outside.code, Some(2));
     assert!(
         outside.stderr.contains(
-            "no Rust, TypeScript, Go, Python, Swift, Java, Kotlin or C++ workspace found"
+            "no Rust, TypeScript, Go, Python, Swift, Java, Kotlin, C++ or C# workspace found"
         ),
         "{}",
         outside.stderr
@@ -1822,6 +1822,95 @@ void yield_only() { std::this_thread::sleep_for(std::chrono::milliseconds(0)); }
     assert!(keys.iter().any(|key| key.ends_with("/sample_in_lambda")));
     assert!(keys.iter().any(|key| key.ends_with("/keep_callback")));
     assert!(keys.iter().any(|key| key.ends_with("/wait")));
+}
+
+#[test]
+fn a_csharp_solution_reports_its_cycle_its_leak_and_its_clock() {
+    let cycle = "module-cycle Demo.A,Demo.B";
+    let tangle = "tangle Demo.A.Alpha,Demo.B.Beta";
+    let leak = "field-leak Demo.Queue.RunQueue::_items";
+    let clock = "time-in-test Demo.Tests.RunQueueTests::FillsUp";
+    let workspace = workspace("csharp", None, "csharp");
+    let result = run_without_path(&workspace, &[]);
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    // The leak is through a method written in another part of the class. The
+    // handler added to the event and the count read are none.
+    assert!(
+        result.stdout.contains(
+            "    Demo.Queue.RunQueue\n\
+             \x20     _items ◀━━━ 1  Demo.App\n\
+             \x20     kept: limit\n"
+        ),
+        "{}",
+        result.stdout
+    );
+    assert_eq!(keys(&workspace), [leak, cycle, tangle, clock]);
+    for name in ["csharp", "c#", "cs"] {
+        assert_eq!(
+            configured_keys(&workspace.join("src/Demo"), &["--lang", name]).len(),
+            4,
+            "a project is read with its solution"
+        );
+    }
+}
+
+#[test]
+fn csharp_below_the_root_is_read_when_asked_for_or_when_nothing_else_is_there() {
+    // Outside this repository, whose own manifest would be the root.
+    let root = std::env::temp_dir().join(format!("{TOOL}-csharp-below-{}", std::process::id()));
+    copy_directory(&workspace("csharp", None, "csharp-below"), &root);
+    std::fs::remove_file(root.join("Demo.sln")).unwrap();
+    let findings = |arguments: &[&str]| {
+        let report = run(&root, arguments).stdout;
+        report.matches("error[").count()
+    };
+    let alone = findings(&[]);
+    write(&root, "package.json", "{ \"name\": \"web\" }\n");
+    write(&root, "index.ts", "export const x = 1;\n");
+    let beside = findings(&[]);
+    let asked = findings(&["--lang", "csharp"]);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!((alone, beside, asked), (4, 0, 4));
+}
+
+#[test]
+fn csharp_tests_may_wait_on_a_fake_clock_for_no_time_or_without_end() {
+    let workspace = workspace("csharp", None, "csharp-clocks");
+    let path = "tests/Demo.Tests/RunQueueTests.cs";
+    let clocks = |body: &str| {
+        let text = format!(
+            "using Clock = System.DateTimeOffset;\n\
+             namespace Demo.Tests;\n\
+             public class RunQueueTests {{ public async Task Waits(CancellationToken stop) {{ {body} }} }}\n"
+        );
+        write(&workspace, path, &text);
+        keys(&workspace)
+            .iter()
+            .any(|key| key.starts_with("time-in-test"))
+    };
+    for real in [
+        "await Task.Delay(10, stop);",
+        "await Task.Delay(TimeSpan.FromSeconds(1));",
+        "Thread.Sleep(5);",
+        "System.Threading.Thread.Sleep(5);",
+        "var now = DateTime.UtcNow;",
+        "var now = Clock.Now;",
+        "var at = Stopwatch.StartNew();",
+        "var queue = new Timed(TimeProvider.System);",
+    ] {
+        assert!(clocks(real), "{real}");
+    }
+    for fake in [
+        "await Task.Delay(0);",
+        "await Task.Delay(TimeSpan.Zero, stop);",
+        "await Task.Delay(Timeout.Infinite, stop);",
+        "await Task.Delay(-1, stop);",
+        "var time = new FakeTimeProvider(); await Task.Delay(10, time, stop);",
+        "TimeProvider time = Make(); await Task.Delay(10, time);",
+        "await Task.Yield();",
+    ] {
+        assert!(!clocks(fake), "{fake}");
+    }
 }
 
 #[test]

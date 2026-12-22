@@ -1,8 +1,8 @@
 //! The calls by which tests use the real clock: a node in test code whose
 //! symbol is outside the workspace and is, in its language's table, what
 //! keeps time. What a test does under a fake clock is left out, and so is a
-//! wait of zero, which only yields, and a benchmark's, which times what it
-//! runs as its work.
+//! wait of zero, which only yields, a wait without end, which only something
+//! else ends, and a benchmark's, which times what it runs as its work.
 
 use super::code::{Code, Place};
 use super::lang::{self, is_callee};
@@ -154,13 +154,63 @@ const CPP: &[(&str, Clock)] = &[
     ("std::chrono::system_clock::now", Real),
     ("std::chrono::high_resolution_clock::now", Real),
 ];
-/// The calls of a table that can be handed the clock they read, and the
-/// types of a value that leave them reading the real one instead:
-/// `LocalDate.now(clock)` reads `clock`, `LocalDate.now(zone)` the real
-/// clock in `zone`.
+
+/// .NET's clocks, timers and waits, written as they are with the implicit
+/// `using System;` of most projects, or with their whole names.
+const CSHARP: &[(&str, Clock)] = &[
+    ("Thread.Sleep", Real),
+    ("System.Threading.Thread.Sleep", Real),
+    ("Task.Delay", Real),
+    ("System.Threading.Tasks.Task.Delay", Real),
+    ("DateTime.Now", Real),
+    ("DateTime.UtcNow", Real),
+    ("DateTime.Today", Real),
+    ("System.DateTime.Now", Real),
+    ("System.DateTime.UtcNow", Real),
+    ("System.DateTime.Today", Real),
+    ("DateTimeOffset.Now", Real),
+    ("DateTimeOffset.UtcNow", Real),
+    ("System.DateTimeOffset.Now", Real),
+    ("System.DateTimeOffset.UtcNow", Real),
+    ("TimeProvider.System", Real),
+    ("System.TimeProvider.System", Real),
+    ("Stopwatch.StartNew", Real),
+    ("Stopwatch.GetTimestamp", Real),
+    ("System.Diagnostics.Stopwatch.StartNew", Real),
+    ("System.Diagnostics.Stopwatch.GetTimestamp", Real),
+    ("Environment.TickCount", Real),
+    ("Environment.TickCount64", Real),
+    ("System.Environment.TickCount", Real),
+    ("System.Environment.TickCount64", Real),
+];
+
+/// The calls of a table that can be handed the clock they read, and how a
+/// clock among what they are given is told.
 struct HandedAClock {
     calls: &'static [&'static str],
-    real: &'static [&'static str],
+    told: Told,
+}
+
+enum Told {
+    /// It is anything but a value of one of these types, which leave the call
+    /// reading the real clock: `LocalDate.now(clock)` reads `clock`,
+    /// `LocalDate.now(zone)` the real clock in `zone`.
+    Unless(&'static [&'static str]),
+    /// It is a value of one of these types: `Task.Delay(wait, time)` waits on
+    /// `time`, `Task.Delay(wait, cancellation)` on the real clock.
+    By(&'static [&'static str]),
+}
+
+impl Told {
+    /// Whether there is a clock among `args`; `is_of` says whether a value is
+    /// of one of some types.
+    fn any(&self, args: &[Node], is_of: impl Fn(&Node, &[&str]) -> bool) -> bool {
+        let any_of = |types| args.iter().any(|arg| is_of(arg, types));
+        match self {
+            Told::Unless(real) => !args.is_empty() && !any_of(real),
+            Told::By(clocks) => any_of(clocks),
+        }
+    }
 }
 
 const JVM_HANDED_A_CLOCK: HandedAClock = HandedAClock {
@@ -172,15 +222,21 @@ const JVM_HANDED_A_CLOCK: HandedAClock = HandedAClock {
         "java.time.OffsetDateTime.now",
         "java.time.ZonedDateTime.now",
     ],
-    real: &["java.time.ZoneId", "java.time.ZoneOffset"],
+    told: Told::Unless(&["java.time.ZoneId", "java.time.ZoneOffset"]),
+};
+
+const CSHARP_HANDED_A_CLOCK: HandedAClock = HandedAClock {
+    calls: &["Task.Delay", "System.Threading.Tasks.Task.Delay"],
+    told: Told::By(&["TimeProvider", "FakeTimeProvider"]),
 };
 
 fn handed_a_clock(language: Language) -> &'static HandedAClock {
     match language {
         Language::Java | Language::Kotlin => &JVM_HANDED_A_CLOCK,
+        Language::CSharp => &CSHARP_HANDED_A_CLOCK,
         _ => &HandedAClock {
             calls: &[],
-            real: &[],
+            told: Told::By(&[]),
         },
     }
 }
@@ -188,6 +244,7 @@ fn handed_a_clock(language: Language) -> &'static HandedAClock {
 fn keeping_time(language: Language) -> &'static [(&'static str, Clock)] {
     match language {
         Language::Cpp => CPP,
+        Language::CSharp => CSHARP,
         Language::Rust => RUST,
         Language::Go => GO,
         Language::Python => PYTHON,
@@ -315,20 +372,22 @@ fn calls<'w>(code: &Code<'w>, place: &Place<'w>) -> Vec<Found<'w>> {
             let given = handed_a_clock(language);
             if given.calls.contains(&call)
                 && let Some(args) = call_args
-                && !args.is_empty()
-                && !args
-                    .iter()
-                    .any(|arg| is_of(code, Some(place), arg, given.real, BINDINGS))
+                && given.told.any(args, |arg, types| {
+                    is_of(code, Some(place), arg, types, BINDINGS)
+                })
             {
                 return;
             }
             let zero = call_args
                 .and_then(|args| match language {
-                    // Swift sleep calls take the duration first (`Task.sleep(for: .seconds(5), tolerance: .zero)`).
-                    Language::Swift => args.first(),
+                    // Swift sleep calls take the duration first (`Task.sleep(for: .seconds(5), tolerance: .zero)`),
+                    // and `Task.Delay` a token after it.
+                    Language::Swift | Language::CSharp => args.first(),
                     _ => args.last(),
                 })
-                .is_some_and(written_zero);
+                .is_some_and(|wait| {
+                    written_zero(wait) || (language == Language::CSharp && written_endless(wait))
+                });
             found.push(Found {
                 call,
                 clock,
@@ -540,6 +599,7 @@ fn written_zero(node: &Node) -> bool {
             name == "ZERO"
                 || name.ends_with("::ZERO")
                 || name.ends_with(".ZERO")
+                || name == "Zero"
                 || name == "zero"
                 || name == ".zero"
                 || name.ends_with(".zero")
@@ -548,6 +608,19 @@ fn written_zero(node: &Node) -> bool {
             [_, only] => written_zero(only),
             _ => false,
         },
+        _ => false,
+    }
+}
+
+/// Whether a .NET wait is written to last until something else ends it:
+/// `Timeout.Infinite`, `Timeout.InfiniteTimeSpan` or `-1`.
+fn written_endless(node: &Node) -> bool {
+    match node.kind {
+        Kind::Field | Kind::Name => matches!(node.name(), "Infinite" | "InfiniteTimeSpan"),
+        Kind::Op => {
+            node.name() == "-"
+                && matches!(node.children.as_slice(), [one] if one.kind == Kind::Lit && one.name() == "1")
+        }
         _ => false,
     }
 }

@@ -3,6 +3,7 @@
 
 mod body;
 mod cpp;
+mod csharp;
 mod go;
 mod jvm;
 mod python;
@@ -40,6 +41,7 @@ pub(super) fn methods(language: Option<Language>) -> &'static super::access::Met
         Some(Language::TypeScript) => &typescript::METHODS,
         Some(Language::Swift) => &swift::METHODS,
         Some(Language::Java | Language::Kotlin) => &jvm::METHODS,
+        Some(Language::CSharp) => &csharp::METHODS,
         Some(Language::Cpp) | None => &super::access::Methods::EMPTY,
     }
 }
@@ -54,6 +56,7 @@ pub(super) fn types(language: Option<Language>) -> &'static Types {
         Some(Language::Swift) => &swift::TYPES,
         Some(Language::Java | Language::Kotlin) => &jvm::TYPES,
         Some(Language::Cpp) => &cpp::TYPES,
+        Some(Language::CSharp) => &csharp::TYPES,
         None => &Types::EMPTY,
     }
 }

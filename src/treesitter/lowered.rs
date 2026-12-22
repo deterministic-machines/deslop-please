@@ -56,6 +56,7 @@ pub struct Lowered {
     /// each call fills in, and a property delegated with `by`, whose value
     /// is the delegate and not what it holds.
     pub opaque: Vec<usize>,
+    pub csharp: CSharp,
 }
 
 impl Lowered {
@@ -78,13 +79,38 @@ impl Lowered {
             decls: Vec::new(),
             bodies: Vec::new(),
             opaque: Vec::new(),
+            csharp: CSharp::default(),
         }
     }
+}
+
+/// What binding takes of a C# file beside its defs.
+#[derive(Debug, Default)]
+pub struct CSharp {
+    /// The namespace of the file's own module, empty for the global one.
+    pub namespace: String,
+    /// What is known of each of [`Lowered::decls`], by the same index.
+    pub decls: Vec<CSharpDecl>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CSharpDecl {
+    /// How many type parameters it takes: `Result` and `Result<T>` are two
+    /// types.
+    pub arity: usize,
+    /// One of the parts that make one type or method.
+    pub partial: bool,
+    pub interface: bool,
+    /// Called on its first parameter as if it were a member of its type.
+    pub extension: bool,
+    /// A record's component, which deconstructing the record gives in order.
+    pub component: bool,
 }
 
 #[derive(Debug)]
 pub struct InlineModule {
     pub parent: Scope,
+    /// Its name, or, in C#, the whole name of its namespace.
     pub name: String,
     pub test: bool,
     pub line: u32,
@@ -141,11 +167,11 @@ pub struct Decl {
     pub def: ir::Def,
     /// What the function binds its locals to, in order.
     pub bindings: Vec<Binding>,
-    /// The types a Java or Kotlin type extends and implements, whose
+    /// The types a Java, Kotlin or C# type extends and implements, whose
     /// members it has as its own when it does not declare them.
     pub supertypes: Vec<ir::Type>,
-    /// A Java or Kotlin function one of whose parameters takes any number
-    /// of arguments: `Item... items`, `vararg items: Item`.
+    /// A Java, Kotlin or C# function one of whose parameters takes any number
+    /// of arguments: `Item... items`, `vararg items: Item`, `params Item[] items`.
     pub variadic: bool,
 }
 

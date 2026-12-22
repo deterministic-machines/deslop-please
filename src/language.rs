@@ -12,6 +12,7 @@ pub enum Language {
     Java,
     Kotlin,
     Cpp,
+    CSharp,
 }
 
 impl Language {
@@ -27,6 +28,7 @@ impl Language {
             "java" => Some(Language::Java),
             "kotlin" | "kt" => Some(Language::Kotlin),
             "cpp" | "c++" => Some(Language::Cpp),
+            "csharp" | "c#" | "cs" => Some(Language::CSharp),
             _ => None,
         }
     }
@@ -41,16 +43,17 @@ impl Language {
             Language::Java => "java",
             Language::Kotlin => "kotlin",
             Language::Cpp => "cpp",
+            Language::CSharp => "csharp",
         }
     }
 
     /// What a module's path puts between its levels: `my_crate::kinds`,
-    /// `app/src/queue`, `app.queue`, `shop.com.example.queue`.
+    /// `app/src/queue`, `app.queue`, `shop.com.example.queue`, `Shop.Core.Queue`.
     pub fn separator(self) -> &'static str {
         match self {
             Language::Rust => "::",
             Language::TypeScript | Language::Go | Language::Swift | Language::Cpp => "/",
-            Language::Python | Language::Java | Language::Kotlin => ".",
+            Language::Python | Language::Java | Language::Kotlin | Language::CSharp => ".",
         }
     }
 }

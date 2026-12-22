@@ -207,10 +207,11 @@ fn type_mentioned(
     };
     let peeled = peel_holder(types, shape);
     let name = peeled.path.last().map(String::as_str);
-    let handed_out = types
-        .handed_out
-        .iter()
-        .find_map(|&(from, to)| (Some(from) == name).then_some(to));
+    let handed_out = |written: &Shape| {
+        types.handed_out.iter().any(|&(from, to)| {
+            Some(from) == name && written.path.last().is_some_and(|part| part == to)
+        })
+    };
     let sequence = name.is_some_and(|name| types.sequences.contains(&name));
     written.iter().any(|(ty, candidate)| {
         let Some(candidate) = candidate else {
@@ -218,7 +219,7 @@ fn type_mentioned(
         };
         same_shape(candidate, shape)
             || same_shape(candidate, peeled)
-            || handed_out.is_some_and(|name| candidate.path.last().is_some_and(|part| part == name))
+            || handed_out(candidate)
             || (sequence
                 && ty.form == Some(Form::Slice)
                 && matches!((&candidate.args[..], &peeled.args[..]), ([slice], [element]) if same_shape(slice, element)))

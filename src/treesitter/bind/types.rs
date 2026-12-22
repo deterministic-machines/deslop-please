@@ -56,8 +56,9 @@ pub(super) fn written(language: Language, ty: &ir::Type) -> Option<Written> {
         Language::Python => python_written(ty),
         Language::TypeScript => typescript_written(ty),
         Language::Rust => rust_written(ty),
-        // C++ looks up types in the including file and its lexical namespace.
-        Language::Cpp => None,
+        // C++ looks up types in the including file and its lexical namespace,
+        // and C# in the namespaces around the code and those its file uses.
+        Language::Cpp | Language::CSharp => None,
         Language::Swift => swift_written(ty),
         Language::Java | Language::Kotlin => jvm_written(ty),
     }
@@ -477,11 +478,15 @@ impl Binder {
                     DefKind::Type => {
                         self.entries[entry].parent = Some(parent);
                         // A field or a variant is named under its type: `RunQueue::items`.
-                        // In Java, Kotlin and Swift, every member of a type (methods,
+                        // In Java, Kotlin, Swift and C#, every member of a type (methods,
                         // nested types, constants) is named under it too.
                         let member_scoped = matches!(
                             file.language,
-                            Language::Swift | Language::Java | Language::Kotlin | Language::Cpp
+                            Language::Swift
+                                | Language::Java
+                                | Language::Kotlin
+                                | Language::Cpp
+                                | Language::CSharp
                         );
                         if matches!(decl.def.kind, DefKind::Field | DefKind::Variant)
                             || member_scoped

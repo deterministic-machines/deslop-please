@@ -246,9 +246,9 @@ pub struct Node {
     /// What `name` stands for, when the producer is sure.
     pub symbol: Option<Symbol>,
     /// For a `let`, and a Python `assign` or `annotated`: the type written
-    /// on it; for a TypeScript `call`, the type arguments it is given; for a
-    /// TypeScript `closure`, what it returns; for a TypeScript `other` that
-    /// casts or holds types, those types.
+    /// on it; for a TypeScript or C# `call`, the type arguments it is given; for
+    /// a TypeScript or C# `closure`, what it returns; for an `other` or a
+    /// `view` that casts or holds types, those types.
     pub ty: Option<Type>,
     pub qualifier: Option<Qualifier>,
     pub children: Vec<Node>,
