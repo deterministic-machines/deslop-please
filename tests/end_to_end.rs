@@ -1643,6 +1643,43 @@ test('an independent timer', () => { setInterval(() => {}, 40); });
 }
 
 #[test]
+fn a_typescript_clock_monkey_patch_is_not_a_clock_call() {
+    let workspace = workspace("typescript", None, "clock-monkey-patch");
+    write(
+        &workspace,
+        "src/mock-clock.test.ts",
+        r#"function withSpoofedClock(fn: () => number): number {
+    const originalNow = Date.now;
+    Date.now = () => Number.NaN;
+    try {
+        return fn();
+    } finally {
+        Date.now = originalNow;
+    }
+}
+export function runMocked(): number {
+    return withSpoofedClock(() => 42);
+}
+"#,
+    );
+    write(
+        &workspace,
+        "src/live-clock.test.ts",
+        "export function readLive(): number { return Date.now(); }\n",
+    );
+    let run = run(&workspace, &["--json"]);
+    let report: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    let clocks: Vec<_> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|diagnostic| diagnostic["lint"] == "time-in-test")
+        .map(|diagnostic| diagnostic["file"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(clocks, vec!["src/live-clock.test.ts"]);
+}
+
+#[test]
 fn outside_a_workspace_or_with_a_missing_language_reports_error() {
     let empty = std::env::temp_dir().join(format!("{TOOL}-not-a-workspace-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
