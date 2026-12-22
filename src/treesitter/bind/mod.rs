@@ -119,28 +119,38 @@ struct CrateScope {
     globs: Vec<NodeId>,
 }
 
+/// What one module declares, exports, and imports.
+#[derive(Default)]
+struct ModuleScope {
+    /// The entry of this package or module.
+    entry: Option<usize>,
+    /// Every def declared directly in this module, exported or not.
+    decls: HashMap<String, usize>,
+    /// Package-visible top-level defs across all modules of a package (Swift).
+    package_decls: HashMap<String, usize>,
+    /// Exported defs of this module, before re-exports are followed.
+    local_exports: HashMap<String, usize>,
+    /// Exported defs of this module, after re-exports are followed.
+    exports: HashMap<String, usize>,
+    /// Default exported entry of this module, if any.
+    default_export: Option<usize>,
+    /// Names this module imports, by the name its code uses for them.
+    imports: HashMap<String, usize>,
+    /// Modules imported whole, by the name code uses for them.
+    namespaces: HashMap<String, NodeId>,
+    /// Modules whose exports a glob import puts in this module's scope.
+    globs: Vec<NodeId>,
+    /// Kotlin extensions declared in this module, indexed by short name.
+    extensions: HashMap<String, Vec<env::Extension>>,
+}
+
 struct Binder {
     layout: WorkspaceLayout,
     tree: Tree,
     files: Vec<FileCtx>,
     entries: Vec<Entry>,
-    /// The entry of every package and module.
-    module_entries: HashMap<NodeId, usize>,
-    /// Every def declared directly in a module, exported or not.
-    module_decls: HashMap<NodeId, HashMap<String, usize>>,
-    /// Package-visible top-level defs across all modules of a package (Swift).
-    package_decls: HashMap<NodeId, HashMap<String, usize>>,
-    /// The exported defs of every module, before imports are followed.
-    local_exports: HashMap<NodeId, HashMap<String, usize>>,
-    /// The exported defs of every module, re-exports followed.
-    module_exports: HashMap<NodeId, HashMap<String, usize>>,
-    module_default: HashMap<NodeId, usize>,
-    /// Names a module imports, by the name its code uses for them.
-    module_imports: HashMap<NodeId, HashMap<String, usize>>,
-    /// Modules imported whole, by the name code uses for them.
-    module_namespaces: HashMap<NodeId, HashMap<String, NodeId>>,
-    /// Modules whose exports a glob import puts in a module's scope.
-    module_globs: HashMap<NodeId, Vec<NodeId>>,
+    /// Per-module declarations, exports, imports, and extensions.
+    modules: HashMap<NodeId, ModuleScope>,
     /// The declarations and imports of each Rust module, by the root file of
     /// the crate that writes them: a package's crate roots share its node but
     /// not their names.
@@ -162,9 +172,6 @@ struct Binder {
     return_types: HashMap<usize, usize>,
     /// What each element of the tuple a function returns is.
     return_tuple_types: HashMap<usize, Vec<Option<usize>>>,
-    /// Kotlin extensions declared in each module, indexed by their short name
-    /// so overloaded extensions for different receiver types stay distinct.
-    module_extensions: HashMap<NodeId, HashMap<String, Vec<env::Extension>>>,
     /// The workspace types a Java or Kotlin type extends and implements,
     /// whose members it has too.
     supertypes: HashMap<usize, Vec<usize>>,
@@ -202,15 +209,7 @@ impl Binder {
             tree: Tree::new(),
             files: Vec::new(),
             entries: Vec::new(),
-            module_entries: HashMap::new(),
-            module_decls: HashMap::new(),
-            package_decls: HashMap::new(),
-            local_exports: HashMap::new(),
-            module_exports: HashMap::new(),
-            module_default: HashMap::new(),
-            module_imports: HashMap::new(),
-            module_namespaces: HashMap::new(),
-            module_globs: HashMap::new(),
+            modules: HashMap::new(),
             crate_scopes: HashMap::new(),
             type_fields: HashMap::new(),
             type_variants: HashMap::new(),
@@ -221,7 +220,6 @@ impl Binder {
             self_types: HashMap::new(),
             return_types: HashMap::new(),
             return_tuple_types: HashMap::new(),
-            module_extensions: HashMap::new(),
             supertypes: HashMap::new(),
             lambdas: HashMap::new(),
             outside_supertypes: HashMap::new(),
@@ -393,28 +391,30 @@ impl Binder {
                 exported: true,
                 symbol: String::new(),
             });
-            self.module_entries.insert(id, entry);
+            self.module_mut(id).entry = Some(entry);
         }
         let modules: Vec<(usize, NodeId, String)> = self
-            .module_entries
+            .modules
             .iter()
-            .filter_map(|(&module, &entry)| {
+            .filter_map(|(&module, scope)| {
+                let entry = scope.entry?;
                 let parent = self.tree.parent(module)?;
                 Some((entry, parent, self.tree.node(module).name.clone()))
             })
             .collect();
         for (entry, parent, name) in modules {
-            self.module_decls
-                .entry(parent)
-                .or_default()
-                .entry(name.clone())
-                .or_insert(entry);
-            self.local_exports
-                .entry(parent)
-                .or_default()
-                .entry(name)
-                .or_insert(entry);
+            let scope = self.module_mut(parent);
+            scope.decls.entry(name.clone()).or_insert(entry);
+            scope.local_exports.entry(name).or_insert(entry);
         }
+    }
+
+    fn module(&self, id: NodeId) -> Option<&ModuleScope> {
+        self.modules.get(&id)
+    }
+
+    fn module_mut(&mut self, id: NodeId) -> &mut ModuleScope {
+        self.modules.entry(id).or_default()
     }
 
     /// An entry for each declaration of every file, and the names each
@@ -451,54 +451,41 @@ impl Binder {
                 {
                     continue;
                 }
-                self.module_decls
-                    .entry(owner)
-                    .or_default()
-                    .insert(decl.name.clone(), entry);
+                let owner_scope = self.module_mut(owner);
+                owner_scope.decls.insert(decl.name.clone(), entry);
+                if decl.def.exported {
+                    owner_scope.local_exports.insert(decl.name.clone(), entry);
+                }
+                if decl.default_export {
+                    owner_scope.default_export = Some(entry);
+                }
                 if let Some(root) = self.files[index].crate_root.clone() {
                     self.crate_scope_mut(owner, root)
                         .decls
-                        .insert(decl.name.clone(), entry);
-                }
-                if decl.def.exported {
-                    self.local_exports
-                        .entry(owner)
-                        .or_default()
                         .insert(decl.name.clone(), entry);
                 }
                 let package = self.package_root(owner);
                 let test_in_prod =
                     (decl.def.test || self.tree.is_test(owner)) && !self.tree.is_test(package);
                 if decl.package_visible && !test_in_prod {
-                    self.package_decls
-                        .entry(package)
-                        .or_default()
-                        .insert(decl.name.clone(), entry);
+                    let pkg_scope = self.module_mut(package);
+                    pkg_scope.package_decls.insert(decl.name.clone(), entry);
                     if decl.def.exported && owner != package {
-                        self.local_exports
-                            .entry(package)
-                            .or_default()
-                            .insert(decl.name.clone(), entry);
+                        pkg_scope.local_exports.insert(decl.name.clone(), entry);
                     }
-                }
-                if decl.default_export {
-                    self.module_default.insert(owner, entry);
                 }
             }
             for (local, exported) in &file.export_aliases {
-                if let Some(&entry) = self
-                    .module_decls
-                    .get(&module)
-                    .and_then(|decls| decls.get(local))
-                {
-                    self.local_exports
-                        .entry(module)
-                        .or_default()
+                if let Some(&entry) = self.module(module).and_then(|scope| scope.decls.get(local)) {
+                    self.module_mut(module)
+                        .local_exports
                         .insert(exported.clone(), entry);
                 }
             }
         }
-        self.module_exports = self.local_exports.clone();
+        for scope in self.modules.values_mut() {
+            scope.exports = scope.local_exports.clone();
+        }
     }
 
     /// What the crate `root` declares and imports in `module`.

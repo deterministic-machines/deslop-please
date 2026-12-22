@@ -294,8 +294,17 @@ impl Binder {
     /// Re-export names to the def they start from, a bounded number of
     /// rounds so that no chain loops forever.
     fn follow_reexports(&mut self, edges: &[Edge]) {
-        let base_exports = self.local_exports.clone();
-        let base_defaults = self.module_default.clone();
+        let base_exports: HashMap<NodeId, HashMap<String, usize>> = self
+            .modules
+            .iter()
+            .filter(|(_, scope)| !scope.local_exports.is_empty())
+            .map(|(&id, scope)| (id, scope.local_exports.clone()))
+            .collect();
+        let base_defaults: HashMap<NodeId, usize> = self
+            .modules
+            .iter()
+            .filter_map(|(&id, scope)| scope.default_export.map(|entry| (id, entry)))
+            .collect();
         for _ in 0..16 {
             let mut exports = base_exports.clone();
             let mut defaults = base_defaults.clone();
@@ -311,7 +320,8 @@ impl Binder {
                         }
                     }
                     Binding::Default { alias } => {
-                        if let Some(&entry) = self.module_default.get(&edge.target) {
+                        if let Some(entry) = self.module(edge.target).and_then(|s| s.default_export)
+                        {
                             defaults.insert(edge.from, entry);
                             exports
                                 .entry(edge.from)
@@ -321,7 +331,7 @@ impl Binder {
                         }
                     }
                     Binding::Glob => {
-                        if let Some(source) = self.module_exports.get(&edge.target) {
+                        if let Some(source) = self.module(edge.target).map(|s| &s.exports) {
                             let destination = exports.entry(edge.from).or_default();
                             for (name, entry) in source {
                                 destination.entry(name.clone()).or_insert(*entry);
@@ -329,7 +339,7 @@ impl Binder {
                         }
                     }
                     Binding::Namespace { alias } => {
-                        if let Some(&entry) = self.module_entries.get(&edge.target) {
+                        if let Some(entry) = self.module(edge.target).and_then(|s| s.entry) {
                             exports
                                 .entry(edge.from)
                                 .or_default()
@@ -338,9 +348,36 @@ impl Binder {
                     }
                 }
             }
-            let converged = exports == self.module_exports && defaults == self.module_default;
-            self.module_exports = exports;
-            self.module_default = defaults;
+            let mut converged = true;
+            for (&id, scope) in &self.modules {
+                let next_exp = exports.get(&id);
+                let exp_same = match next_exp {
+                    Some(map) => *map == scope.exports,
+                    None => scope.exports.is_empty(),
+                };
+                if !exp_same || defaults.get(&id).copied() != scope.default_export {
+                    converged = false;
+                    break;
+                }
+            }
+            if converged {
+                for &id in exports.keys().chain(defaults.keys()) {
+                    if !self.modules.contains_key(&id) {
+                        converged = false;
+                        break;
+                    }
+                }
+            }
+            for scope in self.modules.values_mut() {
+                scope.exports.clear();
+                scope.default_export = None;
+            }
+            for (id, map) in exports {
+                self.module_mut(id).exports = map;
+            }
+            for (id, entry) in defaults {
+                self.module_mut(id).default_export = Some(entry);
+            }
             if converged {
                 break;
             }
@@ -355,17 +392,15 @@ impl Binder {
         for edge in edges {
             match &edge.binding {
                 Binding::Default { alias } => {
-                    if let Some(&entry) = self.module_default.get(&edge.target) {
-                        self.module_imports
-                            .entry(edge.from)
-                            .or_default()
+                    if let Some(entry) = self.module(edge.target).and_then(|s| s.default_export) {
+                        self.module_mut(edge.from)
+                            .imports
                             .insert(alias.clone(), entry);
                     }
                 }
                 Binding::Namespace { alias } => {
-                    self.module_namespaces
-                        .entry(edge.from)
-                        .or_default()
+                    self.module_mut(edge.from)
+                        .namespaces
                         .insert(alias.clone(), edge.target);
                     if let Some(scope) = self.edge_scope_mut(edge) {
                         scope.namespaces.insert(alias.clone(), edge.target);
@@ -374,7 +409,7 @@ impl Binder {
                 Binding::Glob => {
                     let globs = match edge.file {
                         Some(file) => &mut self.files[file].imports.globs,
-                        None => self.module_globs.entry(edge.from).or_default(),
+                        None => &mut self.module_mut(edge.from).globs,
                     };
                     if !globs.contains(&edge.target) {
                         globs.push(edge.target);
@@ -453,7 +488,7 @@ impl Binder {
             }
             let imports = match import.file {
                 Some(file) => &mut self.files[file].imports.starred,
-                None => self.module_imports.entry(import.from).or_default(),
+                None => &mut self.modules.entry(import.from).or_default().imports,
             };
             for members in [&self.type_fields, &self.type_methods, &self.type_variants] {
                 for (name, &member) in members.get(&entry).into_iter().flatten() {
@@ -468,7 +503,7 @@ impl Binder {
     fn named_imports(&mut self, from: NodeId, file: Option<usize>) -> &mut HashMap<String, usize> {
         match file {
             Some(file) => &mut self.files[file].imports.named,
-            None => self.module_imports.entry(from).or_default(),
+            None => &mut self.module_mut(from).imports,
         }
     }
 
@@ -487,9 +522,8 @@ impl Binder {
             .named
             .get(name)
             .or_else(|| {
-                self.module_imports
-                    .get(&place.module)
-                    .and_then(|imports| imports.get(name))
+                self.module(place.module)
+                    .and_then(|scope| scope.imports.get(name))
             })
             .copied()
     }
@@ -497,7 +531,10 @@ impl Binder {
     /// The modules star imports put in scope at `place`: its file's, then
     /// its module's.
     pub(super) fn globs(&self, place: Place) -> impl Iterator<Item = NodeId> + '_ {
-        let module = self.module_globs.get(&place.module).into_iter().flatten();
+        let module = self
+            .module(place.module)
+            .into_iter()
+            .flat_map(|scope| scope.globs.iter());
         self.files[place.file]
             .imports
             .globs
@@ -534,7 +571,7 @@ impl Binder {
             }
             let imports = match crate_root {
                 Some(root) => self.crate_scope(target, root).map(|scope| &scope.items),
-                None => self.module_imports.get(&target),
+                None => self.module(target).map(|scope| &scope.imports),
             };
             self.declared(target, name, crate_root)
                 .or_else(|| imports?.get(name).copied())
@@ -547,7 +584,7 @@ impl Binder {
     /// on the node they share, such as a bench's `fn server` beside the
     /// library's `mod server`.
     fn declared(&self, module: NodeId, name: &str, crate_root: Option<&str>) -> Option<usize> {
-        let any = self.module_decls.get(&module)?.get(name).copied();
+        let any = self.module(module)?.decls.get(name).copied();
         let Some(root) = crate_root else {
             return any;
         };
@@ -557,13 +594,11 @@ impl Binder {
     }
 
     fn exported(&self, module: NodeId, name: &str, default: bool) -> Option<usize> {
+        let scope = self.module(module)?;
         if default || name == "default" {
-            return self.module_default.get(&module).copied();
+            return scope.default_export;
         }
-        self.module_exports
-            .get(&module)
-            .and_then(|exports| exports.get(name))
-            .copied()
+        scope.exports.get(name).copied()
     }
 
     /// The def a path written at `place` names. A path that ends at a
@@ -634,7 +669,7 @@ impl Binder {
         match entry {
             Some(entry) => Some(entry),
             None => match target {
-                Target::Module(node) => self.module_entries.get(&node).copied(),
+                Target::Module(node) => self.module(node).and_then(|scope| scope.entry),
                 Target::Entry(_) => None,
             },
         }
@@ -671,9 +706,10 @@ impl Binder {
                     let package = package.iter().try_fold(build, |module, segment| {
                         self.tree.find_child_by_name(module, segment)
                     })?;
+                    let scope = self.module(package)?;
                     let entry = match rest.first() {
-                        Some(name) => *self.module_decls.get(&package)?.get(name)?,
-                        None => *self.module_entries.get(&package)?,
+                        Some(name) => *scope.decls.get(name)?,
+                        None => scope.entry?,
                     };
                     Some((build, entry))
                 })
@@ -719,16 +755,15 @@ impl Binder {
         let starred = file.starred.get(name).copied().or_else(|| {
             file.globs
                 .iter()
-                .find_map(|glob| self.module_exports.get(glob)?.get(name).copied())
+                .find_map(|&glob| self.module(glob)?.exports.get(name).copied())
         });
         if let Some(entry) = starred {
             return Some(Target::Entry(entry));
         }
         if self.tree.node(module).language == Some(Language::Swift)
             && let Some(&entry) = self
-                .package_decls
-                .get(&self.package_root(module))
-                .and_then(|decls| decls.get(name))
+                .module(self.package_root(module))
+                .and_then(|scope| scope.package_decls.get(name))
         {
             return Some(Target::Entry(entry));
         }
@@ -748,61 +783,42 @@ impl Binder {
             || file.named.contains_key(name)
             || self.lookup_through(place, place.module, name).is_some()
             || file.starred.contains_key(name)
-            || file.globs.iter().any(|glob| {
-                self.module_exports
-                    .get(glob)
-                    .is_some_and(|e| e.contains_key(name))
+            || file.globs.iter().any(|&glob| {
+                self.module(glob)
+                    .is_some_and(|scope| scope.exports.contains_key(name))
             })
     }
 
     /// A name in one module only, not in those around it.
     pub(super) fn lookup_direct(&self, module: NodeId, name: &str) -> Option<Target> {
-        if let Some(&node) = self
-            .module_namespaces
-            .get(&module)
-            .and_then(|names| names.get(name))
-        {
-            return Some(Target::Module(node));
-        }
-        if let Some(&entry) = self
-            .module_decls
-            .get(&module)
-            .and_then(|decls| decls.get(name))
-        {
-            return Some(Target::Entry(entry));
-        }
-        if let Some(&entry) = self
-            .module_imports
-            .get(&module)
-            .and_then(|imports| imports.get(name))
-        {
-            return Some(Target::Entry(entry));
+        if let Some(scope) = self.module(module) {
+            if let Some(&node) = scope.namespaces.get(name) {
+                return Some(Target::Module(node));
+            }
+            if let Some(&entry) = scope.decls.get(name) {
+                return Some(Target::Entry(entry));
+            }
+            if let Some(&entry) = scope.imports.get(name) {
+                return Some(Target::Entry(entry));
+            }
         }
         if let Some(node) = self.tree.find_child_by_name(module, name) {
             return Some(Target::Module(node));
         }
         let swift_test =
             self.tree.node(module).language == Some(Language::Swift) && self.tree.is_test(module);
-        for glob in self
-            .module_globs
-            .get(&module)
-            .map(Vec::as_slice)
+        for &glob in self
+            .module(module)
+            .map(|scope| scope.globs.as_slice())
             .unwrap_or(&[])
         {
-            if let Some(&entry) = self
-                .module_exports
-                .get(glob)
-                .and_then(|exports| exports.get(name))
-            {
-                return Some(Target::Entry(entry));
-            }
-            if swift_test
-                && let Some(&entry) = self
-                    .package_decls
-                    .get(glob)
-                    .and_then(|decls| decls.get(name))
-            {
-                return Some(Target::Entry(entry));
+            if let Some(scope) = self.module(glob) {
+                if let Some(&entry) = scope.exports.get(name) {
+                    return Some(Target::Entry(entry));
+                }
+                if swift_test && let Some(&entry) = scope.package_decls.get(name) {
+                    return Some(Target::Entry(entry));
+                }
             }
         }
         None
@@ -817,12 +833,7 @@ impl Binder {
         let Some(root) = self.files[place.file].crate_root.as_deref() else {
             return self.lookup_direct(module, name);
         };
-        let exported = || {
-            self.module_exports
-                .get(&module)
-                .and_then(|exports| exports.get(name))
-                .copied()
-        };
+        let exported = || self.module(module)?.exports.get(name).copied();
         if !self.tree.is_within(place.module, module) {
             let entry = self.declared(module, name, Some(root)).or_else(exported);
             return entry.map(Target::Entry).or_else(|| {
@@ -850,7 +861,7 @@ impl Binder {
         let globs = scope.map_or(&[][..], |scope| scope.globs.as_slice());
         globs
             .iter()
-            .find_map(|glob| self.module_exports.get(glob)?.get(name).copied())
+            .find_map(|&glob| self.module(glob)?.exports.get(name).copied())
             .or_else(exported)
             .map(Target::Entry)
     }
@@ -867,7 +878,7 @@ impl Binder {
             let module = current.module?;
             return match self.lookup_direct(module, name)? {
                 Target::Entry(found) => Some(found),
-                Target::Module(child) => self.module_entries.get(&child).copied(),
+                Target::Module(child) => self.module(child).and_then(|scope| scope.entry),
             };
         }
         if current.kind != DefKind::Type {
@@ -918,29 +929,24 @@ impl Binder {
 
     /// A member named through a module imported whole or a module's path.
     pub(super) fn module_member(&self, module: NodeId, member: &str) -> Option<usize> {
-        if let Some(&entry) = self
-            .module_exports
-            .get(&module)
-            .and_then(|exports| exports.get(member))
-        {
-            return Some(entry);
-        }
-        if self.tree.node(module).language == Some(Language::Swift)
-            && let Some(&entry) = self
-                .package_decls
-                .get(&module)
-                .and_then(|decls| decls.get(member))
-        {
-            return Some(entry);
-        }
-        if member == "default"
-            && let Some(&entry) = self.module_default.get(&module)
-        {
-            return Some(entry);
+        if let Some(scope) = self.module(module) {
+            if let Some(&entry) = scope.exports.get(member) {
+                return Some(entry);
+            }
+            if self.tree.node(module).language == Some(Language::Swift)
+                && let Some(&entry) = scope.package_decls.get(member)
+            {
+                return Some(entry);
+            }
+            if member == "default"
+                && let Some(entry) = scope.default_export
+            {
+                return Some(entry);
+            }
         }
         match self.lookup_direct(module, member)? {
             Target::Entry(entry) => Some(entry),
-            Target::Module(node) => self.module_entries.get(&node).copied(),
+            Target::Module(node) => self.module(node).and_then(|scope| scope.entry),
         }
     }
 }
