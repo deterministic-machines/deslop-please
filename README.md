@@ -114,6 +114,7 @@ deslop-please --from-ir workspace.ir.jsonl
     - `distributive-sum`: if every variant carries the same fields, lift those fields onto an outer struct.
     - `state-soup`: when `Option` and `bool` fields are checked and updated in lockstep, replace them with one state enum so invalid combinations cannot be built.
     - `split-product`: split a type whose fields break into unrelated halves, and merge parallel maps or arrays that share a key into one map of structs.
+    - `exploded-call`: pass a value whole when callers unpack four or more of its fields as separate arguments.
     - `time-in-test`: what is the test waiting for? Wait for that itself, or pass the clock in and let the test set it.
     - Draw a diagram to help user understand the before and proposed after structure.
 ```
@@ -165,6 +166,12 @@ Paired `Option` and `bool` fields that are checked and updated in lockstep leave
 Parallel maps indexed by the same keys split one record across separate tables, and a large type whose methods fall into unrelated groups welds two types into one.
 
 ![split-product: before, SymTab keeps kinds, slots and flags in three parallel maps indexed by the same key; after, one entries map stores an Entry struct per key](docs/split-product.svg)
+
+### exploded-call
+
+Unpacking four or more fields of a local value just to pass them as separate arguments pushes the struct's layout across the call boundary.
+
+![exploded-call: before, connect unpacks id, addr, token and timeout from Pending to call begin; after, begin accepts &Pending directly](docs/exploded-call.svg)
 
 ## License
 

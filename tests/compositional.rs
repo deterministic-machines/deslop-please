@@ -491,3 +491,159 @@ export class SymTab {
     );
     assert_ir_parity_with(&ts_ws, "split_ts", &["--lang", "ts"]);
 }
+
+#[test]
+fn exploded_call_catches_unpacked_locals_and_ignores_constructors_and_self() {
+    let toml = cargo_toml("exploded");
+    let before = temp_workspace(
+        "exploded_before",
+        &[
+            ("Cargo.toml", &toml),
+            (
+                "src/lib.rs",
+                r#"
+pub struct Pending {
+    pub id: u32,
+    pub addr: String,
+    pub token: String,
+    pub timeout: u64,
+}
+
+pub struct Session {
+    pub id: u32,
+}
+
+impl Session {
+    pub fn from_parts(id: u32, _addr: &str, _token: &str, _timeout: u64) -> Self {
+        Self { id }
+    }
+}
+
+pub fn begin_session(id: u32, _addr: String, _token: &str, _timeout: u64) -> u32 {
+    id
+}
+
+pub fn connect(pending: &Pending) -> u32 {
+    begin_session(
+        pending.id,
+        pending.addr.clone(),
+        pending.token.as_str(),
+        pending.timeout,
+    )
+}
+
+// Associated constructors/factories returning Self stay quiet.
+pub fn construct_session(pending: &Pending) -> Session {
+    Session::from_parts(pending.id, &pending.addr, &pending.token, pending.timeout)
+}
+
+// Splitting fields of `self` inside a method is idiomatic borrow-splitting.
+impl Pending {
+    pub fn start(&self) -> u32 {
+        begin_session(self.id, self.addr.clone(), self.token.as_str(), self.timeout)
+    }
+}
+"#,
+            ),
+        ],
+    );
+
+    assert_eq!(
+        lint_keys(&before, "exploded-call", &[]),
+        vec!["exploded::connect->exploded::begin_session:pending"]
+    );
+    assert_ir_parity(&before, "exploded");
+
+    let after = temp_workspace(
+        "exploded_after",
+        &[
+            ("Cargo.toml", &toml),
+            (
+                "src/lib.rs",
+                r#"
+pub struct Pending {
+    pub id: u32,
+    pub addr: String,
+    pub token: String,
+    pub timeout: u64,
+}
+
+pub fn begin_session(pending: &Pending) -> u32 {
+    pending.id
+}
+
+pub fn connect(pending: &Pending) -> u32 {
+    begin_session(pending)
+}
+"#,
+            ),
+        ],
+    );
+    assert!(lint_keys(&after, "exploded-call", &[]).is_empty());
+
+    let ts_ws = temp_workspace(
+        "exploded_ts",
+        &[(
+            "src/conn.ts",
+            r#"
+export interface Pending {
+    id: number;
+    addr: string;
+    token: string;
+    timeout: number;
+}
+
+export function beginSession(
+    id: number,
+    addr: string,
+    token: string,
+    timeout: number,
+): number {
+    return id + timeout + addr.length + token.length;
+}
+
+export function connect(pending: Pending): number {
+    return beginSession(pending.id, pending.addr, pending.token, pending.timeout);
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        lint_keys(&ts_ws, "exploded-call", &["--lang", "ts"]),
+        vec!["exploded_ts/src/conn/connect->exploded_ts/src/conn/beginSession:pending"]
+    );
+    assert_ir_parity_with(&ts_ws, "exploded_ts", &["--lang", "ts"]);
+
+    let go_ws = temp_workspace(
+        "exploded_go",
+        &[
+            ("go.mod", "module example.com/conn\n\ngo 1.22\n"),
+            (
+                "conn.go",
+                r#"
+package conn
+
+type Pending struct {
+	ID      int
+	Addr    string
+	Token   string
+	Timeout int
+}
+
+func BeginSession(id int, addr string, token string, timeout int) int {
+	return id + timeout
+}
+
+func Connect(pending Pending) int {
+	return BeginSession(pending.ID, pending.Addr, pending.Token, pending.Timeout)
+}
+"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        lint_keys(&go_ws, "exploded-call", &[]),
+        vec!["example.com/conn/Connect->example.com/conn/BeginSession:pending"]
+    );
+    assert_ir_parity(&go_ws, "exploded_go");
+}
