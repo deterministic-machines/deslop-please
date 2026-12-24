@@ -545,3 +545,30 @@ fn parameter(Q { flag, .. }: Q) -> bool { flag }
     assert_eq!(owner("tag"), (Kind::Name, "Q".to_owned()));
     assert_eq!(owner("flag"), (Kind::Name, "Q".to_owned()));
 }
+
+#[test]
+fn a_struct_variant_pattern_keeps_its_variant_name_without_breaking_self_patterns() {
+    let lowered = lowered(
+        r#"
+enum Op { Move { x: i32 } }
+struct Q { items: Vec<u32> }
+impl Q {
+    fn items(&self) -> &Vec<u32> { let Self { items, .. } = self; items }
+}
+fn run(op: Op) -> i32 {
+    match op { Op::Move { x } => x }
+}
+"#,
+    );
+    let all = nodes(&lowered);
+    assert!(
+        all.iter()
+            .any(|node| node.kind == Kind::Name && node.name() == "Op::Move"),
+        "expected Op::Move Name node in lowered match arm"
+    );
+    assert!(
+        !all.iter()
+            .any(|node| node.kind == Kind::Name && node.name() == "Self"),
+        "Self struct destructuring must not emit a Self Name node"
+    );
+}

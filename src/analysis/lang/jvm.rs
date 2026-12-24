@@ -48,6 +48,15 @@ const MUTATING: [&str; 36] = [
 
 pub(super) const METHODS: Methods = Methods {
     mutates: &MUTATING,
+    map_keys: &[
+        "get",
+        "put",
+        "putIfAbsent",
+        "remove",
+        "containsKey",
+        "computeIfAbsent",
+        "getOrPut",
+    ],
     ..Methods::EMPTY
 };
 
@@ -55,6 +64,16 @@ pub(super) const TYPES: Types = Types {
     holders: &["Optional", "AtomicReference"],
     handed_out: &HANDED_OUT,
     scalars: &SCALARS,
+    state_types: &["Optional", "boolean", "Boolean"],
+    state_lits: &["true", "false", "null"],
+    maps: &[
+        "Map",
+        "HashMap",
+        "LinkedHashMap",
+        "TreeMap",
+        "ConcurrentHashMap",
+        "MutableMap",
+    ],
     ..Types::EMPTY
 };
 

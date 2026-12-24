@@ -534,8 +534,10 @@ impl Lowerer<'_> {
             taken.push(ir::Node::named(Kind::Ref, line, mode).with(vec![member]));
             rest.extend(self.pattern_part(child));
         }
-        if taken.is_empty() {
-            named.into_iter().chain(rest).collect()
+        let keep_named = taken.is_empty()
+            || (place.is_some() && named.as_ref().is_some_and(|node| node.name() != "Self"));
+        if keep_named {
+            named.into_iter().chain(taken).chain(rest).collect()
         } else {
             taken.into_iter().chain(rest).collect()
         }

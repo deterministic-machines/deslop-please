@@ -23,6 +23,15 @@ pub(in crate::analysis) struct Types {
     /// Other types whose values are plain data: a borrow of a scalar or of
     /// one of these reads a value, no matter how the owning type keeps it.
     pub plain: &'static [&'static str],
+    /// Type names denoting boolean or optional state flags.
+    pub state_types: &'static [&'static str],
+    /// Literal names representing explicit state transitions (`true`, `false`,
+    /// `None`, `null`, `undefined`, `nil`).
+    pub state_lits: &'static [&'static str],
+    /// Constructor calls wrapping a present optional value (`Some`).
+    pub state_constructors: &'static [&'static str],
+    /// Keyed associative map container names (`HashMap`, `BTreeMap`, `Map`, `dict`).
+    pub maps: &'static [&'static str],
 }
 
 impl Types {
@@ -35,6 +44,10 @@ impl Types {
         lender_endings: &[],
         plain: &[],
         scalars: &[],
+        state_types: &[],
+        state_lits: &[],
+        state_constructors: &[],
+        maps: &[],
     };
 
     /// Whether a type of this name lends what it was made from, and if so
@@ -188,4 +201,47 @@ pub(in crate::analysis) fn is_scalar(ty: &Shape, types: &Types) -> bool {
             .path
             .last()
             .is_some_and(|name| types.scalars.contains(&name.as_str()))
+}
+
+/// Canonical structural key for `ty`, preserving resolved symbols and type
+/// forms (`&T`, `&mut T`, `[T; N]`, `[T]`, `(A, B)`, `Option<T>`, unions,
+/// maps, channels) while ignoring lifetimes.
+pub(in crate::analysis) fn type_key(ty: &Type) -> Option<String> {
+    let args: Vec<String> = ty
+        .args
+        .iter()
+        .filter(|arg| arg.form != Some(Form::Lifetime))
+        .filter_map(type_key)
+        .collect();
+    match ty.form {
+        Some(Form::Lifetime) => return None,
+        Some(Form::Reference) if args.len() == 1 => return Some(format!("&{}", args[0])),
+        Some(Form::MutableReference) if args.len() == 1 => {
+            return Some(format!("&mut {}", args[0]));
+        }
+        Some(Form::Pointer) if args.len() == 1 => return Some(format!("*{}", args[0])),
+        Some(Form::Slice) if args.len() == 1 => return Some(format!("[{}]", args[0])),
+        Some(Form::Array) if args.len() >= 2 => {
+            return Some(format!("[{}; {}]", args[0], args[1..].join(",")));
+        }
+        Some(Form::Array) if args.len() == 1 => return Some(format!("[{}]", args[0])),
+        Some(Form::Tuple) => return Some(format!("({})", args.join(", "))),
+        Some(Form::Optional) if args.len() == 1 => return Some(format!("Option<{}>", args[0])),
+        Some(Form::Union) if !args.is_empty() => return Some(args.join(" | ")),
+        Some(Form::Intersection) if !args.is_empty() => return Some(args.join(" & ")),
+        Some(Form::Map) if args.len() >= 2 => {
+            return Some(format!("Map<{}, {}>", args[0], args[1]));
+        }
+        Some(Form::Channel) if args.len() == 1 => return Some(format!("chan<{}>", args[0])),
+        _ => {}
+    }
+    let name = ty.symbol.as_deref().unwrap_or(ty.name.as_str());
+    if name.is_empty() {
+        return None;
+    }
+    if args.is_empty() {
+        Some(name.to_owned())
+    } else {
+        Some(format!("{name}<{}>", args.join(", ")))
+    }
 }

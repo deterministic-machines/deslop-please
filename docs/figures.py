@@ -254,3 +254,104 @@ a.edge(drains, spawn, 'thin')
 a.edge(drains, join, 'good')
 a.note(375, 35, 'drains waits until the work is done', 'end')
 write('time-in-test', 'time-in-test: before, the test drains starts its work and sleeps 100 ms, hoping the work is done; after, it joins the thread the work runs on and waits exactly as long as the work takes', b, a)
+
+# distributive-sum: every variant repeats the same fields -> move shared fields to an outer struct
+b = Panel(0)
+b.box(22, 54, 354, 242, 'enum DragEvent')
+for y, name, extra in [
+    (82, 'Started', 'anchor: f32'),
+    (154, 'Committed', 'after: f32'),
+    (226, 'Cancelled', None),
+]:
+    b.box(36, y, 326, 64, name)
+    b.node(91, y + 42, 'node: u32', 'badbox', w=86, h=24)
+    b.node(193, y + 42, 'before: f32', 'badbox', w=102, h=24)
+    if extra:
+        b.node(303, y + 42, extra, 'mod', w=102, h=24)
+b.note(375, 35, 'node and before repeat in 3 variants', 'end')
+a = Panel(400)
+a.box(22, 54, 354, 242, 'struct DragEvent')
+a.node(126, 98, 'node: u32', 'goodbox', w=96, h=26)
+a.node(256, 98, 'before: f32', 'goodbox', w=112, h=26)
+a.box(38, 128, 322, 156, 'kind: enum DragKind')
+for y, label in [(172, 'Started { anchor: f32 }'), (212, 'Committed { after: f32 }'), (252, 'Cancelled')]:
+    a.node(199, y, label, 'mod', w=244, h=28)
+a.note(375, 35, 'shared fields move once to the struct', 'end')
+write('distributive-sum', 'distributive-sum: before, DragEvent repeats node and before in Started, Committed and Cancelled; after, struct DragEvent holds node and before once over a smaller DragKind enum', b, a)
+
+# state-soup: Option and bool fields checked and updated in lockstep -> single state enum
+b = Panel(0)
+can = b.code(96, 94, 'can_act()', ['crisis.is_none()', '&& !dead'])
+cri = b.code(96, 172, 'enter_crisis()', ['crisis = Some(c)', 'dead = false'])
+die = b.code(96, 250, 'die()', ['crisis = None', 'dead = true'])
+b.box(200, 60, 178, 232, 'Vitality')
+crisis = b.node(289, 126, 'crisis: Option<u32>', 'badbox', w=158, h=28)
+dead = b.node(289, 206, 'dead: bool', 'badbox', w=158, h=28)
+b.note(289, 268, '4 states, 1 invalid', 'middle')
+for fn in (can, cri, die):
+    b.edge(fn, crisis, 'bad')
+    b.edge(fn, dead, 'bad')
+b.note(375, 35, '2 fields allow an invalid 4th state', 'end')
+a = Panel(400)
+can = a.code(92, 86, 'can_act()', ['matches!(state,', 'State::Alive)'])
+cri = a.code(92, 152, 'enter_crisis()', ['state =', 'State::Crisis(c)'])
+die = a.code(92, 222, 'die()', ['state =', 'State::Dead'])
+a.box(212, 60, 166, 86, 'Vitality')
+state = a.node(295, 110, 'state: State', 'goodbox', w=134, h=28)
+enum_box = a.box(212, 174, 166, 118, 'enum State')
+a.node(295, 210, 'Alive', 'mod', w=120, h=22)
+a.node(295, 239, 'Crisis(u32)', 'mod', w=120, h=22)
+a.node(295, 268, 'Dead', 'mod', w=120, h=22)
+for fn in (can, cri, die):
+    a.edge(fn, state, 'good')
+a.edge(state, enum_box, 'thin')
+a.note(375, 35, 'one enum holds only 3 valid states', 'end')
+write('state-soup', 'state-soup: before, Vitality checks and writes crisis and dead in lockstep, leaving an invalid fourth combination; after, a three-variant State enum represents only valid states', b, a)
+
+# split-product: parallel maps keyed by the same key -> one map of structs
+b = Panel(0)
+insert = b.code(86, 176, 'insert(key)', ['kinds[key] = k', 'slots[key] = s', 'flags[key] = f'])
+b.box(188, 62, 190, 228, 'SymTab')
+kinds = b.node(283, 122, 'kinds: Map<K, u32>', 'badbox', w=164, h=30)
+slots = b.node(283, 182, 'slots: Map<K, u32>', 'badbox', w=164, h=30)
+flags = b.node(283, 242, 'flags: Map<K, bool>', 'badbox', w=164, h=30)
+for m in (kinds, slots, flags):
+    b.edge(insert, m, 'bad')
+b.note(375, 35, '3 maps indexed by the same key', 'end')
+a = Panel(400)
+insert = a.code(82, 126, 'insert(key)', ['entries[key]', '= Entry(..)'])
+a.box(174, 62, 204, 108, 'SymTab')
+entries = a.node(276, 126, 'entries: Map<K, Entry>', 'goodbox', w=186, h=30)
+entry = a.box(174, 194, 204, 96, 'Entry')
+for x, f in [(216, 'kind'), (276, 'slot'), (336, 'flag')]:
+    a.node(x, 250, f, 'mod', w=52, h=24)
+a.edge(insert, entries, 'good')
+a.edge(entries, entry, 'thin')
+a.note(375, 35, '1 map holds all 3 fields per key', 'end')
+write('split-product', 'split-product: before, SymTab keeps kinds, slots and flags in three parallel maps indexed by the same key; after, one entries map stores an Entry struct per key', b, a)
+
+# exploded-call: caller unpacks 4+ fields of one local -> pass the value whole
+b = Panel(0)
+b.box(18, 60, 134, 232, 'Pending')
+fields = [
+    b.node(85, 114, 'id: u32', 'badbox', w=110, h=26),
+    b.node(85, 158, 'addr: String', 'badbox', w=110, h=26),
+    b.node(85, 202, 'token: String', 'badbox', w=110, h=26),
+    b.node(85, 246, 'timeout: u64', 'badbox', w=110, h=26),
+]
+conn = b.code(282, 118, 'connect(p)', ['begin(p.id, p.addr,', 'p.token, p.timeout)'])
+begin = b.code(282, 234, 'begin(..)', ['(id, addr,', 'token, timeout)'], 'badbox')
+for f_node, via in zip(fields, [None, (172, 154), (176, 198), (186, 244)]):
+    b.edge(conn, f_node, 'bad', via=via)
+b.edge(conn, begin, 'bad')
+b.note(375, 35, '4 fields of p unpacked at call', 'end')
+a = Panel(400)
+pending = a.box(18, 60, 134, 232, 'Pending', 'goodbox')
+for y, label in [(114, 'id: u32'), (158, 'addr: String'), (202, 'token: String'), (246, 'timeout: u64')]:
+    a.node(85, y, label, 'mod', w=110, h=26)
+conn = a.code(282, 118, 'connect(p)', ['begin(p)'])
+begin = a.code(282, 234, 'begin(p)', ['(p: &Pending)'], 'goodbox')
+a.edge(conn, begin, 'good')
+a.edge(begin, pending, 'good')
+a.note(375, 35, 'pass &Pending whole', 'end')
+write('exploded-call', 'exploded-call: before, connect unpacks id, addr, token and timeout from Pending to call begin; after, begin accepts Pending directly', b, a)

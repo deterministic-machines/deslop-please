@@ -31,12 +31,16 @@ const MUTATING: [&str; 22] = [
 
 pub(super) const METHODS: Methods = Methods {
     mutates: &MUTATING,
+    map_keys: &["get", "pop", "setdefault"],
     ..Methods::EMPTY
 };
 
 pub(super) const TYPES: Types = Types {
     plain: &PLAIN,
     scalars: &SCALARS,
+    state_types: &["Optional", "bool", "NoneType"],
+    state_lits: &["True", "False", "None"],
+    maps: &["dict", "defaultdict", "OrderedDict"],
     ..Types::EMPTY
 };
 

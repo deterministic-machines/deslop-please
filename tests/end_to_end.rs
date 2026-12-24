@@ -206,7 +206,7 @@ fn sarif_output_reports_diagnostics() {
     assert_eq!(run_obj["tool"]["driver"]["name"], TOOL);
     assert_eq!(
         run_obj["tool"]["driver"]["rules"].as_array().unwrap().len(),
-        7
+        11
     );
     assert_eq!(run_obj["results"], serde_json::json!([]));
 
@@ -1643,6 +1643,43 @@ test('an independent timer', () => { setInterval(() => {}, 40); });
 }
 
 #[test]
+fn a_typescript_clock_monkey_patch_is_not_a_clock_call() {
+    let workspace = workspace("typescript", None, "clock-monkey-patch");
+    write(
+        &workspace,
+        "src/mock-clock.test.ts",
+        r#"function withSpoofedClock(fn: () => number): number {
+    const originalNow = Date.now;
+    Date.now = () => Number.NaN;
+    try {
+        return fn();
+    } finally {
+        Date.now = originalNow;
+    }
+}
+export function runMocked(): number {
+    return withSpoofedClock(() => 42);
+}
+"#,
+    );
+    write(
+        &workspace,
+        "src/live-clock.test.ts",
+        "export function readLive(): number { return Date.now(); }\n",
+    );
+    let run = run(&workspace, &["--json"]);
+    let report: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    let clocks: Vec<_> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|diagnostic| diagnostic["lint"] == "time-in-test")
+        .map(|diagnostic| diagnostic["file"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(clocks, vec!["src/live-clock.test.ts"]);
+}
+
+#[test]
 fn outside_a_workspace_or_with_a_missing_language_reports_error() {
     let empty = std::env::temp_dir().join(format!("{TOOL}-not-a-workspace-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
@@ -1673,6 +1710,41 @@ fn outside_a_workspace_or_with_a_missing_language_reports_error() {
         "{}",
         unknown.stderr
     );
+}
+
+#[test]
+fn explicit_lang_discovers_standalone_typescript_and_python_respecting_gitignore() {
+    let dir = std::env::temp_dir().join(format!("{TOOL}-standalone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write(&dir, ".gitignore", "ignored/\n");
+    write(
+        &dir,
+        "scripts/helper.py",
+        "def ok() -> int:\n    return 1\n",
+    );
+    write(&dir, "web/app.ts", "export const ok = 1;\n");
+    write(&dir, "ignored/skip.ts", "export const skip = 2;\n");
+
+    let py = run(&dir, &["--lang", "py"]);
+    assert_eq!(py.code, Some(0), "{}", py.stderr);
+    assert!(py.stderr.is_empty(), "{}", py.stderr);
+
+    let ts = run(&dir, &["--lang", "ts"]);
+    assert_eq!(ts.code, Some(0), "{}", ts.stderr);
+    assert!(ts.stderr.is_empty(), "{}", ts.stderr);
+
+    // Only gitignored or fixture files must not activate standalone discovery.
+    let ignored_only =
+        std::env::temp_dir().join(format!("{TOOL}-standalone-ignored-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ignored_only);
+    write(&ignored_only, ".gitignore", "ignored/\n");
+    write(&ignored_only, "ignored/skip.ts", "export const x = 1;\n");
+    write(&ignored_only, "fixtures/sample.ts", "export const y = 2;\n");
+    let skipped = run(&ignored_only, &["--lang", "ts"]);
+    assert_eq!(skipped.code, Some(2));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ignored_only);
 }
 
 #[test]

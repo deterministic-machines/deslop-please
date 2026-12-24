@@ -40,7 +40,8 @@ pub(super) fn methods(language: Option<Language>) -> &'static super::access::Met
         Some(Language::TypeScript) => &typescript::METHODS,
         Some(Language::Swift) => &swift::METHODS,
         Some(Language::Java | Language::Kotlin) => &jvm::METHODS,
-        Some(Language::Cpp) | None => &super::access::Methods::EMPTY,
+        Some(Language::Cpp) => &cpp::METHODS,
+        None => &super::access::Methods::EMPTY,
     }
 }
 
@@ -61,7 +62,7 @@ pub(super) fn types(language: Option<Language>) -> &'static Types {
 pub(super) use body::{Body, body};
 pub(super) use receiver::{Receiver, receiver};
 pub(super) use types::{
-    OPTIONAL, Shape, Types, is_plain_data, is_reference_field, is_scalar, shape,
+    OPTIONAL, Shape, Types, is_plain_data, is_reference_field, is_scalar, shape, type_key,
 };
 
 /// Whether a name is used on its own.

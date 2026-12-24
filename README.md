@@ -53,6 +53,9 @@ Pass `--lang` to check one language (`rust`, `typescript`/`ts`/`js`, `go`, `pyth
 deslop-please --lang ts
 ```
 
+Passing `--lang ts` or `--lang py` also scans standalone TypeScript, JavaScript,
+or Python trees that lack a root manifest.
+
 For C++, run `deslop-please --lang cpp` from the source root or inside a
 CMake project. A nested CMake directory with its own `project(...)` starts
 a separate scan. Directories form the module tree. The frontend reads `.cc`,
@@ -108,6 +111,10 @@ deslop-please --from-ir workspace.ir.jsonl
 -  Errors flagged by `deslop-please` must be fixed from first principles, don't do mechanical moves to hide them.
     - `module-cycle` & `tangle`: what is the indented layer of abstraction? Which module should be at which layer?
     - `field-leak` & `shallow-module`: Why we have these fields/functions at all? What are the patterns of use? Can they be hidden behind a narrow interface? Don't fix each leak one at a time, fix them holistically.
+    - `distributive-sum`: if every variant carries the same fields, lift those fields onto an outer struct.
+    - `state-soup`: when `Option` and `bool` fields are checked and updated in lockstep, replace them with one state enum so invalid combinations cannot be built.
+    - `split-product`: split a type whose fields break into unrelated halves, and merge parallel maps or arrays that share a key into one map of structs.
+    - `exploded-call`: pass a value whole when callers unpack four or more of its fields as separate arguments.
     - `time-in-test`: what is the test waiting for? Wait for that itself, or pass the clock in and let the test set it.
     - Draw a diagram to help user understand the before and proposed after structure.
 ```
@@ -141,6 +148,30 @@ Deep modules hide the details from you and your agents, so you only need to care
 A test that sleeps or reads the clock is guessing at a timing the interface doesn't tell it.
 
 ![time-in-test: before, the test drains starts its work and sleeps 100 ms, hoping the work is done; after, it joins the thread the work runs on and waits exactly as long as the work takes](docs/time-in-test.svg)
+
+### distributive-sum
+
+When every variant of an enum repeats the same fields, every caller has to unpack that same header in every match arm.
+
+![distributive-sum: before, DragEvent repeats node and before in Started, Committed and Cancelled; after, struct DragEvent holds node and before once over a smaller DragKind enum](docs/distributive-sum.svg)
+
+### state-soup
+
+Paired `Option` and `bool` fields that are checked and updated in lockstep leave room for combinations that should never happen.
+
+![state-soup: before, Vitality checks and writes crisis and dead in lockstep, leaving an invalid fourth combination; after, a three-variant State enum represents only valid states](docs/state-soup.svg)
+
+### split-product
+
+Parallel maps indexed by the same keys split one record across separate tables, and a large type whose methods fall into unrelated groups welds two types into one.
+
+![split-product: before, SymTab keeps kinds, slots and flags in three parallel maps indexed by the same key; after, one entries map stores an Entry struct per key](docs/split-product.svg)
+
+### exploded-call
+
+Unpacking four or more fields of a local value just to pass them as separate arguments pushes the struct's layout across the call boundary.
+
+![exploded-call: before, connect unpacks id, addr, token and timeout from Pending to call begin; after, begin accepts &Pending directly](docs/exploded-call.svg)
 
 ## License
 
