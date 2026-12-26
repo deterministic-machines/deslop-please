@@ -253,10 +253,14 @@ fn a_leaked_field_leaks_however_it_is_reached_and_not_once_the_type_does_the_wor
         "field-leak runqueue::queue::ring::RunQueue::head",
         "field-leak runqueue::queue::ring::RunQueue::items",
     ];
+    // `reexported_paths` reaches the type through `pub use self::queue as q`
+    // and `pub use self::queue::RunQueue as Ready`, so an import that goes
+    // through a re-export still gives the receiver its type.
     for variant in [
         "getters",
         "let_getters",
         "pasted",
+        "reexported_paths",
         "tuple_getter",
         "trait_getters",
     ] {
