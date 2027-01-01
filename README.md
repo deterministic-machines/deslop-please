@@ -110,6 +110,7 @@ deslop-please --from-ir workspace.ir.jsonl
     - `field-leak` & `shallow-module`: Why we have these fields/functions at all? What are the patterns of use? Can they be hidden behind a narrow interface? Don't fix each leak one at a time, fix them holistically.
     - `time-in-test`: what is the test waiting for? Wait for that itself, or pass the clock in and let the test set it.
     - `repeated-work`: who works it out first, and how can its interface hand over the result? A check can give the parsed value, and a helper can take it.
+    - `repeated-logic`: what does it mean, and which module should know that? Name it there for what it means, not for its steps. When it has a name already, call that.
     - Draw a diagram to help user understand the before and proposed after structure.
 ```
 
@@ -164,6 +165,31 @@ Parse once, and let `is_short` take the words. An error means that:
 - the work grows with its input and depends on nothing else, such as a file, a clock, a lock or another crate.
 
 Where the code does not settle one of these, it stays quiet. It reads only Rust, where `mut` tells what may change.
+
+### repeated-logic
+
+When several functions write out the same calculation, test or run of steps, no interface says what it means. A reader has to compare them to learn that they are the same, and a change to one leaves the others behind. Here `protect` and `overlaps` work out where a page starts, and `page_of` is a name for that already:
+
+```
+error[repeated-logic]: `app::page_of` is `at - at % PAGE`, which is written out in 2 places more
+  --> src/lib.rs:24:1
+  = note: src/lib.rs:9:1: `app::page_of`
+  = note: src/lib.rs:18:1: `app::protect`
+  = note: src/lib.rs:24:1: `app::overlaps`
+    at - at % PAGE
+      ┣━▶  9  page_of
+      ┣━▶ 18  protect
+      ┗━▶ 24  overlaps
+```
+
+Call the function that says it, or give it a name where its meaning belongs. An error means that:
+
+- the code is the same whatever its locals are called, and however it borrows, groups or turns it: `a < b` and `b > a` are one, and so are `page.start` and a local that holds it. `parse::<u8>()` and `parse::<u64>()` are two;
+- it says something of your program, not only of the language or its library: `items.iter().map(..).collect()` is no finding;
+- a function could say it: it needs few inputs, gives one value, and does not hold a lock, leave a loop or return for the code around it;
+- with a name there is less to read, counting the call and what it is given. One short expression has to be in three places for that, unless a function says it already.
+
+Tests, examples and benchmarks may repeat themselves. It reads every language.
 
 ## License
 

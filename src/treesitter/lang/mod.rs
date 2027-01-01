@@ -3,6 +3,7 @@
 pub mod cpp;
 pub mod go;
 pub(crate) mod jvm;
+mod members;
 pub mod python;
 pub mod rust;
 pub mod swift;
@@ -11,7 +12,7 @@ pub mod typescript;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use tree_sitter::Node;
+use ignore::WalkBuilder;
 
 use crate::Error;
 use crate::configuration::Configuration;
@@ -186,81 +187,26 @@ pub(crate) fn relative_path(base: &std::path::Path, path: &std::path::Path) -> S
     parts.join("/")
 }
 
-/// Whether `/`-separated `relative` matches any glob pattern (`*`, `?`, `**`).
-pub(crate) fn matches_any_glob(relative: &str, patterns: &[String]) -> bool {
-    let parts: Vec<&str> = relative.split('/').filter(|p| !p.is_empty()).collect();
-    patterns.iter().any(|pattern| {
-        let pat: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty()).collect();
-        path_glob_match(&pat, &parts)
-    })
+/// A walk of `directory` that leaves out what version control ignores and
+/// takes the paths in their order.
+pub(crate) fn walker(directory: &std::path::Path) -> WalkBuilder {
+    let mut walk = WalkBuilder::new(directory);
+    walk.standard_filters(true);
+    walk.follow_links(false);
+    walk.sort_by_file_path(|a, b| a.cmp(b));
+    walk
 }
 
-/// Whether `/`-separated `relative` is excluded by any pattern or directory prefix.
-pub(crate) fn matches_any_exclude(relative: &str, excludes: &[String]) -> bool {
-    matches_any_glob(relative, excludes)
-        || excludes.iter().any(|pattern| {
-            !pattern.contains(['*', '?'])
-                && relative
-                    .strip_prefix(pattern.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        })
+/// A file's name without what is after its last dot.
+pub(crate) fn file_stem(file_name: &str) -> &str {
+    let parts = file_name.rsplit_once('.');
+    parts.map_or(file_name, |(stem, _)| stem)
 }
 
-fn path_glob_match(pattern: &[&str], path: &[&str]) -> bool {
-    match (pattern.first(), path.first()) {
-        (None, None) => true,
-        (Some(&"**"), _) => {
-            path_glob_match(&pattern[1..], path)
-                || (!path.is_empty() && path_glob_match(pattern, &path[1..]))
-        }
-        (Some(p), Some(s)) => wildcard_match(p, s) && path_glob_match(&pattern[1..], &path[1..]),
-        _ => false,
-    }
-}
-
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
-    let (mut at, mut in_text) = (0usize, 0usize);
-    let (mut star, mut mark) = (None, 0usize);
-    while in_text < text.len() {
-        match pattern.get(at) {
-            Some('*') => {
-                star = Some(at);
-                mark = in_text;
-                at += 1;
-            }
-            Some('?') => {
-                at += 1;
-                in_text += 1;
-            }
-            Some(ch) if *ch == text[in_text] => {
-                at += 1;
-                in_text += 1;
-            }
-            _ => match star {
-                Some(star) => {
-                    at = star + 1;
-                    mark += 1;
-                    in_text = mark;
-                }
-                None => return false,
-            },
-        }
-    }
-    pattern[at..].iter().all(|ch| *ch == '*')
-}
-
-/// The named children of `node`, each found when it is asked for.
-fn named_children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    let mut cursor = node.walk();
-    let mut more = cursor.goto_first_child();
-    std::iter::from_fn(move || {
-        let child = more.then(|| cursor.node())?;
-        more = cursor.goto_next_sibling();
-        Some(child)
-    })
-    .filter(Node::is_named)
+/// Whether `name`, a module's or a directory's, is what most languages call
+/// the one that holds tests.
+pub(crate) fn names_tests(name: &str) -> bool {
+    matches!(name, "test" | "tests")
 }
 
 #[cfg(test)]

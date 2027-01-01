@@ -10,13 +10,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use toml::Value;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use crate::Error;
 use crate::configuration::Configuration;
 use crate::tree::NodeId;
 use crate::tree::NodeKind;
-use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout};
+use crate::treesitter::lang::members::{has_wildcard, leaves_out, wildcard_match};
+use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout, names_tests};
+use crate::treesitter::syntax;
 
 use super::cfg::{self, CfgContext};
 use super::features;
@@ -58,7 +60,7 @@ pub(crate) fn discover(
             })
             .unwrap_or_default();
         for pattern in members {
-            if matches_any(&pattern, &excludes) {
+            if leaves_out(&pattern, &excludes) {
                 continue;
             }
             for directory in member_directories(root, &pattern, &excludes)? {
@@ -99,7 +101,7 @@ pub(crate) fn discover(
                     continue;
                 };
                 if relative.as_os_str().is_empty()
-                    || matches_any(&slash_path(relative), &excludes)
+                    || leaves_out(&slash_path(relative), &excludes)
                     || !normal.join("Cargo.toml").is_file()
                     || !queued.insert(normal.clone())
                 {
@@ -306,7 +308,7 @@ fn member_directories(
     if !has_wildcard(pattern) {
         let directory = root.join(pattern);
         let relative = slash_path(Path::new(pattern));
-        if matches_any(&relative, excludes) || !directory.join("Cargo.toml").is_file() {
+        if leaves_out(&relative, excludes) || !directory.join("Cargo.toml").is_file() {
             return Ok(Vec::new());
         }
         return Ok(vec![directory]);
@@ -314,7 +316,7 @@ fn member_directories(
     let mut directories = Vec::new();
     expand_glob(root, pattern, &mut directories);
     directories.retain(|directory| {
-        category_matches(root, directory).is_some_and(|relative| !matches_any(&relative, excludes))
+        category_matches(root, directory).is_some_and(|relative| !leaves_out(&relative, excludes))
     });
     Ok(directories)
 }
@@ -362,16 +364,7 @@ fn expand_glob(root: &Path, pattern: &str, out: &mut Vec<PathBuf>) {
 
 fn collect_directories(base: &Path, out: &mut Vec<PathBuf>) {
     out.push(base.to_path_buf());
-    let Ok(entries) = std::fs::read_dir(base) else {
-        return;
-    };
-    let mut children: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| entry.path())
-        .collect();
-    children.sort();
-    for child in children {
+    for child in directories_in(base) {
         let hidden = child
             .file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with('.'));
@@ -383,83 +376,25 @@ fn collect_directories(base: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn matching_directories(base: &Path, pattern: &str) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(base) else {
-        return Vec::new();
-    };
-    let mut matches: Vec<PathBuf> = entries
+    let mut directories = directories_in(base);
+    directories.retain(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| wildcard_match(pattern, name))
+    });
+    directories
+}
+
+/// The directories in `base`, in order.
+fn directories_in(base: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(base).into_iter().flatten();
+    let mut directories: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| wildcard_match(pattern, name))
-        })
         .collect();
-    matches.sort();
-    matches
-}
-
-fn has_wildcard(pattern: &str) -> bool {
-    pattern.contains(['*', '?'])
-}
-
-/// `*` and `?` matching, where neither crosses a path separator.
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
-    let (mut at, mut in_text) = (0usize, 0usize);
-    let (mut star, mut mark) = (None, 0usize);
-    while in_text < text.len() {
-        match pattern.get(at) {
-            Some('*') => {
-                star = Some(at);
-                mark = in_text;
-                at += 1;
-            }
-            Some('?') => {
-                at += 1;
-                in_text += 1;
-            }
-            Some(ch) if *ch == text[in_text] => {
-                at += 1;
-                in_text += 1;
-            }
-            _ => match star {
-                Some(star) => {
-                    at = star + 1;
-                    mark += 1;
-                    in_text = mark;
-                }
-                None => return false,
-            },
-        }
-    }
-    pattern[at..].iter().all(|ch| *ch == '*')
-}
-
-fn matches_any(relative: &str, patterns: &[String]) -> bool {
-    let parts: Vec<&str> = relative.split('/').filter(|p| !p.is_empty()).collect();
-    patterns.iter().any(|pattern| {
-        let pat: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty()).collect();
-        path_glob_match(&pat, &parts)
-            || (!has_wildcard(pattern)
-                && relative
-                    .strip_prefix(pattern.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
-    })
-}
-
-fn path_glob_match(pattern: &[&str], path: &[&str]) -> bool {
-    match (pattern.first(), path.first()) {
-        (None, None) => true,
-        (Some(&"**"), _) => {
-            path_glob_match(&pattern[1..], path)
-                || (!path.is_empty() && path_glob_match(pattern, &path[1..]))
-        }
-        (Some(p), Some(s)) => wildcard_match(p, s) && path_glob_match(&pattern[1..], &path[1..]),
-        _ => false,
-    }
+    directories.sort();
+    directories
 }
 
 fn slash_path(path: &Path) -> String {
@@ -500,7 +435,6 @@ fn package_modules(
         context,
         flags: HashMap::new(),
         seen: HashSet::new(),
-        parser: parser(),
     };
     for target in &spec.roots {
         let walked = walker.layout.files.len();
@@ -518,14 +452,6 @@ fn package_modules(
     walker.finish();
 }
 
-fn parser() -> Parser {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .expect("tree-sitter-rust is a linked language");
-    parser
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 struct BuildFlags {
     normal: bool,
@@ -539,7 +465,6 @@ struct Walker<'a> {
     context: CfgContext,
     flags: HashMap<NodeId, BuildFlags>,
     seen: HashSet<PathBuf>,
-    parser: Parser,
 }
 
 impl Walker<'_> {
@@ -573,9 +498,7 @@ impl Walker<'_> {
         let Ok(source) = std::fs::read_to_string(&path) else {
             return;
         };
-        let Some(tree) = self.parser.parse(&source, None) else {
-            return;
-        };
+        let tree = syntax::parse(tree_sitter_rust::LANGUAGE, &source);
         let inner_attrs = cfg::inner_attributes_of(tree.root_node(), source.as_bytes());
         let inner_cfg = cfg::of_attrs(&inner_attrs, &self.context);
         if !inner_cfg.built() {
@@ -717,7 +640,7 @@ fn module_directory(file: &Path, is_root: bool) -> PathBuf {
 
 /// Names that mark test code even without `#[cfg(test)]`.
 pub(crate) fn is_test_module(name: &str) -> bool {
-    name == "tests" || name == "test" || name.ends_with("_tests") || name.starts_with("test_")
+    names_tests(name) || name.ends_with("_tests") || name.starts_with("test_")
 }
 
 #[cfg(test)]
@@ -1068,19 +991,6 @@ fn a_manifest_with_no_package_and_no_workspace_is_an_error() {
         "{error}"
     );
     std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn wildcard_matching_is_path_free() {
-    assert!(!wildcard_match("crates/*", "crates"));
-    assert!(wildcard_match("*", "crates"));
-    assert!(!wildcard_match("crates?", "crates"));
-    assert!(wildcard_match("crate?", "crates"));
-    assert!(wildcard_match("c*", "crates"));
-    assert!(!wildcard_match("d*", "crates"));
-    assert!(wildcard_match("a*b*c", "axbyc"));
-    assert!(wildcard_match("a*b*c", "abc"));
-    assert!(!wildcard_match("a*b*c", "abd"));
 }
 
 #[test]

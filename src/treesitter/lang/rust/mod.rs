@@ -10,6 +10,8 @@ mod features;
 mod imports;
 mod lower;
 
+pub(crate) use discovery::is_test_module;
+
 use std::path::Path;
 
 use crate::Error;

@@ -19,7 +19,6 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 
 use tree_sitter::Node;
@@ -29,24 +28,13 @@ use crate::ir::{self, DefKind, Kind};
 use crate::language::Language;
 use crate::treesitter::lang::DiscoveredFile;
 use crate::treesitter::line_count;
-use crate::treesitter::lowered::{Decl, Import, ImportKind, InlineModule, Lowered, Scope, ask};
+use crate::treesitter::lowered::{
+    Decl, Import, ImportKind, InlineModule, Lowered, Scope, ask, unasked,
+};
+use crate::treesitter::syntax::{self, line_of, named_children};
 
 use super::cfg::{self, CfgContext};
 use super::discovery::is_test_module;
-
-thread_local! {
-    static PARSER: RefCell<tree_sitter::Parser> = RefCell::new({
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_rust::LANGUAGE.into())
-            .expect("tree-sitter-rust is a linked language");
-        parser
-    });
-}
-
-fn parse(source: &str) -> Option<tree_sitter::Tree> {
-    PARSER.with(|parser| parser.borrow_mut().parse(source, None))
-}
 
 /// `file`, whose text is `source`, lowered.
 pub(crate) fn lower(file: &DiscoveredFile, source: &str, configuration: &Configuration) -> Lowered {
@@ -58,9 +46,7 @@ pub(crate) fn lower(file: &DiscoveredFile, source: &str, configuration: &Configu
         file.is_test,
         line_count(source),
     );
-    let Some(tree) = parse(source) else {
-        return lowered;
-    };
+    let tree = syntax::parse(tree_sitter_rust::LANGUAGE, source);
     let mut lowerer = Lowerer {
         source,
         context: CfgContext::new(configuration, features),
@@ -125,9 +111,7 @@ impl Lowerer<'_> {
     }
 
     fn line(&self, node: Node<'_>) -> u32 {
-        (node.start_position().row as u32)
-            .saturating_add(1)
-            .saturating_add(self.line_offset)
+        line_of(node).saturating_add(self.line_offset)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -150,16 +134,13 @@ impl Lowerer<'_> {
     /// The named children of `node` that are code: comments and attributes
     /// left out, and so is what `#[cfg(..)]` leaves out of the build.
     fn children<'t>(&self, node: Node<'t>) -> Vec<Node<'t>> {
-        let mut cursor = node.walk();
-        node.named_children(&mut cursor)
-            .filter(|child| {
-                !matches!(
-                    child.kind(),
-                    "line_comment" | "block_comment" | "attribute_item"
-                )
-            })
-            .filter(|child| self.in_macro || self.built(*child))
+        named_children(node)
+            .filter(|child| self.is_code(*child))
             .collect()
+    }
+
+    fn is_code(&self, node: Node<'_>) -> bool {
+        !is_aside(node) && (self.in_macro || self.built(node))
     }
 
     fn file(&mut self, root: Node<'_>) {
@@ -174,7 +155,7 @@ impl Lowerer<'_> {
         let mut body = Vec::new();
         self.items(root, None, &mut body);
         if !body.is_empty() {
-            let block = ir::Node::new(Kind::Block, 1).with(body);
+            let block = ir::Node::block(1, body);
             self.out.bodies.push((Scope::File, block));
         }
     }
@@ -237,7 +218,7 @@ impl Lowerer<'_> {
         self.items(list, None, &mut body);
         self.at = saved;
         if !body.is_empty() {
-            let block = ir::Node::new(Kind::Block, self.line(list)).with(body);
+            let block = ir::Node::block(self.line(list), body);
             self.out.bodies.push((Scope::Inline(index), block));
         }
     }
@@ -295,18 +276,15 @@ impl Lowerer<'_> {
         match node.kind() {
             "function_item" | "function_signature_item" => {
                 let params = self.params(node);
-                let ty = node
-                    .child_by_field_name("return_type")
-                    .map(|ty| self.ty(ty));
+                let ty = self.ty_at(node, "return_type");
                 let taken = self.parameter_patterns(node);
-                let mut body = node.child_by_field_name("body").map(|body| self.expr(body));
+                let mut body = self.expr_at(node, "body");
                 if let Some(inner) = body.take() {
                     body = Some(if taken.is_empty() {
                         inner
                     } else {
                         let line = inner.line;
-                        ir::Node::new(ir::Kind::Block, line)
-                            .with(taken.into_iter().chain([inner]).collect())
+                        ir::Node::block(line, taken.into_iter().chain([inner]).collect())
                     });
                 }
                 let decl = &mut self.out.decls[index];
@@ -333,15 +311,13 @@ impl Lowerer<'_> {
                 if let Some(body) = node.child_by_field_name("body") {
                     self.fields(body, index);
                 }
-                let value = node
-                    .child_by_field_name("value")
-                    .map(|value| self.expr(value));
+                let value = self.expr_at(node, "value");
                 self.out.decls[index].def.body = value;
             }
             "trait_item" => self.declarations(node, index),
             "impl_item" => {
-                let ty = node.child_by_field_name("type").map(|ty| self.ty(ty));
-                let implements = node.child_by_field_name("trait").map(|ty| self.ty(ty));
+                let ty = self.ty_at(node, "type");
+                let implements = self.ty_at(node, "trait");
                 let decl = &mut self.out.decls[index];
                 decl.trait_impl = implements.is_some();
                 decl.def.ty = ty;
@@ -350,10 +326,8 @@ impl Lowerer<'_> {
             }
             "type_item" | "associated_type" | "const_item" | "static_item"
             | "field_declaration" => {
-                let ty = node.child_by_field_name("type").map(|ty| self.ty(ty));
-                let value = node
-                    .child_by_field_name("value")
-                    .map(|value| self.expr(value));
+                let ty = self.ty_at(node, "type");
+                let value = self.expr_at(node, "value");
                 let decl = &mut self.out.decls[index];
                 decl.def.ty = ty;
                 decl.def.body = value;
@@ -386,7 +360,7 @@ impl Lowerer<'_> {
         let mut body = Vec::new();
         self.items(list, Some(index), &mut body);
         if !body.is_empty() {
-            let block = ir::Node::new(Kind::Block, self.line(list)).with(body);
+            let block = ir::Node::block(self.line(list), body);
             self.out.decls[index].def.body = Some(block);
         }
     }
@@ -470,7 +444,7 @@ impl Lowerer<'_> {
                         .child_by_field_name("pattern")
                         .map(|pattern| self.pattern_name(pattern))
                         .unwrap_or_default();
-                    let ty = child.child_by_field_name("type").map(|ty| self.ty(ty));
+                    let ty = self.ty_at(child, "type");
                     params.push(ir::Param {
                         receiver: name == "self",
                         passing: (name == "self").then(|| self_passing(ty.as_ref())),
@@ -696,17 +670,25 @@ impl Lowerer<'_> {
 }
 
 /// Whether `node` is written with a visibility: `pub`, `pub(crate)`.
+/// Whether `node` is a comment or an attribute, which are beside the code.
+fn is_aside(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "line_comment" | "block_comment" | "attribute_item"
+    )
+}
+
+/// Whether an identifier in a pattern is a constant or a variant in scope,
+/// like `None`, and no binding. Only what that names can say for sure, but
+/// rustc warns of a binding with a capital.
+fn names_path(identifier: &str) -> bool {
+    identifier.starts_with(char::is_uppercase)
+}
+
 fn has_visibility(node: Node<'_>) -> bool {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .any(|child| child.kind() == "visibility_modifier")
-}
-
-/// `ty` asking for no symbol anywhere in it.
-fn unasked(mut ty: ir::Type) -> ir::Type {
-    ty.symbol = None;
-    ty.args = ty.args.into_iter().map(unasked).collect();
-    ty
 }
 
 fn self_passing(ty: Option<&ir::Type>) -> ir::Passing {

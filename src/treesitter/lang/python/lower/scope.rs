@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use super::children;
+use crate::treesitter::syntax::children;
 
 /// The kinds that make a scope of their own.
 const SCOPES: [&str; 6] = [

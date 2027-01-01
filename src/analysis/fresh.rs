@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use super::items::Index;
 use super::{ItemId, ItemKind, Language, NodeId, Program};
-use crate::ir::{Def, DefKind, Kind, Node, Type};
+use crate::ir::{Def, DefKind, Kind, Node, Type, is_declared_name};
 
 /// Where a value comes from.
 #[derive(Debug, Clone, PartialEq)]
@@ -186,13 +186,7 @@ fn local_type_name(ty: &Type) -> Option<String> {
 
 /// `name`, when it is an identifier.
 fn plain(name: &str) -> Option<String> {
-    let identifier = name
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_alphanumeric() || c == '_');
-    let built = matches!(name, "map" | "chan" | "fn" | "struct" | "interface");
-    (identifier && !built).then(|| name.to_owned())
+    is_declared_name(name).then(|| name.to_owned())
 }
 
 /// The name of the type a node of code writes: `T`, `*T`, `T[K]`.
@@ -297,11 +291,7 @@ fn bindings(node: &Node, parent: Option<&Node>, found: &mut impl FnMut(&str, Mad
             }
         }
         Kind::Address => {
-            if let Some(target) = node
-                .children
-                .first()
-                .filter(|target| target.kind == Kind::Local)
-            {
+            if let Some(target) = node.on_local() {
                 found(target.name(), Made::Other);
             }
         }

@@ -5,8 +5,8 @@
 //! that hands over what was worked out: a check that gives the parsed value,
 //! a helper that takes it.
 
-use super::{Diagnostic, Lint, Location, Picture, clickable, in_scope, listed, separator};
-use crate::analysis::{ItemId, NodeId, Program, Repetition, Route};
+use super::{Diagnostic, Lint, Picture, clickable, in_scope, listed, path, site};
+use crate::analysis::{NodeId, Program, Repetition, Route};
 
 pub fn check(program: &Program, scope: Option<NodeId>) -> Vec<Diagnostic> {
     program
@@ -57,23 +57,4 @@ fn report(program: &Program, repetition: &Repetition) -> Diagnostic {
         notes,
         picture: Picture::Calls { caller, calls },
     }
-}
-
-fn path(program: &Program, item: ItemId) -> String {
-    let item = &program.items[item.index()];
-    let separator = separator(&program.tree, item.owner);
-    format!(
-        "{}{separator}{}",
-        program.tree.display(item.owner),
-        item.name
-    )
-}
-
-/// `line` of the file that `item` is written in.
-fn site(program: &Program, item: ItemId, line: u32) -> Option<Location> {
-    let file = program.items[item.index()].file?;
-    Some(Location {
-        file: program.files[file.index()].path.clone(),
-        line,
-    })
 }

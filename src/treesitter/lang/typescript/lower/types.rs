@@ -16,8 +16,9 @@ use tree_sitter::Node;
 
 use crate::ir::{self, Form, Sharing};
 use crate::treesitter::lowered::ask;
+use crate::treesitter::syntax::{children, line_of};
 
-use super::{Lowerer, children};
+use super::Lowerer;
 
 /// Kinds that hold a type and say nothing else of it.
 const ANNOTATIONS: [&str; 6] = [
@@ -47,9 +48,15 @@ fn built(kind: &str) -> Option<&'static str> {
 }
 
 impl Lowerer<'_, '_> {
+    /// The type `node` has as its `field`.
+    pub(super) fn ty_at(&self, node: Node<'_>, field: &str) -> Option<ir::Type> {
+        let ty = node.child_by_field_name(field)?;
+        Some(self.ty(ty))
+    }
+
     /// The type `node` writes, an annotation's or a type's own.
     pub(super) fn ty(&self, node: Node<'_>) -> ir::Type {
-        let line = self.line(node);
+        let line = line_of(node);
         let kind = node.kind();
         if ANNOTATIONS.contains(&kind) {
             return match children(node).next() {
@@ -106,7 +113,7 @@ impl Lowerer<'_, '_> {
                             }
                             _ => query,
                         };
-                        applied(self.text(named), self.line(query), self.inner_types(query))
+                        applied(self.text(named), line_of(query), self.inner_types(query))
                     })
                     .collect();
                 let mut ty = applied("typeof", line, args);
@@ -116,26 +123,18 @@ impl Lowerer<'_, '_> {
                     .map(Box::new);
                 ty
             }
-            "function_type" | "constructor_type" => {
-                let name = if kind == "function_type" { "fn" } else { "new" };
+            "function_type"
+            | "constructor_type"
+            | "method_signature"
+            | "call_signature"
+            | "construct_signature" => {
+                let name = match kind {
+                    "constructor_type" => "new",
+                    _ => "fn",
+                };
                 let mut args = vec![self.parameter_types(node)];
-                if let Some(returned) = node.child_by_field_name("return_type") {
-                    args.push(self.ty(returned));
-                }
-                if let Some(generics) = node.child_by_field_name("type_parameters") {
-                    args.extend(self.generic_bounds(generics));
-                }
+                args.extend(self.result_types(node));
                 applied(name, line, args)
-            }
-            "method_signature" | "call_signature" | "construct_signature" => {
-                let mut args = vec![self.parameter_types(node)];
-                if let Some(returned) = node.child_by_field_name("return_type") {
-                    args.push(self.ty(returned));
-                }
-                if let Some(generics) = node.child_by_field_name("type_parameters") {
-                    args.extend(self.generic_bounds(generics));
-                }
-                applied("fn", line, args)
             }
             "property_signature" => match node.child_by_field_name("type") {
                 Some(ty) => self.ty(ty),
@@ -159,7 +158,7 @@ impl Lowerer<'_, '_> {
 
     /// The entity a type query reads, including each member in its path.
     fn type_query(&self, node: Node<'_>) -> Option<ir::Node> {
-        let line = self.line(node);
+        let line = line_of(node);
         match node.kind() {
             "identifier" => Some(ir::Node::named(ir::Kind::Name, line, self.text(node))),
             "this" => Some(ir::Node::named(ir::Kind::Local, line, self.text(node))),
@@ -188,20 +187,33 @@ impl Lowerer<'_, '_> {
 
     /// Every type written in `node`, the outermost of each.
     pub(super) fn inner_types(&self, node: Node<'_>) -> Vec<ir::Type> {
-        let mut found = Vec::new();
-        for child in children(node) {
-            if is_type(child.kind()) {
-                found.push(self.ty(child));
-            } else {
-                found.extend(self.inner_types(child));
-            }
+        children(node)
+            .flat_map(|child| self.types_from(child))
+            .collect()
+    }
+
+    /// The type that `node` is, or else every type written in it.
+    pub(super) fn types_from(&self, node: Node<'_>) -> Vec<ir::Type> {
+        match is_type(node.kind()) {
+            true => vec![self.ty(node)],
+            false => self.inner_types(node),
         }
-        found
+    }
+
+    /// What a function returns and what bounds its generic parameters.
+    pub(super) fn result_types(&self, node: Node<'_>) -> Vec<ir::Type> {
+        let generics = node.child_by_field_name("type_parameters");
+        let bounds = generics.map(|generics| self.generic_bounds(generics));
+        let returned = self.ty_at(node, "return_type");
+        returned
+            .into_iter()
+            .chain(bounds.into_iter().flatten())
+            .collect()
     }
 
     /// A signature's parameters, as one `()` of their types.
     fn parameter_types(&self, node: Node<'_>) -> ir::Type {
-        let line = self.line(node);
+        let line = line_of(node);
         let args = node
             .child_by_field_name("parameters")
             .map(|parameters| {
@@ -231,7 +243,7 @@ impl Lowerer<'_, '_> {
     /// The type arguments of a call, as one type named `<>`.
     pub(super) fn type_arguments(&self, node: Node<'_>) -> Option<ir::Type> {
         let arguments = node.child_by_field_name("type_arguments")?;
-        Some(applied("<>", self.line(arguments), self.types(arguments)))
+        Some(applied("<>", line_of(arguments), self.types(arguments)))
     }
 }
 
@@ -278,12 +290,4 @@ pub(super) fn applied(name: &str, line: u32, args: Vec<ir::Type>) -> ir::Type {
         args,
         ..ir::Type::new(name, line)
     }
-}
-
-/// `ty` with nothing in it asking what it names: a type whose names the
-/// code already asks about where it is written.
-pub(super) fn unasked(mut ty: ir::Type) -> ir::Type {
-    ty.symbol = None;
-    ty.args = ty.args.into_iter().map(unasked).collect();
-    ty
 }

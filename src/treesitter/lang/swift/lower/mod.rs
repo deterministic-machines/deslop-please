@@ -16,28 +16,20 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 
 use tree_sitter::Node;
 
 use crate::ir::{self, DefKind, Kind};
 use crate::language::Language;
-use crate::treesitter::lang::{DiscoveredFile, named_children};
+use crate::treesitter::lang::DiscoveredFile;
 use crate::treesitter::line_count;
-use crate::treesitter::lowered::{Binding, Decl, Import, ImportKind, Init, Lowered, Scope};
+use crate::treesitter::lowered::{
+    Binding, Decl, Import, ImportKind, Init, Lowered, Scope, shared, unasked,
+};
+use crate::treesitter::syntax::{self, child_of, children, children_of, line_of};
 
 use self::scope::{Scopes, condition_init_expr, is_local_property};
-
-thread_local! {
-    static PARSER: RefCell<tree_sitter::Parser> = RefCell::new({
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_swift::LANGUAGE.into())
-            .expect("tree-sitter-swift is a linked language");
-        parser
-    });
-}
 
 /// Swift standard library free functions that never refer to workspace defs.
 const BUILTINS: &[&str] = &[
@@ -105,9 +97,7 @@ pub(crate) fn lower(file: &DiscoveredFile, source: &str) -> Lowered {
         file.is_test,
         line_count(source),
     );
-    let Some(tree) = PARSER.with(|parser| parser.borrow_mut().parse(source, None)) else {
-        return lowered;
-    };
+    let tree = syntax::parse(tree_sitter_swift::LANGUAGE, source);
     let root = tree.root_node();
     let mut lowerer = Lowerer {
         source,
@@ -127,11 +117,6 @@ struct Lowerer<'s> {
     out: Lowered,
 }
 
-/// Named children of `node`, skipping comments.
-pub(super) fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    named_children(node).filter(|child| !matches!(child.kind(), "comment" | "multiline_comment"))
-}
-
 /// Walk `node` in source order, skipping nested `lambda_literal` bodies.
 fn walk_outside_lambdas<'t>(node: Node<'t>, visit: &mut impl FnMut(Node<'t>)) {
     visit(node);
@@ -145,10 +130,6 @@ fn walk_outside_lambdas<'t>(node: Node<'t>, visit: &mut impl FnMut(Node<'t>)) {
 impl Lowerer<'_> {
     pub(super) fn text(&self, node: Node<'_>) -> &str {
         self.source.get(node.byte_range()).unwrap_or("")
-    }
-
-    pub(super) fn line(&self, node: Node<'_>) -> u32 {
-        (node.start_position().row as u32).saturating_add(1)
     }
 
     fn file(&mut self, root: Node<'_>) {
@@ -173,7 +154,7 @@ impl Lowerer<'_> {
         if !body_parts.is_empty() {
             self.out
                 .bodies
-                .push((Scope::File, ir::Node::new(Kind::Block, 1).with(body_parts)));
+                .push((Scope::File, ir::Node::block(1, body_parts)));
         }
     }
 
@@ -188,7 +169,7 @@ impl Lowerer<'_> {
     ) -> usize {
         let mut def = ir::Def::new(String::new(), kind, name);
         def.file = Some(self.out.path.clone());
-        def.line = self.line(node);
+        def.line = line_of(node);
         def.test = self.out.test || in_test || self.has_test_attribute(node);
         def.exported = match kind {
             DefKind::Impl => false,
@@ -373,7 +354,7 @@ impl Lowerer<'_> {
         };
         let name = self.text(name_node).to_owned();
         let vis = self.visibility(node);
-        let ty = node.child_by_field_name("value").map(|v| self.ty(v));
+        let ty = self.ty_at(node, "value");
         let bounds = self.type_parameter_bounds(node);
         let index = self.push(&name, DefKind::Type, node, parent, vis, false);
         let def = &mut self.out.decls[index].def;
@@ -487,18 +468,13 @@ impl Lowerer<'_> {
     fn top_property(&mut self, node: Node<'_>) {
         let vis = self.visibility(node);
         for entry in self.property_entries(node) {
-            let ty = entry
-                .type_annotation
-                .map(|t| self.ty(t))
-                .or_else(|| entry.value.and_then(|v| self.infer_property_type(v)));
+            let ty = self.property_type(entry.type_annotation, entry.value);
             let mut body = entry.value.map(|v| self.expr(v));
             let names = self.pattern_names(entry.pattern);
-            for (at, name) in names.into_iter().enumerate() {
+            for (name, ty) in names.into_iter().zip(shared(ty)) {
                 let index = self.push(&name, DefKind::Constant, node, None, vis, false);
                 let def = &mut self.out.decls[index].def;
-                def.ty = ty
-                    .clone()
-                    .map(|t| if at == 0 { t } else { types::unasked(t) });
+                def.ty = ty;
                 def.body = body.take();
             }
         }
@@ -516,10 +492,7 @@ impl Lowerer<'_> {
         let is_static = self.is_static(node);
 
         for entry in self.property_entries(node) {
-            let ty = entry
-                .type_annotation
-                .map(|t| self.ty(t))
-                .or_else(|| entry.value.and_then(|v| self.infer_property_type(v)));
+            let ty = self.property_type(entry.type_annotation, entry.value);
             let names = self.pattern_names(entry.pattern);
 
             if let Some(computed_node) = entry.computed {
@@ -529,7 +502,7 @@ impl Lowerer<'_> {
                 let setter_param = self.setter_param(computed_node, ty.clone());
                 let mut body = Some(body);
                 let mut bindings = Some(bindings);
-                for (at, name) in names.into_iter().enumerate() {
+                for (name, ty) in names.into_iter().zip(shared(ty)) {
                     let index =
                         self.push(&name, DefKind::Function, node, Some(owner), vis, in_test);
                     let mut params = Vec::new();
@@ -541,9 +514,7 @@ impl Lowerer<'_> {
                     }
                     let def = &mut self.out.decls[index].def;
                     def.params = params;
-                    def.ty = ty
-                        .clone()
-                        .map(|t| if at == 0 { t } else { types::unasked(t) });
+                    def.ty = ty;
                     def.body = body.take();
                     self.out.decls[index].bindings = bindings.take().unwrap_or_default();
                     if trait_impl {
@@ -553,49 +524,45 @@ impl Lowerer<'_> {
                 continue;
             }
 
-            if is_static {
-                let mut body = entry.value.map(|v| self.expr(v));
-                for (at, name) in names.into_iter().enumerate() {
-                    let index =
-                        self.push(&name, DefKind::Constant, node, Some(owner), vis, in_test);
-                    let def = &mut self.out.decls[index].def;
-                    def.ty = ty
-                        .clone()
-                        .map(|t| if at == 0 { t } else { types::unasked(t) });
-                    def.body = body.take();
-                }
-                continue;
-            }
-
-            // Stored instance property -> `DefKind::Field`.
-            let mut init_parts = Vec::new();
-            if let Some(value) = entry.value {
-                init_parts.push(self.expr(value));
-            }
-            if let Some(observers) = entry.observers {
-                for clause in children(observers) {
-                    for inner in children(clause) {
-                        if inner.kind() == "statements" {
-                            init_parts.push(self.block(inner));
-                        }
-                    }
-                }
-            }
-            let mut body = match init_parts.len() {
-                0 => None,
-                1 => init_parts.pop(),
-                _ => Some(ir::Node::new(Kind::Block, self.line(node)).with(init_parts)),
+            let (kind, mut body) = match is_static {
+                true => (DefKind::Constant, entry.value.map(|v| self.expr(v))),
+                false => (DefKind::Field, self.stored(node, &entry)),
             };
-
-            for (at, name) in names.into_iter().enumerate() {
-                let index = self.push(&name, DefKind::Field, node, Some(owner), vis, in_test);
+            for (name, ty) in names.into_iter().zip(shared(ty)) {
+                let index = self.push(&name, kind, node, Some(owner), vis, in_test);
                 let def = &mut self.out.decls[index].def;
-                def.ty = ty
-                    .clone()
-                    .map(|t| if at == 0 { t } else { types::unasked(t) });
+                def.ty = ty;
                 def.body = body.take();
             }
         }
+    }
+
+    /// The type a property is declared with, or the one its value makes.
+    fn property_type(
+        &mut self,
+        annotation: Option<Node<'_>>,
+        value: Option<Node<'_>>,
+    ) -> Option<ir::Type> {
+        match annotation {
+            Some(ty) => Some(self.ty(ty)),
+            None => self.infer_property_type(value?),
+        }
+    }
+
+    /// What a stored property runs: its first value, then its observers.
+    fn stored(&mut self, node: Node<'_>, entry: &PropertyEntry<'_>) -> Option<ir::Node> {
+        let mut parts: Vec<ir::Node> = entry.value.map(|v| self.expr(v)).into_iter().collect();
+        for observer in entry.observers.into_iter().flat_map(children) {
+            parts.extend(self.blocks(observer));
+        }
+        (!parts.is_empty()).then(|| ir::Node::joined(line_of(node), parts))
+    }
+
+    /// The blocks that an accessor or an observer holds.
+    fn blocks(&mut self, node: Node<'_>) -> Vec<ir::Node> {
+        children_of(node, &["statements"])
+            .map(|block| self.block(block))
+            .collect()
     }
 
     fn setter_param(&self, computed: Node<'_>, ty: Option<ir::Type>) -> Option<ir::Param> {
@@ -606,7 +573,7 @@ impl Lowerer<'_> {
             .unwrap_or_else(|| "newValue".to_owned());
         Some(ir::Param {
             name,
-            ty: ty.map(types::unasked),
+            ty: ty.map(unasked),
             receiver: false,
             passing: None,
             default: None,
@@ -614,38 +581,19 @@ impl Lowerer<'_> {
     }
 
     fn computed_property_body(&mut self, node: Node<'_>) -> ir::Node {
-        let line = self.line(node);
         let mut getter = None;
-        let mut extra = Vec::new();
+        let mut others = Vec::new();
         for child in children(node) {
             match child.kind() {
                 "statements" => return self.block(child),
-                "computed_getter" => {
-                    for inner in children(child) {
-                        if inner.kind() == "statements" {
-                            getter = Some(self.block(inner));
-                        }
-                    }
-                }
-                "computed_setter" | "computed_modify" => {
-                    for inner in children(child) {
-                        if inner.kind() == "statements" {
-                            extra.push(self.block(inner));
-                        }
-                    }
-                }
+                "computed_getter" => getter = self.blocks(child).pop(),
+                "computed_setter" | "computed_modify" => others.extend(self.blocks(child)),
                 _ => {}
             }
         }
-        match (getter, extra.is_empty()) {
-            (Some(g), true) => g,
-            (Some(g), false) => {
-                let mut all = vec![g];
-                all.extend(extra);
-                ir::Node::new(Kind::Block, line).with(all)
-            }
-            (None, false) => ir::Node::new(Kind::Block, line).with(extra),
-            (None, true) => ir::Node::new(Kind::Block, line),
+        match getter {
+            Some(getter) if others.is_empty() => getter,
+            _ => ir::Node::block(line_of(node), getter.into_iter().chain(others).collect()),
         }
     }
 
@@ -669,7 +617,7 @@ impl Lowerer<'_> {
             params.push(self.self_param(kind, self.is_mutating(node)));
         }
         params.extend(self.parameters(node));
-        let return_ty = node.child_by_field_name("return_type").map(|t| self.ty(t));
+        let return_ty = self.ty_at(node, "return_type");
         let bounds = self.type_parameter_bounds(node);
         let body_node = node.child_by_field_name("body");
         let bindings = body_node.map(|b| self.bindings(b)).unwrap_or_default();
@@ -698,7 +646,7 @@ impl Lowerer<'_> {
         let bindings = body_node.map(|b| self.bindings(b)).unwrap_or_default();
         let body = body_node.map(|b| self.block(b));
 
-        let line = self.line(node);
+        let line = line_of(node);
         let decl = &mut self.out.decls[index];
         decl.def.params = params;
         decl.def.constructor = true;
@@ -749,7 +697,7 @@ impl Lowerer<'_> {
             params.push(self.self_param(owner_kind, false));
         }
         params.extend(self.parameters(node));
-        let return_ty = node.child_by_field_name("return_type").map(|t| self.ty(t));
+        let return_ty = self.ty_at(node, "return_type");
         let computed = children(node).find(|c| c.kind() == "computed_property");
         if let Some(computed_node) = computed
             && let Some(param) = self.setter_param(computed_node, return_ty.clone())
@@ -785,7 +733,7 @@ impl Lowerer<'_> {
             params.push(self.self_param(OwnerKind::Unknown, self.is_mutating(node)));
         }
         params.extend(self.parameters(node));
-        let return_ty = node.child_by_field_name("return_type").map(|t| self.ty(t));
+        let return_ty = self.ty_at(node, "return_type");
         let bounds = self.type_parameter_bounds(node);
         let def = &mut self.out.decls[index].def;
         def.params = params;
@@ -798,7 +746,8 @@ impl Lowerer<'_> {
             return;
         };
         let name = self.text(name_node).to_owned();
-        let ty = self.property_type(node);
+        let annotation = child_of(node, &["type_annotation"]);
+        let ty = self.property_type(annotation, node.child_by_field_name("value"));
         let index = self.push(
             &name,
             DefKind::Function,
@@ -821,7 +770,7 @@ impl Lowerer<'_> {
         if !block.trait_impl {
             return;
         }
-        let implements = block.def.implements.clone().map(types::unasked);
+        let implements = block.def.implements.clone().map(unasked);
         let decl = &mut self.out.decls[index];
         decl.trait_impl = true;
         decl.def.implements = implements;
@@ -854,7 +803,7 @@ impl Lowerer<'_> {
                 .child_by_field_name("name")
                 .map(|n| self.text(n).to_owned())
                 .unwrap_or_else(|| "_".to_owned());
-            let ty = child.child_by_field_name("type").map(|t| self.ty(t));
+            let ty = self.ty_at(child, "type");
             let is_inout = self.has_inout_modifier(child);
             // Default values in tree-sitter-swift appear as sibling `default_value` field on the function.
             let default = named.get(idx + 1).and_then(|next| {
@@ -956,16 +905,6 @@ impl Lowerer<'_> {
         }
     }
 
-    fn property_type(&mut self, node: Node<'_>) -> Option<ir::Type> {
-        for child in children(node) {
-            if child.kind() == "type_annotation" {
-                return Some(self.ty(child));
-            }
-        }
-        node.child_by_field_name("value")
-            .and_then(|v| self.infer_property_type(v))
-    }
-
     fn inheritance_and_constraints(&mut self, node: Node<'_>) -> Vec<ir::Type> {
         let mut bounds = self.type_parameter_bounds(node);
         for child in children(node) {
@@ -1013,14 +952,10 @@ impl Lowerer<'_> {
                 for inner in children(constraint) {
                     match inner.kind() {
                         "inheritance_constraint" => {
-                            if let Some(ty) = inner.child_by_field_name("inherits_from") {
-                                bounds.push(self.ty(ty));
-                            }
+                            bounds.extend(self.ty_at(inner, "inherits_from"));
                         }
                         "equality_constraint" => {
-                            if let Some(ty) = inner.child_by_field_name("must_equal") {
-                                bounds.push(self.ty(ty));
-                            }
+                            bounds.extend(self.ty_at(inner, "must_equal"));
                         }
                         _ => {}
                     }
@@ -1123,7 +1058,7 @@ impl Lowerer<'_> {
     }
 
     fn attribute_node(&mut self, attr: Node<'_>) -> ir::Node {
-        ir::Node::named(Kind::Name, self.line(attr), self.attribute_name(attr))
+        ir::Node::named(Kind::Name, line_of(attr), self.attribute_name(attr))
     }
 
     fn has_attribute(&self, node: Node<'_>, name: &str) -> bool {
@@ -1181,9 +1116,7 @@ impl Lowerer<'_> {
                     }
                 }
                 "for_statement" => {
-                    let declared = children(node)
-                        .find(|c| c.kind() == "type_annotation")
-                        .map(|t| self.ty(t));
+                    let declared = self.annotated(node);
                     let init = node
                         .child_by_field_name("collection")
                         .map(|c| Init::Value(self.expr(c)));
@@ -1212,7 +1145,7 @@ impl Lowerer<'_> {
                             Some(expr) => Some(Init::Value(self.expr(expr))),
                             None => Some(Init::Value(ir::Node::named(
                                 Kind::Name,
-                                self.line(bound),
+                                line_of(bound),
                                 &name,
                             ))),
                         };
@@ -1228,9 +1161,4 @@ impl Lowerer<'_> {
         }
         bindings
     }
-}
-
-/// A node of `kind` named `name`, holding `children`.
-pub(super) fn node(kind: Kind, line: u32, name: &str, children: Vec<ir::Node>) -> ir::Node {
-    ir::Node::named(kind, line, name).with(children)
 }

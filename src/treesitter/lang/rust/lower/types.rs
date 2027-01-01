@@ -13,8 +13,9 @@ use tree_sitter::Node;
 
 use crate::ir::{self, Form};
 use crate::treesitter::lowered::ask;
+use crate::treesitter::syntax::has_child;
 
-use super::Lowerer;
+use super::{Lowerer, is_aside};
 
 /// The syntax of a type.
 fn is_type(kind: &str) -> bool {
@@ -48,6 +49,12 @@ fn first<'t>(node: Node<'t>) -> Option<Node<'t>> {
 }
 
 impl Lowerer<'_> {
+    /// The type `node` has as its `field`.
+    pub(super) fn ty_at(&self, node: Node<'_>, field: &str) -> Option<ir::Type> {
+        let ty = node.child_by_field_name(field)?;
+        Some(self.ty(ty))
+    }
+
     /// A type as written in a signature, on a field or on a `let`.
     pub(super) fn ty(&self, node: Node<'_>) -> ir::Type {
         let line = self.line(node);
@@ -87,6 +94,7 @@ impl Lowerer<'_> {
                     None => named(""),
                 };
                 if let Some(arguments) = node.child_by_field_name("type_arguments") {
+                    ty.args.extend(self.lifetimes(arguments));
                     ty.args.extend(
                         self.type_arguments(arguments)
                             .into_iter()
@@ -103,21 +111,14 @@ impl Lowerer<'_> {
                 } else {
                     Form::Reference
                 });
-                let mut cursor = node.walk();
-                ty.args = node
-                    .named_children(&mut cursor)
-                    .filter(|child| child.kind() == "lifetime")
-                    .map(|child| self.ty(child))
-                    .collect();
-                ty.args
-                    .extend(node.child_by_field_name("type").map(|inner| self.ty(inner)));
+                ty.args = self.lifetimes(node);
+                ty.args.extend(self.ty_at(node, "type"));
                 ty
             }
             "pointer_type" => {
                 let mutable = has_child(node, "mutable_specifier");
                 let mut ty = named(if mutable { "*mut" } else { "*const" }).formed(Form::Pointer);
-                ty.args
-                    .extend(node.child_by_field_name("type").map(|inner| self.ty(inner)));
+                ty.args.extend(self.ty_at(node, "type"));
                 ty
             }
             "array_type" => {
@@ -139,10 +140,7 @@ impl Lowerer<'_> {
                 let mut cursor = node.walk();
                 let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
                 for child in children {
-                    if !matches!(
-                        child.kind(),
-                        "line_comment" | "block_comment" | "attribute_item"
-                    ) {
+                    if !is_aside(child) {
                         let inner = match child.kind() {
                             "parameter" => child.child_by_field_name("type").unwrap_or(child),
                             _ => child,
@@ -170,10 +168,7 @@ impl Lowerer<'_> {
                 } else {
                     "dyn"
                 });
-                ty.args.extend(
-                    node.child_by_field_name("trait")
-                        .map(|inner| self.ty(inner)),
-                );
+                ty.args.extend(self.ty_at(node, "trait"));
                 ty
             }
             "bounded_type" => {
@@ -189,18 +184,13 @@ impl Lowerer<'_> {
             }
             "qualified_type" => {
                 let mut ty = named("as");
-                ty.args
-                    .extend(node.child_by_field_name("type").map(|inner| self.ty(inner)));
-                ty.args.extend(
-                    node.child_by_field_name("alias")
-                        .map(|inner| self.ty(inner)),
-                );
+                ty.args.extend(self.ty_at(node, "type"));
+                ty.args.extend(self.ty_at(node, "alias"));
                 ty
             }
             "higher_ranked_trait_bound" => {
                 let mut ty = named("for");
-                ty.args
-                    .extend(node.child_by_field_name("type").map(|inner| self.ty(inner)));
+                ty.args.extend(self.ty_at(node, "type"));
                 ty
             }
             "bracketed_type" | "parenthesized_type" => match first(node) {
@@ -245,6 +235,15 @@ impl Lowerer<'_> {
             }
         }
         bounds
+    }
+
+    /// The lifetimes that `node` applies.
+    fn lifetimes(&self, node: Node<'_>) -> Vec<ir::Type> {
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor)
+            .filter(|child| child.kind() == "lifetime")
+            .map(|child| self.ty(child))
+            .collect()
     }
 
     /// The types a list of type arguments applies, in order: what a binding
@@ -382,9 +381,4 @@ impl Lowerer<'_> {
             _ => self.in_use_declaration(node),
         }
     }
-}
-
-pub(super) fn has_child(node: Node<'_>, kind: &str) -> bool {
-    let mut cursor = node.walk();
-    node.children(&mut cursor).any(|child| child.kind() == kind)
 }

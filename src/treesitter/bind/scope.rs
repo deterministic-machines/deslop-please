@@ -161,7 +161,7 @@ impl Binder {
             else {
                 continue;
             };
-            let own = matches!(file.language, Language::Java | Language::Kotlin).then_some(index);
+            let own = file.language.is_jvm().then_some(index);
             for import in &file.imports {
                 if own.is_some()
                     && let ImportKind::Named { name, alias } = &import.kind
@@ -560,10 +560,21 @@ impl Binder {
         if default || name == "default" {
             return self.module_default.get(&module).copied();
         }
-        self.module_exports
-            .get(&module)
-            .and_then(|exports| exports.get(name))
-            .copied()
+        self.export(module, name)
+    }
+
+    /// What `module` exports as `name`.
+    fn export(&self, module: NodeId, name: &str) -> Option<usize> {
+        self.module_exports.get(&module)?.get(name).copied()
+    }
+
+    pub(super) fn is_swift(&self, module: NodeId) -> bool {
+        self.tree.node(module).language == Some(Language::Swift)
+    }
+
+    /// What the files of a Swift package's `module` see without an import.
+    fn in_package(&self, module: NodeId, name: &str) -> Option<usize> {
+        self.package_decls.get(&module)?.get(name).copied()
     }
 
     /// The def a path written at `place` names. A path that ends at a
@@ -650,19 +661,20 @@ impl Binder {
     /// names nothing.
     pub(super) fn resolve_qualified(&self, place: Place, segments: &[String]) -> Option<usize> {
         let module = place.module;
-        if !matches!(
-            self.tree.node(module).language,
-            Some(Language::Java | Language::Kotlin)
-        ) {
+        if !self
+            .tree
+            .node(module)
+            .language
+            .is_some_and(Language::is_jvm)
+        {
             return None;
         }
         let own = self.package_root(module);
-        let builds = self.package_names.values().copied().filter(|&build| {
-            matches!(
-                self.tree.node(build).language,
-                Some(Language::Java | Language::Kotlin)
-            )
-        });
+        let builds = self
+            .package_names
+            .values()
+            .copied()
+            .filter(|&build| self.tree.node(build).language.is_some_and(Language::is_jvm));
         for split in (1..=segments.len()).rev() {
             let (package, rest) = segments.split_at(split);
             let found: Vec<(NodeId, usize)> = builds
@@ -716,19 +728,16 @@ impl Binder {
         if let Some(target) = self.lookup_through(place, module, name) {
             return Some(target);
         }
-        let starred = file.starred.get(name).copied().or_else(|| {
-            file.globs
-                .iter()
-                .find_map(|glob| self.module_exports.get(glob)?.get(name).copied())
-        });
+        let starred = file
+            .starred
+            .get(name)
+            .copied()
+            .or_else(|| file.globs.iter().find_map(|&glob| self.export(glob, name)));
         if let Some(entry) = starred {
             return Some(Target::Entry(entry));
         }
-        if self.tree.node(module).language == Some(Language::Swift)
-            && let Some(&entry) = self
-                .package_decls
-                .get(&self.package_root(module))
-                .and_then(|decls| decls.get(name))
+        if self.is_swift(module)
+            && let Some(entry) = self.in_package(self.package_root(module), name)
         {
             return Some(Target::Entry(entry));
         }
@@ -748,11 +757,10 @@ impl Binder {
             || file.named.contains_key(name)
             || self.lookup_through(place, place.module, name).is_some()
             || file.starred.contains_key(name)
-            || file.globs.iter().any(|glob| {
-                self.module_exports
-                    .get(glob)
-                    .is_some_and(|e| e.contains_key(name))
-            })
+            || file
+                .globs
+                .iter()
+                .any(|&glob| self.export(glob, name).is_some())
     }
 
     /// A name in one module only, not in those around it.
@@ -781,27 +789,17 @@ impl Binder {
         if let Some(node) = self.tree.find_child_by_name(module, name) {
             return Some(Target::Module(node));
         }
-        let swift_test =
-            self.tree.node(module).language == Some(Language::Swift) && self.tree.is_test(module);
-        for glob in self
+        let swift_test = self.is_swift(module) && self.tree.is_test(module);
+        for &glob in self
             .module_globs
             .get(&module)
             .map(Vec::as_slice)
             .unwrap_or(&[])
         {
-            if let Some(&entry) = self
-                .module_exports
-                .get(glob)
-                .and_then(|exports| exports.get(name))
-            {
+            if let Some(entry) = self.export(glob, name) {
                 return Some(Target::Entry(entry));
             }
-            if swift_test
-                && let Some(&entry) = self
-                    .package_decls
-                    .get(glob)
-                    .and_then(|decls| decls.get(name))
-            {
+            if swift_test && let Some(entry) = self.in_package(glob, name) {
                 return Some(Target::Entry(entry));
             }
         }
@@ -817,12 +815,7 @@ impl Binder {
         let Some(root) = self.files[place.file].crate_root.as_deref() else {
             return self.lookup_direct(module, name);
         };
-        let exported = || {
-            self.module_exports
-                .get(&module)
-                .and_then(|exports| exports.get(name))
-                .copied()
-        };
+        let exported = || self.export(module, name);
         if !self.tree.is_within(place.module, module) {
             let entry = self.declared(module, name, Some(root)).or_else(exported);
             return entry.map(Target::Entry).or_else(|| {
@@ -850,7 +843,7 @@ impl Binder {
         let globs = scope.map_or(&[][..], |scope| scope.globs.as_slice());
         globs
             .iter()
-            .find_map(|glob| self.module_exports.get(glob)?.get(name).copied())
+            .find_map(|&glob| self.export(glob, name))
             .or_else(exported)
             .map(Target::Entry)
     }
@@ -887,6 +880,12 @@ impl Binder {
             .or_else(|| find(&self.type_fields))
     }
 
+    /// The type that `entry` is written in.
+    pub(super) fn type_around(&self, entry: usize) -> Option<usize> {
+        let parent = self.entries[entry].parent?;
+        (self.entries[parent].kind == DefKind::Type).then_some(parent)
+    }
+
     /// Resolve a Swift nested type or static constant starting from `start_ty`
     /// (or any enclosing `DefKind::Type`), walking remaining path segments.
     pub(super) fn resolve_nested_from(
@@ -905,9 +904,7 @@ impl Binder {
                 hit = Some(member);
                 break;
             }
-            enclosing = self.entries[ty]
-                .parent
-                .filter(|&parent| self.entries[parent].kind == DefKind::Type);
+            enclosing = self.type_around(ty);
         }
         let mut current = hit?;
         for segment in rest {
@@ -918,18 +915,11 @@ impl Binder {
 
     /// A member named through a module imported whole or a module's path.
     pub(super) fn module_member(&self, module: NodeId, member: &str) -> Option<usize> {
-        if let Some(&entry) = self
-            .module_exports
-            .get(&module)
-            .and_then(|exports| exports.get(member))
-        {
+        if let Some(entry) = self.export(module, member) {
             return Some(entry);
         }
-        if self.tree.node(module).language == Some(Language::Swift)
-            && let Some(&entry) = self
-                .package_decls
-                .get(&module)
-                .and_then(|decls| decls.get(member))
+        if self.is_swift(module)
+            && let Some(entry) = self.in_package(module, member)
         {
             return Some(entry);
         }

@@ -22,11 +22,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{
-    Diagnostic, HELD_IN_MIND, Lint, Location, Picture, clickable, counted, in_scope, listed,
-    separator, without_generics,
+    Diagnostic, Lint, Location, Picture, clickable, counted, folded, in_scope, listed, most_first,
+    noted, path, separator, without_generics,
 };
 use crate::analysis::{ItemId, ItemKind, NodeId, Program};
 use crate::graph::{Graph, ThingId, Use};
+use crate::ir::last;
 
 pub fn check(program: &Program, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnostic> {
     // The fields of each type, with the thing the type is part of: a type
@@ -34,9 +35,7 @@ pub fn check(program: &Program, graph: &Graph, scope: Option<NodeId>) -> Vec<Dia
     // around it is inside.
     let mut fields: BTreeMap<ItemId, (ThingId, Vec<ItemId>)> = BTreeMap::new();
     for (index, item) in program.items.iter().enumerate() {
-        let owner = item
-            .parent
-            .filter(|parent| program.items[parent.index()].kind == ItemKind::Type);
+        let owner = program.type_around(ItemId::new(index));
         if item.kind == ItemKind::Field
             && !item.holds_nothing
             && let Some(owner) = owner
@@ -68,9 +67,7 @@ pub fn check(program: &Program, graph: &Graph, scope: Option<NodeId>) -> Vec<Dia
             outside.entry(usage.item).or_default().push(usage);
         } else if usage.user == Some(owner)
             && works(program, usage)
-            && let Some(declaring_type) = field
-                .parent
-                .filter(|parent| program.items[parent.index()].kind == ItemKind::Type)
+            && let Some(declaring_type) = program.type_around(usage.item)
         {
             working.insert(declaring_type);
         }
@@ -158,8 +155,7 @@ fn others(
 
 /// `items` for `RunQueue::items`.
 fn bare_name(program: &Program, field: ItemId) -> String {
-    let name = &program.items[field.index()].name;
-    name.rsplit("::").next().unwrap_or(name).to_owned()
+    last(&program.items[field.index()].name).to_owned()
 }
 
 fn diagnostic(
@@ -177,15 +173,7 @@ fn diagnostic(
     for usage in uses {
         let reference = &program.references[usage.reference];
         let user = match reference.holder {
-            Some(holder) => {
-                let holder = &program.items[holder.index()];
-                format!(
-                    "{}{}{}",
-                    tree.display(holder.owner),
-                    separator(tree, holder.owner),
-                    without_generics(&holder.name)
-                )
-            }
+            Some(holder) => path(program, holder),
             None => tree.display(reference.from),
         };
         let through = usage.through.map_or(String::new(), |wrapper| {
@@ -202,28 +190,14 @@ fn diagnostic(
     let owner = &graph.things[thing.index()];
     let type_name = without_generics(&program.items[owner_type.index()].name);
     let field_name = &program.items[field.index()].name;
-    let mut notes: Vec<String> = sites
-        .iter()
-        .take(HELD_IN_MIND)
-        .map(|(at, user)| format!("{}: {user}", clickable(at)))
-        .collect();
-    if sites.len() > HELD_IN_MIND {
-        notes.push(format!(
-            "and {}",
-            counted(sites.len() - HELD_IN_MIND, "more place")
-        ));
-    }
-    let mut modules: Vec<(usize, String)> = places
-        .iter()
-        .map(|(&module, places)| (places.len(), tree.display(module)))
-        .collect();
-    modules.sort_by(|(a, name_a), (b, name_b)| b.cmp(a).then_with(|| name_a.cmp(name_b)));
-    let module_count = modules.len();
-    if module_count > HELD_IN_MIND {
-        let more = modules.split_off(HELD_IN_MIND);
-        let count = more.iter().map(|(places, _)| places).sum();
-        modules.push((count, format!("in {}", counted(more.len(), "more module"))));
-    }
+    let notes = noted(sites.iter(), "place", |(at, user)| {
+        format!("{}: {user}", clickable(at))
+    });
+    let modules = places.iter();
+    let modules = most_first(modules.map(|(&module, places)| (places.len(), tree.display(module))));
+    let modules = folded(modules, |more| {
+        format!("in {}", counted(more, "more module"))
+    });
     let separator = separator(tree, owner.home);
     let home = tree.display(owner.home);
     Diagnostic {
@@ -232,7 +206,7 @@ fn diagnostic(
         message: format!(
             "`{field_name}` is known outside `{type_name}`: {} in {}",
             counted(sites.len(), "place"),
-            counted(module_count, "module")
+            counted(places.len(), "module")
         ),
         location: sites.keys().next().cloned(),
         notes,

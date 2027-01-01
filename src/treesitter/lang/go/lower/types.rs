@@ -9,15 +9,9 @@ use tree_sitter::Node;
 
 use crate::ir::{self, Form, Sharing};
 use crate::treesitter::lowered::ask;
+use crate::treesitter::syntax::{children, line_of, listed};
 
-use super::{Lowerer, children};
-
-/// `ty` asking for no symbol anywhere in it.
-pub(super) fn unasked(mut ty: ir::Type) -> ir::Type {
-    ty.symbol = None;
-    ty.args = ty.args.into_iter().map(unasked).collect();
-    ty
-}
+use super::Lowerer;
 
 /// The name of the type a method's receiver or an embedded field is: `Queue`
 /// for `*Queue`, `Queue[T]` or `pkg.Queue`.
@@ -27,18 +21,41 @@ pub(super) fn receiver_name(ty: &ir::Type) -> Option<String> {
         _ => ty,
     };
     let name = ty.name.rsplit('.').next().unwrap_or_default();
-    let named = name
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_alphabetic() || c == '_')
-        && !matches!(name, "map" | "chan" | "fn" | "struct" | "interface");
-    named.then(|| name.to_owned())
+    ir::is_declared_name(name).then(|| name.to_owned())
+}
+
+/// The type that each declaration of a parameter list writes, once however
+/// many names it declares.
+pub(super) fn each_type(list: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    children(list).filter_map(|parameter| parameter.child_by_field_name("type"))
+}
+
+/// What a generic type is applied to: `int` in `Queue[int]`.
+pub(super) fn applied_to(node: Node<'_>) -> Vec<Node<'_>> {
+    match node.kind() {
+        "generic_type" => node
+            .child_by_field_name("type_arguments")
+            .map(listed)
+            .unwrap_or_default(),
+        _ => children(node).skip(1).collect(),
+    }
+}
+
+/// Whether `ty` is a struct or an interface, whose members are defs.
+pub(super) fn has_members(ty: Node<'_>) -> bool {
+    matches!(ty.kind(), "struct_type" | "interface_type")
 }
 
 impl Lowerer<'_> {
+    /// The type `node` has as its `field`.
+    pub(super) fn ty_at(&mut self, node: Node<'_>, field: &str) -> Option<ir::Type> {
+        let ty = node.child_by_field_name(field)?;
+        Some(self.ty(ty))
+    }
+
     /// A type a def's signature, a field or a local writes.
     pub(super) fn ty(&mut self, node: Node<'_>) -> ir::Type {
-        let line = self.line(node);
+        let line = line_of(node);
         let built = |name: &str, args: Vec<ir::Type>| {
             let mut ty = ir::Type::new(name, line);
             ty.args = args;
@@ -60,19 +77,12 @@ impl Lowerer<'_> {
                     Some(base) => self.ty(base),
                     None => ir::Type::new(node.kind(), line),
                 };
-                let arguments = match node.kind() {
-                    "generic_type" => node
-                        .child_by_field_name("type_arguments")
-                        .map(children)
-                        .unwrap_or_default(),
-                    _ => children(node).into_iter().skip(1).collect(),
-                };
-                ty.args
-                    .extend(arguments.into_iter().map(|argument| self.ty(argument)));
+                let arguments = applied_to(node).into_iter();
+                ty.args.extend(arguments.map(|argument| self.ty(argument)));
                 ty
             }
             "type_elem" | "type_constraint" => {
-                let terms = children(node);
+                let terms = listed(node);
                 match terms.as_slice() {
                     [one] => self.ty(*one),
                     _ => {
@@ -81,7 +91,7 @@ impl Lowerer<'_> {
                     }
                 }
             }
-            "parenthesized_type" => match children(node).first() {
+            "parenthesized_type" => match listed(node).first() {
                 Some(inner) => self.ty(*inner),
                 None => built("()", Vec::new()),
             },
@@ -97,10 +107,7 @@ impl Lowerer<'_> {
                     "implicit_length_array_type" => "[...]".to_owned(),
                     _ => self.channel_name(node),
                 };
-                let args = children(node)
-                    .into_iter()
-                    .map(|inner| self.ty(inner))
-                    .collect();
+                let args = children(node).map(|inner| self.ty(inner)).collect();
                 let ty = built(&name, args);
                 match node.kind() {
                     "pointer_type" => ty.formed(Form::Pointer).shared(Sharing::Handle),
@@ -113,11 +120,7 @@ impl Lowerer<'_> {
             "array_type" => {
                 let length = node.child_by_field_name("length");
                 let name = format!("[{}]", length.map(|length| self.text(length)).unwrap_or(""));
-                let mut args: Vec<ir::Type> = node
-                    .child_by_field_name("element")
-                    .map(|element| self.ty(element))
-                    .into_iter()
-                    .collect();
+                let mut args: Vec<ir::Type> = self.ty_at(node, "element").into_iter().collect();
                 if let Some(length) = length {
                     args.extend(self.length_names(length));
                 }
@@ -175,16 +178,16 @@ impl Lowerer<'_> {
     /// The parameters of a function type or a method as one `()`, then its
     /// result.
     fn function_type_parts(&mut self, node: Node<'_>) -> Vec<ir::Type> {
-        let line = self.line(node);
+        let line = line_of(node);
         let mut parameters = ir::Type::new("()", line).formed(Form::Tuple);
         if let Some(list) = node.child_by_field_name("parameters") {
-            parameters.args = self.declared_types(list);
+            parameters.args = each_type(list).map(|ty| self.ty(ty)).collect();
         }
         let mut parts = vec![parameters];
         if let Some(result) = node.child_by_field_name("result") {
             if result.kind() == "parameter_list" {
-                let mut results = ir::Type::new("()", self.line(result)).formed(Form::Results);
-                results.args = self.declared_types(result);
+                let mut results = ir::Type::new("()", line_of(result)).formed(Form::Results);
+                results.args = each_type(result).map(|ty| self.ty(ty)).collect();
                 parts.push(results);
             } else {
                 parts.push(self.ty(result));
@@ -193,24 +196,13 @@ impl Lowerer<'_> {
         parts
     }
 
-    /// The type of each declaration of a parameter list, once however many
-    /// names it declares.
-    fn declared_types(&mut self, list: Node<'_>) -> Vec<ir::Type> {
-        children(list)
-            .into_iter()
-            .filter_map(|parameter| parameter.child_by_field_name("type"))
-            .map(|ty| self.ty(ty))
-            .collect()
-    }
-
     /// The type of each field an anonymous struct declares, once however many
     /// names it declares.
     fn member_types(&mut self, node: Node<'_>, kind: &str) -> Vec<ir::Type> {
-        let Some(list) = children(node).into_iter().next() else {
+        let Some(list) = children(node).next() else {
             return Vec::new();
         };
         children(list)
-            .into_iter()
             .filter(|member| member.kind() == kind)
             .filter_map(|member| member.child_by_field_name("type"))
             .map(|ty| self.ty(ty))
@@ -229,7 +221,7 @@ impl Lowerer<'_> {
                     if !self.scopes.is_local(text, current.start_byte())
                         && !super::BUILTINS.contains(&text)
                     {
-                        let mut ty = ir::Type::new(text, self.line(current));
+                        let mut ty = ir::Type::new(text, line_of(current));
                         ty.symbol = ask();
                         names.push(ty);
                     }
@@ -237,13 +229,13 @@ impl Lowerer<'_> {
                 "selector_expression" => {
                     let mut ty = ir::Type::new(
                         self.text(current).replace(char::is_whitespace, ""),
-                        self.line(current),
+                        line_of(current),
                     );
                     ty.symbol = ask();
                     names.push(ty);
                 }
                 _ => {
-                    let mut next = children(current);
+                    let mut next = listed(current);
                     next.reverse();
                     stack.extend(next);
                 }

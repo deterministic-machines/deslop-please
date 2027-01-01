@@ -24,28 +24,20 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use crate::ir::{self, DefKind, Kind};
+use crate::ir::{self, DefKind};
 use crate::language::Language;
 use crate::treesitter::lang::DiscoveredFile;
 use crate::treesitter::line_count;
-use crate::treesitter::lowered::{Binding, Decl, Import, ImportKind, Init, Lowered, Scope};
+use crate::treesitter::lowered::{
+    Binding, Decl, Import, ImportKind, Init, Lowered, Scope, unasked,
+};
+use crate::treesitter::syntax::{self, all_of, children, children_of, line_of, listed};
 
 use self::scope::Scopes;
-
-thread_local! {
-    static PARSER: RefCell<tree_sitter::Parser> = RefCell::new({
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_python::LANGUAGE.into())
-            .expect("tree-sitter-python is a linked language");
-        parser
-    });
-}
 
 /// `file`, whose text is `source`, lowered.
 pub(crate) fn lower(file: &DiscoveredFile, source: &str) -> Lowered {
@@ -56,9 +48,7 @@ pub(crate) fn lower(file: &DiscoveredFile, source: &str) -> Lowered {
         file.is_test,
         line_count(source),
     );
-    let Some(tree) = PARSER.with(|parser| parser.borrow_mut().parse(source, None)) else {
-        return lowered;
-    };
+    let tree = syntax::parse(tree_sitter_python::LANGUAGE, source);
     let root = tree.root_node();
     let mut imported = HashSet::new();
     for node in all_of(root, &["import_statement", "import_from_statement"]) {
@@ -91,29 +81,6 @@ struct Lowerer<'s> {
     out: Lowered,
 }
 
-/// The named children of `node` that are code, comments left out.
-fn children(node: Node<'_>) -> Vec<Node<'_>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .filter(|child| child.kind() != "comment")
-        .collect()
-}
-
-/// Every node under `node` of one of `kinds`, in the order they are written.
-fn all_of<'t>(node: Node<'t>, kinds: &[&str]) -> Vec<Node<'t>> {
-    let mut found = Vec::new();
-    let mut stack = vec![node];
-    while let Some(current) = stack.pop() {
-        if kinds.contains(&current.kind()) {
-            found.push(current);
-        }
-        let mut next = children(current);
-        next.reverse();
-        stack.extend(next);
-    }
-    found
-}
-
 /// The names an import statement binds.
 fn bound_by_import(node: Node<'_>, source: &str) -> Vec<String> {
     let text = |node: Node<'_>| source.get(node.byte_range()).unwrap_or("").to_owned();
@@ -123,7 +90,7 @@ fn bound_by_import(node: Node<'_>, source: &str) -> Vec<String> {
     for name in names {
         match name.kind() {
             "dotted_name" if node.kind() == "import_statement" => {
-                if let Some(first) = children(name).first() {
+                if let Some(first) = listed(name).first() {
                     bound.push(text(*first));
                 }
             }
@@ -162,10 +129,8 @@ fn decorators(node: Node<'_>) -> Vec<Node<'_>> {
     node.parent()
         .filter(|parent| parent.kind() == "decorated_definition")
         .map(|parent| {
-            children(parent)
-                .into_iter()
-                .filter(|child| child.kind() == "decorator")
-                .filter_map(|decorator| children(decorator).into_iter().next())
+            children_of(parent, &["decorator"])
+                .filter_map(|decorator| children(decorator).next())
                 .collect()
         })
         .unwrap_or_default()
@@ -174,10 +139,6 @@ fn decorators(node: Node<'_>) -> Vec<Node<'_>> {
 impl<'s> Lowerer<'s> {
     fn text(&self, node: Node<'_>) -> &'s str {
         self.source.get(node.byte_range()).unwrap_or("")
-    }
-
-    fn line(&self, node: Node<'_>) -> u32 {
-        (node.start_position().row as u32).saturating_add(1)
     }
 
     fn file(&mut self, root: Node<'_>) {
@@ -224,8 +185,8 @@ impl<'s> Lowerer<'s> {
                     self.statement(statement, &mut parts);
                 }
             }
-            let line = self.line(class);
-            self.out.decls[index].def.body = Some(ir::Node::new(Kind::Block, line).with(parts));
+            let line = line_of(class);
+            self.out.decls[index].def.body = Some(ir::Node::block(line, parts));
         }
         for index in 0..self.out.decls.len() {
             self.returned_field(index);
@@ -236,13 +197,13 @@ impl<'s> Lowerer<'s> {
         }
         self.out
             .bodies
-            .push((Scope::File, ir::Node::new(Kind::Block, 1).with(parts)));
+            .push((Scope::File, ir::Node::block(1, parts)));
     }
 
     fn push(&mut self, name: &str, kind: DefKind, node: Node<'_>, parent: Option<usize>) -> usize {
         let mut def = ir::Def::new(String::new(), kind, name);
         def.file = Some(self.out.path.clone());
-        def.line = self.line(node);
+        def.line = line_of(node);
         def.test = self.out.test;
         self.out.decls.push(Decl {
             scope: Scope::File,
@@ -355,12 +316,12 @@ impl<'s> Lowerer<'s> {
             let (name, ty, default) = match parameter.kind() {
                 "identifier" => (Some(parameter), None, None),
                 "typed_parameter" => {
-                    let first = children(parameter).into_iter().next().and_then(|first| {
+                    let first = children(parameter).next().and_then(|first| {
                         if matches!(
                             first.kind(),
                             "list_splat_pattern" | "dictionary_splat_pattern"
                         ) {
-                            children(first).into_iter().next()
+                            children(first).next()
                         } else {
                             Some(first)
                         }
@@ -378,7 +339,7 @@ impl<'s> Lowerer<'s> {
                     parameter.child_by_field_name("value"),
                 ),
                 "list_splat_pattern" | "dictionary_splat_pattern" => {
-                    (children(parameter).into_iter().next(), None, None)
+                    (children(parameter).next(), None, None)
                 }
                 _ => continue,
             };
@@ -431,7 +392,7 @@ impl<'s> Lowerer<'s> {
                         // Assigned again, it is code of the class that only
                         // gives the field a type when it has none.
                         if self.fields.contains_key(&(class, name.clone())) {
-                            self.field(class, &name, ty.map(types::unasked), None);
+                            self.field(class, &name, ty.map(unasked), None);
                             return;
                         }
                         let value = value.map(|value| self.value(value));
@@ -475,7 +436,7 @@ impl<'s> Lowerer<'s> {
                     .map(|annotation| self.annotation(annotation))
                     .or_else(|| self.parameter_type(holder, value))
                     .or_else(|| value.and_then(|value| self.value_type(value)))
-                    .map(types::unasked);
+                    .map(unasked);
                 self_fields.push((class, self.text(attribute).to_owned(), ty));
             }
             _ => {}
@@ -575,7 +536,7 @@ impl<'s> Lowerer<'s> {
         let Some(&field) = self.fields.get(&(class, only.clone())) else {
             return;
         };
-        let ty = self.out.decls[field].def.ty.clone().map(types::unasked);
+        let ty = self.out.decls[field].def.ty.clone().map(unasked);
         if ty.is_some() {
             self.out.decls[index].def.ty = ty;
         }
@@ -641,7 +602,7 @@ impl<'s> Lowerer<'s> {
         if specifier.is_empty() {
             return;
         }
-        if children(node)
+        if listed(node)
             .iter()
             .any(|child| child.kind() == "wildcard_import")
         {
@@ -688,7 +649,7 @@ impl<'s> Lowerer<'s> {
         });
     }
 
-    /// A dotted name's segments.
+    /// A dotted name's segments, with what is written between them left out.
     fn segments(&self, node: Node<'_>) -> Vec<String> {
         self.text(node)
             .split('.')
@@ -716,7 +677,7 @@ impl<'s> Lowerer<'s> {
             }
             let declared = node
                 .child_by_field_name("type")
-                .map(|ty| types::unasked(self.annotation(ty)));
+                .map(|ty| unasked(self.annotation(ty)));
             let init = node
                 .child_by_field_name("right")
                 .map(|value| Init::Value(self.expr(value)));

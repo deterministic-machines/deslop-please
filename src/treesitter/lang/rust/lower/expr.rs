@@ -19,11 +19,17 @@ use tree_sitter::Node;
 
 use crate::ir::{self, Kind};
 use crate::treesitter::lowered::ask;
+use crate::treesitter::syntax::{self, child_of, has_child, named_children};
 
-use super::types::has_child;
-use super::{Lowerer, def_kind, parse};
+use super::{Lowerer, def_kind, names_path};
 
 impl Lowerer<'_> {
+    /// What `node` has as its `field`, as code.
+    pub(super) fn expr_at(&mut self, node: Node<'_>, field: &str) -> Option<ir::Node> {
+        let value = node.child_by_field_name(field)?;
+        Some(self.expr(value))
+    }
+
     /// `node`, as code.
     pub(super) fn expr(&mut self, node: Node<'_>) -> ir::Node {
         let line = self.line(node);
@@ -102,7 +108,16 @@ impl Lowerer<'_> {
             "tuple_expression" | "unit_expression" => {
                 named(Kind::Other, "tuple").with(self.parts(node))
             }
-            "array_expression" => named(Kind::Other, "array").with(self.parts(node)),
+            "array_expression" => {
+                let filled = node.child_by_field_name("length").is_some();
+                let name = if filled { "[;]" } else { "array" };
+                named(Kind::Other, name).with(self.parts(node))
+            }
+            "break_expression" | "continue_expression" => {
+                let parts = self.children(node).into_iter().map(|part| self.expr(part));
+                let parts = parts.collect();
+                named(Kind::Other, node.kind()).with(parts)
+            }
             "type_cast_expression" => {
                 let mut parts = self.fields_of(node, &["value"]);
                 parts.extend(
@@ -111,10 +126,16 @@ impl Lowerer<'_> {
                 );
                 named(Kind::Other, "as").with(parts)
             }
-            "range_expression" => {
+            "range_expression" | "range_pattern" => {
                 let operator = self.operator(node);
-                named(Kind::Other, &operator).with(self.parts(node))
+                let mut parts = self.parts(node);
+                let from = node.child(0).filter(Node::is_named);
+                if from.is_none() && !parts.is_empty() {
+                    parts.insert(0, ir::Node::left_out(line));
+                }
+                named(Kind::Other, &operator).with(parts)
             }
+            "negative_literal" => named(Kind::Lit, self.text(node)),
             "try_expression" => named(Kind::Propagate, "?").with(self.parts(node)),
             "await_expression" => named(Kind::Await, ".await").with(self.parts(node)),
             "block" | "unsafe_block" => self.block(node),
@@ -124,10 +145,7 @@ impl Lowerer<'_> {
             },
             "if_expression" => {
                 let mut parts = self.fields_of(node, &["condition", "consequence"]);
-                parts.extend(
-                    node.child_by_field_name("alternative")
-                        .map(|alternative| self.expr(alternative)),
-                );
+                parts.extend(self.expr_at(node, "alternative"));
                 ir::Node::new(Kind::Branch, line).with(parts)
             }
             "let_condition" => {
@@ -374,17 +392,21 @@ impl Lowerer<'_> {
                         }
                     }
                 }
-                parts.push(ir::Node::named(Kind::Other, self.line(child), kind));
+                let name = match kind {
+                    "use_declaration" => self.text(child),
+                    _ => kind,
+                };
+                parts.push(ir::Node::named(Kind::Other, self.line(child), name));
             } else {
                 parts.push(self.expr(child));
             }
         }
-        ir::Node::new(Kind::Block, line).with(parts)
+        ir::Node::block(line, parts)
     }
 
     fn let_declaration(&mut self, node: Node<'_>) -> ir::Node {
         let line = self.line(node);
-        let ty = node.child_by_field_name("type").map(|ty| self.ty(ty));
+        let ty = self.ty_at(node, "type");
         let value: Vec<ir::Node> = self.fields_of(node, &["value"]);
         let mut parts = Vec::new();
         if let Some(pattern) = node.child_by_field_name("pattern") {
@@ -402,7 +424,7 @@ impl Lowerer<'_> {
         }
         let mut binding = ir::Node::binding(line, parts, value);
         if !otherwise.is_empty() {
-            binding = ir::Node::new(Kind::Branch, line)
+            binding = ir::Node::named(Kind::Branch, line, "let")
                 .with(std::iter::once(binding).chain(otherwise).collect());
         }
         binding.ty = ty;
@@ -432,15 +454,34 @@ impl Lowerer<'_> {
         binding
     }
 
+    /// A pattern that takes a value apart by place: `parts`, and then what
+    /// each of its own does, which may be to leave something out.
+    fn taken_apart(&mut self, name: &str, node: Node<'_>, mut parts: Vec<ir::Node>) -> ir::Node {
+        let ty = node.child_by_field_name("type");
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            let is_part = child.is_named() && self.is_code(child) && Some(child) != ty;
+            if is_part || child.kind() == "_" {
+                parts.extend(self.pattern_part(child));
+            }
+        }
+        ir::Node::named(Kind::Other, self.line(node), name).with(parts)
+    }
+
     /// The parts of a pattern, in order: a `let` for each name it binds, a
     /// `name` for each path it names, and what else it holds as code.
     fn pattern(&mut self, node: Node<'_>) -> Vec<ir::Node> {
         let line = self.line(node);
         match node.kind() {
+            "identifier" if names_path(self.text(node)) => vec![self.path_name(node, true)],
             "identifier" => vec![ir::Node::named(Kind::Let, line, self.text(node))],
-            "_" => Vec::new(),
-            "mut_pattern" | "ref_pattern" | "reference_pattern" | "tuple_pattern"
-            | "slice_pattern" | "or_pattern" | "match_pattern" | "field_pattern" => {
+            "_" => vec![ir::Node::left_out(line)],
+            "remaining_field_pattern" => vec![ir::Node::named(Kind::Other, line, "..")],
+            "tuple_pattern" => vec![self.taken_apart("tuple", node, Vec::new())],
+            "slice_pattern" => vec![self.taken_apart("array", node, Vec::new())],
+            "or_pattern" => vec![self.taken_apart("|", node, Vec::new())],
+            "mut_pattern" | "ref_pattern" | "reference_pattern" | "match_pattern"
+            | "field_pattern" => {
                 let mut parts: Vec<ir::Node> = self
                     .children(node)
                     .into_iter()
@@ -455,23 +496,12 @@ impl Lowerer<'_> {
                 }
                 parts
             }
-            "captured_pattern" => self
-                .children(node)
-                .into_iter()
-                .flat_map(|child| self.pattern(child))
-                .collect(),
+            "captured_pattern" => vec![self.taken_apart("@", node, Vec::new())],
             "struct_pattern" => self.struct_pattern(node, None),
             "tuple_struct_pattern" => {
-                let ty = node.child_by_field_name("type");
-                let mut parts: Vec<ir::Node> = ty.map(|ty| self.expr(ty)).into_iter().collect();
-                for child in self.children(node) {
-                    if Some(child) != ty {
-                        parts.extend(self.pattern_part(child));
-                    }
-                }
-                parts
+                let ty = self.expr_at(node, "type");
+                vec![self.taken_apart("()", node, ty.into_iter().collect())]
             }
-            "remaining_field_pattern" => Vec::new(),
             "shorthand_field_identifier" => {
                 vec![ir::Node::named(Kind::Let, line, self.text(node))]
             }
@@ -492,7 +522,7 @@ impl Lowerer<'_> {
             }) else {
                 continue;
             };
-            let ty = parameter.child_by_field_name("type").map(|ty| self.ty(ty));
+            let ty = self.ty_at(parameter, "type");
             let line = self.line(parameter);
             taken.push(self.binding(pattern, ty, Vec::new(), line));
         }
@@ -520,37 +550,34 @@ impl Lowerer<'_> {
     fn struct_pattern(&mut self, node: Node<'_>, place: Option<&ir::Node>) -> Vec<ir::Node> {
         let ty = node.child_by_field_name("type");
         let named = ty.map(|ty| self.expr(ty));
-        let mut taken = Vec::new();
-        let mut rest = Vec::new();
+        let mut parts = Vec::new();
+        let mut takes = false;
         for child in self.children(node) {
             if Some(child) == ty {
                 continue;
             }
-            let (Some(field), true, Some(owner)) = (
-                child.child_by_field_name("name"),
-                child.kind() == "field_pattern",
-                place.or(named.as_ref()),
-            ) else {
-                rest.extend(self.pattern_part(child));
-                continue;
-            };
-            let line = self.line(field);
-            let mut member = ir::Node::named(Kind::Field, line, self.text(field));
-            member.symbol = ask();
-            member.children.push(owner.clone());
-            let mode = if binds_by_mutable_reference(child) {
-                "&mut"
-            } else {
-                "&"
-            };
-            taken.push(ir::Node::named(Kind::Ref, line, mode).with(vec![member]));
-            rest.extend(self.pattern_part(child));
+            if child.kind() == "field_pattern"
+                && let Some(field) = child.child_by_field_name("name")
+                && let Some(owner) = place.or(named.as_ref())
+            {
+                let line = self.line(field);
+                let mut member = ir::Node::named(Kind::Field, line, self.text(field));
+                member.symbol = ask();
+                member.children.push(owner.clone());
+                let mode = if binds_by_mutable_reference(child) {
+                    "&mut"
+                } else {
+                    "&"
+                };
+                parts.push(ir::Node::named(Kind::Ref, line, mode).with(vec![member]));
+                takes = true;
+            }
+            parts.extend(self.pattern_part(child));
         }
-        if taken.is_empty() {
-            named.into_iter().chain(rest).collect()
-        } else {
-            taken.into_iter().chain(rest).collect()
-        }
+        // A field of the type names the type itself.
+        let named = named.filter(|_| place.is_some() || !takes);
+        let parts = named.into_iter().chain(parts).collect();
+        vec![ir::Node::named(Kind::Other, self.line(node), "{}").with(parts)]
     }
 
     /// A part of a pattern: a name a field pattern gives its field is no
@@ -567,24 +594,24 @@ impl Lowerer<'_> {
         if node.kind() != "match_arm" {
             return self.expr(node);
         }
-        let mut parts = Vec::new();
-        if let Some(pattern) = node.child_by_field_name("pattern") {
-            match pattern.kind() {
-                "match_pattern" => {
-                    let condition = pattern.child_by_field_name("condition");
-                    for child in self.children(pattern) {
-                        if Some(child) == condition {
-                            parts.push(self.expr(child));
-                        } else {
-                            parts.extend(self.pattern_of(child, value));
-                        }
-                    }
-                }
-                _ => parts.extend(self.pattern_of(pattern, value)),
-            }
-        }
+        let case = node.child_by_field_name("pattern");
+        let mut parts = case.map_or_else(Vec::new, |case| self.case(case, value));
         parts.extend(self.fields_of(node, &["value"]));
         ir::Node::named(Kind::Other, line, "arm").with(parts)
+    }
+
+    /// What an arm takes: the parts of its pattern, and then its condition.
+    fn case(&mut self, node: Node<'_>, value: Option<&ir::Node>) -> Vec<ir::Node> {
+        let condition = node.child_by_field_name("condition");
+        let mut parts = Vec::new();
+        for child in self.children(node) {
+            if Some(child) == condition {
+                parts.push(self.expr(child));
+            } else {
+                parts.extend(self.pattern_of(child, value));
+            }
+        }
+        parts
     }
 
     fn closure(&mut self, node: Node<'_>) -> ir::Node {
@@ -594,7 +621,7 @@ impl Lowerer<'_> {
             for parameter in self.children(parameters) {
                 let at = self.line(parameter);
                 if parameter.kind() == "parameter" {
-                    let ty = parameter.child_by_field_name("type").map(|ty| self.ty(ty));
+                    let ty = self.ty_at(parameter, "type");
                     match parameter.child_by_field_name("pattern") {
                         Some(pattern) => parts.push(self.binding(pattern, ty, Vec::new(), at)),
                         None => parts.push(ir::Node::named(Kind::Other, at, "let")),
@@ -609,45 +636,98 @@ impl Lowerer<'_> {
     }
 
     /// A macro's call: an `op` named with its `!`, or an `other` for `vec!`,
-    /// holding what its arguments are when read as code.
+    /// holding what its arguments are when read as code, or for `matches!`
+    /// the `branch` that it is.
     pub(super) fn macro_call(&mut self, node: Node<'_>) -> ir::Node {
         let line = self.line(node);
         let path = node
             .child_by_field_name("macro")
             .map(|path| self.text(path).to_owned())
             .unwrap_or_default();
-        let last = path.rsplit("::").next().unwrap_or_default();
+        let last = ir::last(&path);
+        let name = format!("{last}!");
+        if last == "matches"
+            && let Some((mut parts, case)) = self.with_case(node, |lowerer, value, case| {
+                let case = lowerer.case(case, value.first());
+                (value, case)
+            })
+        {
+            let mut arm = ir::Node::named(Kind::Other, line, "arm").with(case);
+            arm.children.push(ir::Node::named(Kind::Lit, line, "true"));
+            parts.push(arm);
+            return ir::Node::named(Kind::Branch, line, name).with(parts);
+        }
         let kind = if last == "vec" { Kind::Other } else { Kind::Op };
-        let arguments = self.macro_arguments(node);
-        ir::Node::named(kind, line, format!("{path}!")).with(arguments)
+        let arguments = self.in_arguments(node, |lowerer, root| lowerer.parts(root));
+        ir::Node::named(kind, line, format!("{path}!")).with(arguments.unwrap_or_default())
     }
 
-    /// A macro's arguments, parsed on their own at the place they are
+    /// Reads a macro's arguments, parsed on their own at the place they are
     /// written: a token tree is a list of expressions when it parses as one.
-    fn macro_arguments(&mut self, node: Node<'_>) -> Vec<ir::Node> {
-        let mut cursor = node.walk();
-        let Some(arguments) = node
-            .named_children(&mut cursor)
-            .find(|child| child.kind() == "token_tree")
-        else {
-            return Vec::new();
-        };
-        let range = arguments.byte_range();
-        let start = self.offset + range.start;
-        let Some(text) = self.source.get(start..self.offset + range.end) else {
-            return Vec::new();
-        };
-        let Some(tree) = parse(text) else {
-            return Vec::new();
-        };
+    pub(super) fn in_arguments<R>(
+        &mut self,
+        node: Node<'_>,
+        read: impl FnOnce(&mut Self, Node<'_>) -> R,
+    ) -> Option<R> {
+        let arguments = child_of(node, &["token_tree"])?;
+        let at = arguments.start_byte();
+        let text = format!("{};", self.written(at, arguments.end_byte())?);
+        Some(self.reading(&text, at, arguments, read))
+    }
+
+    /// Reads the value of a call of `matches!`, and the pattern with the
+    /// condition that it is told apart by as the `match_pattern` they are.
+    pub(super) fn with_case<R>(
+        &mut self,
+        node: Node<'_>,
+        read: impl FnOnce(&mut Self, Vec<ir::Node>, Node<'_>) -> R,
+    ) -> Option<R> {
+        // No longer than `matches!(`, which is written before a pattern too.
+        const BEFORE: &str = "match 0 {";
+        let arguments = child_of(node, &["token_tree"])?;
+        let mut cursor = arguments.walk();
+        let comma = arguments
+            .children(&mut cursor)
+            .find(|child| child.kind() == ",")?;
+        let case = self.written(comma.end_byte(), arguments.end_byte() - 1)?;
+        let case = case.trim_end().trim_end_matches(',');
+        let case = format!("{BEFORE}{case} => 0}}");
+        let value = self.written(arguments.start_byte(), comma.start_byte())?;
+        let value = format!("{value});");
+        let value = self.reading(&value, arguments.start_byte(), arguments, |it, root| {
+            it.parts(root)
+        });
+        let at = comma.end_byte() - BEFORE.len();
+        self.reading(&case, at, comma, |lowerer, root| {
+            let whole = Some(root).filter(|root| !root.has_error());
+            let arm = std::iter::successors(whole, |node| named_children(*node).last())
+                .find(|node| node.kind() == "match_arm")?;
+            Some(read(lowerer, value, arm.child_by_field_name("pattern")?))
+        })
+    }
+
+    /// What is written from byte `from` to `to` of the text being read.
+    fn written(&self, from: usize, to: usize) -> Option<&str> {
+        self.source.get(self.offset + from..self.offset + to)
+    }
+
+    /// Reads the tree of `text`, which is written from byte `at` on, but for
+    /// what makes it whole, and starts on the line that `first` does.
+    fn reading<R>(
+        &mut self,
+        text: &str,
+        at: usize,
+        first: Node<'_>,
+        read: impl FnOnce(&mut Self, Node<'_>) -> R,
+    ) -> R {
+        let tree = syntax::parse(tree_sitter_rust::LANGUAGE, text);
         let saved = (self.offset, self.line_offset, self.in_macro);
-        self.offset = start;
-        self.line_offset += arguments.start_position().row as u32;
+        self.offset += at;
+        self.line_offset += first.start_position().row as u32;
         self.in_macro = true;
-        let root = tree.root_node();
-        let parts = self.parts(root);
+        let read = read(self, tree.root_node());
         (self.offset, self.line_offset, self.in_macro) = saved;
-        parts
+        read
     }
 }
 
@@ -713,10 +793,7 @@ impl Lowerer<'_> {
                     node.child_by_field_name("element")
                         .map(|element| self.type_node(element)),
                 );
-                children.extend(
-                    node.child_by_field_name("length")
-                        .map(|length| self.expr(length)),
-                );
+                children.extend(self.expr_at(node, "length"));
                 other("[]", children)
             }
             kind => {

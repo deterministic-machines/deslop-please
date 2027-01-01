@@ -195,11 +195,7 @@ impl<'w> Code<'w> {
         let (Some(holder), Kind::Field) = (place.holder, node.kind) else {
             return false;
         };
-        let Some(local) = node
-            .children
-            .first()
-            .filter(|value| value.kind == Kind::Local)
-        else {
+        let Some(local) = node.on_local() else {
             return false;
         };
         let Some(&ty) = made.get(&(holder, local.name().to_owned())) else {

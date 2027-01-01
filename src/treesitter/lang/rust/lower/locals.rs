@@ -14,8 +14,9 @@ use tree_sitter::Node;
 
 use crate::ir;
 use crate::treesitter::lowered::{Binding, Init};
+use crate::treesitter::syntax::named_children;
 
-use super::{Lowerer, def_kind};
+use super::{Lowerer, def_kind, names_path};
 
 /// Standard collection, `Option`, `Result` and iterator methods whose closure
 /// of one parameter receives what their receiver holds.
@@ -70,16 +71,13 @@ impl Lowerer<'_> {
                 if parameter.kind() != "parameter" {
                     continue;
                 }
-                let pattern = parameter.child_by_field_name("pattern");
-                if let Some(pattern) = pattern.filter(|pattern| destructures(pattern.kind())) {
-                    parameter_patterns.push(pattern);
+                let Some(pattern) = parameter.child_by_field_name("pattern") else {
                     continue;
-                }
-                let name = pattern
-                    .map(|pattern| self.pattern_name(pattern))
-                    .unwrap_or_default();
-                if name != "self" {
-                    found.names.insert(name);
+                };
+                if destructures(pattern.kind()) {
+                    parameter_patterns.push(pattern);
+                } else {
+                    self.names_in(pattern, &mut found.names);
                 }
             }
         }
@@ -99,7 +97,7 @@ impl Lowerer<'_> {
         match node.kind() {
             "let_declaration" => {
                 if let Some(pattern) = node.child_by_field_name("pattern") {
-                    let ty = node.child_by_field_name("type").map(|ty| self.ty(ty));
+                    let ty = self.ty_at(node, "type");
                     let value = node.child_by_field_name("value");
                     self.bind(pattern, ty, value, found);
                 }
@@ -117,20 +115,15 @@ impl Lowerer<'_> {
                         .and_then(|block| block.parent())
                         .filter(|expression| expression.kind() == "match_expression")
                         .and_then(|expression| expression.child_by_field_name("value"));
-                    let mut cursor = pattern.walk();
-                    let children: Vec<Node<'_>> = pattern.named_children(&mut cursor).collect();
-                    for child in children {
-                        if matches!(
-                            child.kind(),
-                            "tuple_struct_pattern"
-                                | "struct_pattern"
-                                | "or_pattern"
-                                | "mut_pattern"
-                                | "ref_pattern"
-                        ) {
-                            self.bind(child, None, value, found);
-                        }
-                    }
+                    self.bind_case(pattern, value, found);
+                }
+            }
+            "macro_invocation" => {
+                let name = node.child_by_field_name("macro");
+                if name.is_some_and(|name| self.text(name) == "matches") {
+                    self.with_case(node, |it, _, case| it.bind_case(case, None, found));
+                } else {
+                    self.in_arguments(node, |it, root| it.scan(root, false, found));
                 }
             }
             "closure_parameters" => self.closure_parameters(node, found),
@@ -138,6 +131,14 @@ impl Lowerer<'_> {
         }
         for child in self.children(node) {
             self.scan(child, false, found);
+        }
+    }
+
+    /// Binds the names of a `match_pattern`, which takes `value`.
+    fn bind_case(&mut self, case: Node<'_>, value: Option<Node<'_>>, found: &mut Found) {
+        let condition = case.child_by_field_name("condition");
+        for pattern in named_children(case).filter(|child| Some(*child) != condition) {
+            self.bind(pattern, None, value, found);
         }
     }
 
@@ -151,7 +152,7 @@ impl Lowerer<'_> {
                 let Some(pattern) = child.child_by_field_name("pattern") else {
                     continue;
                 };
-                let ty = child.child_by_field_name("type").map(|ty| self.ty(ty));
+                let ty = self.ty_at(child, "type");
                 let value = receiver.filter(|_| ty.is_none() && single);
                 self.bind(pattern, ty, value, found);
             } else if single {
@@ -191,14 +192,45 @@ impl Lowerer<'_> {
         value: Option<Node<'_>>,
         found: &mut Found,
     ) {
+        self.names_in(pattern, &mut found.names);
+        self.give(pattern, ty, value, &mut found.bindings);
+    }
+
+    /// Every name a pattern binds, wherever in it.
+    fn names_in(&self, pattern: Node<'_>, names: &mut HashSet<String>) {
+        match pattern.kind() {
+            "identifier" | "metavariable" | "shorthand_field_identifier" => {
+                let name = self.text(pattern);
+                if !names_path(name) {
+                    names.insert(name.to_owned());
+                }
+            }
+            kind if kind.ends_with("_pattern") => {
+                let ty = pattern.child_by_field_name("type");
+                for part in named_children(pattern).filter(|part| Some(*part) != ty) {
+                    self.names_in(part, names);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What gives each name that a pattern binds its value, where its shape
+    /// says.
+    fn give(
+        &mut self,
+        pattern: Node<'_>,
+        ty: Option<ir::Type>,
+        value: Option<Node<'_>>,
+        bindings: &mut Vec<Binding>,
+    ) {
         match pattern.kind() {
             kind if is_name(kind) => {
                 let names = self.pattern_names(pattern);
-                found.names.extend(names.iter().cloned());
                 if let [name] = names.as_slice() {
                     let init = self.value(value).map(Init::Value);
                     if ty.is_some() || init.is_some() {
-                        found.bindings.push(Binding {
+                        bindings.push(Binding {
                             name: name.clone(),
                             declared: ty,
                             init,
@@ -222,9 +254,8 @@ impl Lowerer<'_> {
                 let wraps = matches!(path.last().map(String::as_str), Some("Some" | "Ok"));
                 for (index, part) in parts.into_iter().enumerate() {
                     let names = self.pattern_names(part);
-                    found.names.extend(names.iter().cloned());
                     if part.kind() == "struct_pattern" {
-                        self.bind(part, None, None, found);
+                        self.give(part, None, None, bindings);
                         continue;
                     }
                     let [name] = names.as_slice() else { continue };
@@ -242,7 +273,7 @@ impl Lowerer<'_> {
                         None
                     };
                     if init.is_some() {
-                        found.bindings.push(Binding {
+                        bindings.push(Binding {
                             name: name.clone(),
                             declared: None,
                             init,
@@ -266,9 +297,8 @@ impl Lowerer<'_> {
                     };
                     let member = self.text(member).to_owned();
                     let Some(taken) = field.child_by_field_name("pattern") else {
-                        found.names.insert(member.clone());
                         if !path.is_empty() {
-                            found.bindings.push(Binding {
+                            bindings.push(Binding {
                                 name: member.clone(),
                                 declared: None,
                                 init: Some(Init::Field {
@@ -282,8 +312,7 @@ impl Lowerer<'_> {
                     let names = self.pattern_names(taken);
                     match names.as_slice() {
                         [name] if is_name(taken.kind()) && !path.is_empty() => {
-                            found.names.insert(name.clone());
-                            found.bindings.push(Binding {
+                            bindings.push(Binding {
                                 name: name.clone(),
                                 declared: None,
                                 init: Some(Init::Field {
@@ -292,7 +321,7 @@ impl Lowerer<'_> {
                                 }),
                             });
                         }
-                        _ => self.bind(taken, None, None, found),
+                        _ => self.give(taken, None, None, bindings),
                     }
                 }
             }
@@ -302,11 +331,10 @@ impl Lowerer<'_> {
                 let call = self.value(value);
                 for (index, element) in elements.into_iter().enumerate() {
                     let names = self.pattern_names(element);
-                    found.names.extend(names.iter().cloned());
                     if let ([name], Some(call)) = (names.as_slice(), &call)
                         && is_name(element.kind())
                     {
-                        found.bindings.push(Binding {
+                        bindings.push(Binding {
                             name: name.clone(),
                             declared: None,
                             init: Some(Init::TupleElement {
@@ -321,13 +349,10 @@ impl Lowerer<'_> {
                 let mut cursor = pattern.walk();
                 let branches: Vec<Node<'_>> = pattern.named_children(&mut cursor).collect();
                 for branch in branches {
-                    self.bind(branch, None, value, found);
+                    self.give(branch, None, value, bindings);
                 }
             }
-            _ => {
-                let names = self.pattern_names(pattern);
-                found.names.extend(names);
-            }
+            _ => {}
         }
     }
 
@@ -338,6 +363,7 @@ impl Lowerer<'_> {
         let mut stack = vec![pattern];
         while let Some(node) = stack.pop() {
             match node.kind() {
+                "identifier" if names_path(self.text(node)) => {}
                 "identifier" | "metavariable" => names.push(self.text(node).to_owned()),
                 "mut_pattern" | "ref_pattern" | "captured_pattern" | "reference_pattern" => {
                     let mut cursor = node.walk();

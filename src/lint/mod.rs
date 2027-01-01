@@ -3,13 +3,14 @@
 //! which things know which, wherever they are written; `wide-directory` and
 //! `long-file` read how the files are laid out; `time-in-test` reads which
 //! tests use the real clock; `repeated-work` reads what each body has done
-//! twice.
+//! twice, and `repeated-logic` what several bodies each write out.
 
 mod clocks;
 mod cycles;
 mod layout;
 mod leaks;
 mod repeats;
+mod restatements;
 mod shallow;
 mod tangles;
 
@@ -36,6 +37,7 @@ pub enum Lint {
     LongFile,
     TimeInTest,
     RepeatedWork,
+    RepeatedLogic,
 }
 
 impl Lint {
@@ -49,6 +51,7 @@ impl Lint {
             Lint::LongFile => "long-file",
             Lint::TimeInTest => "time-in-test",
             Lint::RepeatedWork => "repeated-work",
+            Lint::RepeatedLogic => "repeated-logic",
         }
     }
 
@@ -62,6 +65,7 @@ impl Lint {
             "long-file" => Some(Lint::LongFile),
             "time-in-test" => Some(Lint::TimeInTest),
             "repeated-work" => Some(Lint::RepeatedWork),
+            "repeated-logic" => Some(Lint::RepeatedLogic),
             _ => None,
         }
     }
@@ -146,6 +150,7 @@ pub fn check(program: &Program, scope: Option<NodeId>) -> Vec<Diagnostic> {
     diagnostics.extend(layout::check(program, scope));
     diagnostics.extend(clocks::check(program, scope));
     diagnostics.extend(repeats::check(program, scope));
+    diagnostics.extend(restatements::check(program, scope));
     diagnostics.sort_by(|a, b| a.lint.cmp(&b.lint).then_with(|| a.key.cmp(&b.key)));
     diagnostics
 }
@@ -285,17 +290,9 @@ fn circle_report(
     mut ties: Vec<((String, String), &Tie)>,
 ) -> (Option<Location>, Vec<String>, Picture) {
     ties.sort_by(|(a, tie_a), (b, tie_b)| (tie_a.cost(), a).cmp(&(tie_b.cost(), b)));
-    let mut notes: Vec<String> = ties
-        .iter()
-        .take(HELD_IN_MIND)
-        .map(|(names, tie)| tie.note(program, verb, names))
-        .collect();
-    if ties.len() > HELD_IN_MIND {
-        notes.push(format!(
-            "and {}",
-            counted(ties.len() - HELD_IN_MIND, "more tie")
-        ));
-    }
+    let notes = noted(ties.iter(), "tie", |(names, tie)| {
+        tie.note(program, verb, names)
+    });
     let circle = shortest_circle(&ties);
     let steps = circle
         .iter()
@@ -362,9 +359,63 @@ fn separator(tree: &Tree, module: NodeId) -> &'static str {
 /// defined, and its name there.
 fn full_name(program: &Program, graph: &Graph, thing: ThingId) -> String {
     let thing = &graph.things[thing.index()];
-    let name = without_generics(&program.items[thing.item.index()].name);
-    let separator = separator(&program.tree, thing.home);
-    format!("{}{separator}{name}", program.tree.display(thing.home))
+    name_in(program, thing.home, thing.item)
+}
+
+/// Where `item` is written, and its name there.
+fn path(program: &Program, item: ItemId) -> String {
+    name_in(program, program.items[item.index()].owner, item)
+}
+
+fn name_in(program: &Program, home: NodeId, item: ItemId) -> String {
+    let name = without_generics(&program.items[item.index()].name);
+    let separator = separator(&program.tree, home);
+    format!("{}{separator}{name}", program.tree.display(home))
+}
+
+/// `line` of the file that `item` is written in, as [`clickable`] writes it.
+fn site(program: &Program, item: ItemId, line: u32) -> Option<Location> {
+    let file = program.items[item.index()].file?;
+    Some(Location {
+        file: program.files[file.index()].path.clone(),
+        line,
+    })
+}
+
+/// A note for each of `found`, [`HELD_IN_MIND`] at most, and then how many
+/// `nouns` more there are.
+fn noted<T>(
+    found: impl ExactSizeIterator<Item = T>,
+    noun: &str,
+    note: impl FnMut(T) -> String,
+) -> Vec<String> {
+    let more = found.len().saturating_sub(HELD_IN_MIND);
+    let mut notes: Vec<String> = found.take(HELD_IN_MIND).map(note).collect();
+    if more > 0 {
+        notes.push(format!("and {}", counted(more, &format!("more {noun}"))));
+    }
+    notes
+}
+
+/// What is counted, most first, and by name where there are as many.
+fn most_first(counts: impl Iterator<Item = (usize, String)>) -> Vec<(usize, String)> {
+    let mut counts: Vec<(usize, String)> = counts.collect();
+    counts.sort_by(|(a, name_a), (b, name_b)| b.cmp(a).then_with(|| name_a.cmp(name_b)));
+    counts
+}
+
+/// `counts` with those past [`HELD_IN_MIND`] added up as one, which `more`
+/// names by how many they are.
+fn folded(
+    mut counts: Vec<(usize, String)>,
+    more: impl Fn(usize) -> String,
+) -> Vec<(usize, String)> {
+    if counts.len() > HELD_IN_MIND {
+        let rest = counts.split_off(HELD_IN_MIND);
+        let count = rest.iter().map(|(count, _)| count).sum();
+        counts.push((count, more(rest.len())));
+    }
+    counts
 }
 
 /// `a, b, c, +2 more`: at most [`HELD_IN_MIND`] of `names`.

@@ -12,7 +12,8 @@ use super::{BUILD_FILES, is_build, is_build_root};
 use crate::Error;
 use crate::tree::{NodeId, NodeKind};
 use crate::treesitter::lang::{
-    DiscoveredFile, Language, WorkspaceLayout, read_source, read_text, relative_path,
+    self, DiscoveredFile, Language, WorkspaceLayout, names_tests, read_source, read_text,
+    relative_path,
 };
 
 /// Directories a build writes its output to. Discovery skips them when they sit
@@ -99,12 +100,9 @@ pub(in crate::treesitter::lang) fn discover(
 
 /// A walk of the workspace's files, in order, that skips each build's output.
 fn walker(root: &Path) -> WalkBuilder {
-    let mut walk = WalkBuilder::new(root);
-    walk.standard_filters(true);
+    let mut walk = lang::walker(root);
     walk.git_global(false);
     walk.git_exclude(false);
-    walk.follow_links(false);
-    walk.sort_by_file_path(|a, b| a.cmp(b));
     walk.filter_entry(|entry| {
         let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
         let output = entry
@@ -148,10 +146,11 @@ fn build_names(root: &Path, layout: &WorkspaceLayout) -> HashMap<PathBuf, String
     }
     let other_language = |name: &str| {
         layout.package_names.get(name).is_some_and(|&package| {
-            !matches!(
-                layout.tree.node(package).language,
-                Some(Language::Java | Language::Kotlin)
-            )
+            !layout
+                .tree
+                .node(package)
+                .language
+                .is_some_and(Language::is_jvm)
         })
     };
     named
@@ -377,9 +376,7 @@ fn source_set<'a>(directories: &[&'a str]) -> Option<&'a str> {
 fn is_test(directories: &[&str], source_set: Option<&str>) -> bool {
     match source_set {
         Some(set) => set.starts_with("test") || set.ends_with("Test") || set.ends_with("Tests"),
-        None => directories
-            .iter()
-            .any(|directory| matches!(*directory, "test" | "tests")),
+        None => directories.iter().any(|directory| names_tests(directory)),
     }
 }
 

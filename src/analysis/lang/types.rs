@@ -82,10 +82,7 @@ impl Shape {
 }
 
 pub(in crate::analysis) fn shape(ty: &Type) -> Option<Shape> {
-    let mut args = ty
-        .args
-        .iter()
-        .filter(|arg| arg.form != Some(Form::Lifetime));
+    let mut args = ty.held();
     let form = ty.form;
     let named = |name: &str, args| Shape::named(vec![name.to_owned()], args);
     let mut found = match form {
@@ -123,10 +120,7 @@ pub(in crate::analysis) fn shape(ty: &Type) -> Option<Shape> {
             "+" => args.find_map(shape)?,
             "as" => shape(args.nth(1)?)?,
             "!" => Shape::named(Vec::new(), Vec::new()),
-            "typeof" => shape(
-                args.next()
-                    .filter(|arg| !arg.name.contains('.') && arg.args.is_empty())?,
-            )?,
+            "typeof" => shape(args.next().filter(|arg| arg.is_bare())?)?,
             "new" | "{}" | "?:" | "infer" | "is" | "asserts" | "<>" | "=>" | "" => return None,
             name if name.contains(['`', '{', '(', '<', '[', ' ']) => return None,
             name => Shape::named(

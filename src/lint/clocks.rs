@@ -10,8 +10,8 @@
 use std::collections::BTreeMap;
 
 use super::{
-    Diagnostic, HELD_IN_MIND, Lint, Location, Picture, clickable, counted, in_scope, listed,
-    separator, without_generics,
+    Diagnostic, Lint, Location, Picture, clickable, counted, folded, in_scope, listed, most_first,
+    noted, path,
 };
 use crate::analysis::{ClockUse, FileId, ItemId, NodeId, Program};
 
@@ -39,48 +39,28 @@ fn report(
     holder: Option<ItemId>,
     mut uses: Vec<&ClockUse>,
 ) -> Diagnostic {
-    let path = &program.files[file.index()].path;
+    let file = &program.files[file.index()].path;
     let test = match holder {
-        Some(item) => {
-            let item = &program.items[item.index()];
-            let separator = separator(&program.tree, item.owner);
-            let name = without_generics(&item.name);
-            format!("{}{separator}{name}", program.tree.display(item.owner))
-        }
-        None => path.clone(),
+        Some(item) => path(program, item),
+        None => file.clone(),
     };
     uses.sort_by_key(|clock| (clock.line, clock.call));
     let site = |clock: &ClockUse| Location {
-        file: path.clone(),
+        file: file.clone(),
         line: clock.line,
     };
-    let mut notes: Vec<String> = uses
-        .iter()
-        .take(HELD_IN_MIND)
-        .map(|clock| format!("{}: `{}`", clickable(&site(clock)), clock.call))
-        .collect();
-    if uses.len() > HELD_IN_MIND {
-        notes.push(format!(
-            "and {}",
-            counted(uses.len() - HELD_IN_MIND, "more call")
-        ));
-    }
-    // By what it calls, how many times, most first.
+    let notes = noted(uses.iter(), "call", |clock| {
+        format!("{}: `{}`", clickable(&site(clock)), clock.call)
+    });
+    // By what it calls, how many times.
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for clock in &uses {
         *counts.entry(clock.call).or_default() += 1;
     }
-    let mut calls: Vec<(usize, String)> = counts
-        .into_iter()
-        .map(|(call, count)| (count, call.to_owned()))
-        .collect();
-    calls.sort_by(|(a, call_a), (b, call_b)| b.cmp(a).then_with(|| call_a.cmp(call_b)));
+    let counts = counts.into_iter();
+    let calls = most_first(counts.map(|(call, count)| (count, call.to_owned())));
     let named: Vec<String> = calls.iter().map(|(_, call)| format!("`{call}`")).collect();
-    if calls.len() > HELD_IN_MIND {
-        let rest = calls.split_off(HELD_IN_MIND);
-        let count = rest.iter().map(|(count, _)| count).sum();
-        calls.push((count, format!("of {}", counted(rest.len(), "more"))));
-    }
+    let calls = folded(calls, |more| format!("of {}", counted(more, "more")));
     Diagnostic {
         lint: Lint::TimeInTest,
         key: test.clone(),

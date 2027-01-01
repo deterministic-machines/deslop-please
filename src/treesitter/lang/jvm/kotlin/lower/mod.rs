@@ -24,28 +24,17 @@
 
 mod expr;
 
-use std::cell::RefCell;
-
 use tree_sitter::Node;
 
 use crate::ir::{self, DefKind, Kind};
 use crate::language::Language;
 use crate::treesitter::lang::DiscoveredFile;
-use crate::treesitter::lang::jvm::lower::{
-    Class, Context, asking, children, def_line, has_token, line, push, this, tree, unasked,
-};
+use crate::treesitter::lang::jvm::lower::{Class, Context, asking, def_line, push, this};
 use crate::treesitter::line_count;
-use crate::treesitter::lowered::Lowered;
+use crate::treesitter::lowered::{Lowered, unasked};
+use crate::treesitter::syntax::{self, child_of, children, children_of, has_child, line_of};
 
-thread_local! {
-    static PARSER: RefCell<tree_sitter::Parser> = RefCell::new({
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_kotlin::LANGUAGE.into())
-            .expect("tree-sitter-kotlin is a linked language");
-        parser
-    });
-}
+const CLASS_BODIES: [&str; 2] = ["class_body", "enum_class_body"];
 
 /// The node kinds of a written type.
 pub(super) const TYPES: [&str; 6] = [
@@ -79,9 +68,7 @@ pub(crate) fn lower(file: &DiscoveredFile, source: &str) -> Lowered {
         file.is_test,
         line_count(source),
     );
-    let Some(tree) = PARSER.with(|parser| parser.borrow_mut().parse(source, None)) else {
-        return lowered;
-    };
+    let tree = syntax::parse(tree_sitter_kotlin::LANGUAGE, source);
     let mut lowerer = Lowerer {
         source,
         code: Context::default(),
@@ -157,31 +144,28 @@ impl<'s> Lowerer<'s> {
     }
 
     fn has_modifier(&self, node: Node<'_>, word: &str) -> bool {
-        children(node)
-            .filter(|child| child.kind() == "modifiers")
-            .flat_map(children)
+        modifiers(node)
             .any(|modifier| modifier.kind() != "annotation" && self.text(modifier) == word)
     }
 
     /// `val` or `var`, as `node` declares it.
     fn binding(&self, node: Node<'_>) -> Option<&'s str> {
-        children(node)
-            .find(|child| child.kind() == "binding_pattern_kind")
-            .map(|kind| self.text(kind))
+        self.name(node, "binding_pattern_kind")
     }
 
     /// The name `node` declares: its first child of `kind`.
     fn name(&self, node: Node<'_>, kind: &str) -> Option<&'s str> {
-        children(node)
-            .find(|child| child.kind() == kind)
-            .map(|name| self.text(name))
+        child_of(node, &[kind]).map(|name| self.text(name))
+    }
+
+    /// The type that is written in `node`.
+    fn type_in(&mut self, node: Node<'_>) -> Option<ir::Type> {
+        child_of(node, &TYPES).map(|ty| self.ty(ty))
     }
 
     /// The type a receiver is written as: `Queue` in `fun Queue.size()`.
     fn receiver(&mut self, node: Node<'_>) -> Option<ir::Type> {
-        let receiver = node.child_by_field_name("receiver")?;
-        let ty = children(receiver).find(|part| TYPES.contains(&part.kind()))?;
-        Some(self.ty(ty))
+        self.type_in(node.child_by_field_name("receiver")?)
     }
 
     /// Whether code of another build may name it: it is neither `private`
@@ -204,14 +188,10 @@ impl<'s> Lowerer<'s> {
 
     /// The annotations written on `node`.
     fn annotations(&mut self, node: Node<'_>) -> Vec<ir::Node> {
-        let annotations: Vec<Node<'_>> = children(node)
-            .filter(|child| child.kind() == "modifiers")
-            .flat_map(children)
-            .filter(|modifier| modifier.kind() == "annotation")
-            .collect();
+        let annotations = modifiers(node).filter(|modifier| modifier.kind() == "annotation");
         let mut found = Vec::new();
         for annotation in annotations {
-            let at = line(annotation);
+            let at = line_of(annotation);
             for part in children(annotation) {
                 match part.kind() {
                     "constructor_invocation" => found.extend(self.heritage_code(&[part])),
@@ -261,7 +241,7 @@ impl<'s> Lowerer<'s> {
     /// under `parent` when it is written in one.
     fn type_declaration(&mut self, node: Node<'_>, parent: Option<usize>) -> Option<usize> {
         let name = self.name(node, "type_identifier")?.to_owned();
-        let at = line(node);
+        let at = line_of(node);
         let path = self.code.nested_path(&name);
         let index = self.declare(&name, DefKind::Type, parent, node);
         let annotations = self.annotations(node);
@@ -269,16 +249,12 @@ impl<'s> Lowerer<'s> {
         let generics = self.generics.len();
         self.generics.extend(self.type_parameter_names(node));
         let object = node.kind() == "object_declaration";
-        let interface = has_token(node, self.source, "interface");
-        let parameters: Vec<Node<'_>> = children(node)
-            .filter(|child| child.kind() == "primary_constructor")
-            .flat_map(children)
-            .filter(|child| child.kind() == "class_parameter")
+        let interface = has_child(node, "interface");
+        let parameters: Vec<Node<'_>> = children_of(node, &["primary_constructor"])
+            .flat_map(|constructor| children_of(constructor, &["class_parameter"]))
             .collect();
-        let members: Vec<Node<'_>> = children(node)
-            .filter(|child| matches!(child.kind(), "class_body" | "enum_class_body"))
-            .flat_map(children)
-            .collect();
+        let bodies = children_of(node, &CLASS_BODIES);
+        let members: Vec<Node<'_>> = bodies.flat_map(children).collect();
 
         let mut class = self.class(path, &members, object);
         let mut constructor = Vec::new();
@@ -311,9 +287,7 @@ impl<'s> Lowerer<'s> {
             let Some(name) = self.name(parameter, "simple_identifier") else {
                 continue;
             };
-            let ty = children(parameter)
-                .find(|part| TYPES.contains(&part.kind()))
-                .map(|ty| self.ty(ty));
+            let ty = self.type_in(parameter);
             if self.binding(parameter).is_some() {
                 let field = self.declare(name, DefKind::Field, Some(index), parameter);
                 self.out.decls[field].def.ty = ty;
@@ -340,7 +314,7 @@ impl<'s> Lowerer<'s> {
         self.generics.truncate(generics);
         // An enum makes each of its constants once, and an object is its only
         // value: a field of either type holds a value it does not keep.
-        let instances = if object || has_token(node, self.source, "enum") {
+        let instances = if object || has_child(node, "enum") {
             ir::Sharing::Constant
         } else {
             ir::Sharing::Object
@@ -349,7 +323,7 @@ impl<'s> Lowerer<'s> {
         def.annotations = annotations;
         def.bounds = bounds;
         def.instances = Some(instances);
-        def.body = Some(ir::Node::new(Kind::Block, at).with(parts));
+        def.body = Some(ir::Node::block(at, parts));
         Some(index)
     }
 
@@ -366,15 +340,11 @@ impl<'s> Lowerer<'s> {
                     // `Base<Item>(1)` names `Base` as the call it is, which
                     // writes no type arguments, so `Item` is still asked here.
                     "constructor_invocation" => {
-                        types.extend(
-                            children(part)
-                                .filter(|inner| TYPES.contains(&inner.kind()))
-                                .map(|inner| {
-                                    let mut ty = self.ty(inner);
-                                    ty.symbol = None;
-                                    ty
-                                }),
-                        );
+                        types.extend(children_of(part, &TYPES).map(|inner| {
+                            let mut ty = self.ty(inner);
+                            ty.symbol = None;
+                            ty
+                        }));
                         code.push(part);
                     }
                     "explicit_delegation" => {
@@ -401,7 +371,7 @@ impl<'s> Lowerer<'s> {
             match part.kind() {
                 // `Base(1)` calls what `Base` names.
                 "constructor_invocation" => {
-                    let at = line(*part);
+                    let at = line_of(*part);
                     let mut call = Vec::new();
                     for inner in children(*part) {
                         if inner.kind() == "value_arguments" {
@@ -425,8 +395,7 @@ impl<'s> Lowerer<'s> {
         let mut class = Class::new(path);
         let add = |class: &mut Class, member: Node<'_>, is_static: bool| {
             let name = match member.kind() {
-                "property_declaration" => children(member)
-                    .find(|part| part.kind() == "variable_declaration")
+                "property_declaration" => child_of(member, &["variable_declaration"])
                     .and_then(|declaration| self.name(declaration, "simple_identifier")),
                 "function_declaration" => self.name(member, "simple_identifier"),
                 _ => self.name(member, "type_identifier"),
@@ -453,10 +422,7 @@ impl<'s> Lowerer<'s> {
                 continue;
             }
             if member.kind() == "companion_object" {
-                for inner in children(*member)
-                    .filter(|part| part.kind() == "class_body")
-                    .flat_map(children)
-                {
+                for inner in children_of(*member, &CLASS_BODIES).flat_map(children) {
                     add(&mut class, inner, true);
                 }
                 continue;
@@ -477,7 +443,7 @@ impl<'s> Lowerer<'s> {
         constructor: &[String],
         parts: &mut Vec<ir::Node>,
     ) {
-        let at = line(member);
+        let at = line_of(member);
         match member.kind() {
             "property_declaration" => {
                 self.property(member, Some(owner), place, constructor, parts);
@@ -488,10 +454,7 @@ impl<'s> Lowerer<'s> {
             }
             "type_alias" => self.type_alias(member, Some(owner)),
             "companion_object" => {
-                for inner in children(member)
-                    .filter(|part| part.kind() == "class_body")
-                    .flat_map(children)
-                {
+                for inner in children_of(member, &CLASS_BODIES).flat_map(children) {
                     self.member(inner, owner, Place::Static, &[], parts);
                 }
             }
@@ -527,7 +490,7 @@ impl<'s> Lowerer<'s> {
                 }
                 self.code.end(saved);
                 if !values.is_empty() {
-                    parts.push(tree(Kind::Other, at, name, values));
+                    parts.push(ir::Node::tree(Kind::Other, at, name, values));
                 }
             }
             _ => {}
@@ -536,7 +499,7 @@ impl<'s> Lowerer<'s> {
 
     /// `constructor(x: Int) : this(...) { }`, named `<init>`.
     fn secondary_constructor(&mut self, node: Node<'_>, owner: usize) {
-        let at = line(node);
+        let at = line_of(node);
         let index = self.declare("<init>", DefKind::Function, Some(owner), node);
         let annotations = self.annotations(node);
         let saved = self.code.begin(false);
@@ -550,16 +513,16 @@ impl<'s> Lowerer<'s> {
                     variadic = self.variadic(part);
                 }
                 "constructor_delegation_call" => {
-                    let delegate = if has_token(part, self.source, "super") {
+                    let delegate = if has_child(part, "super") {
                         "super"
                     } else {
                         "this"
                     };
-                    let mut call = vec![ir::Node::named(Kind::Local, line(part), delegate)];
+                    let mut call = vec![ir::Node::named(Kind::Local, line_of(part), delegate)];
                     for arguments in children(part) {
                         call.extend(self.arguments(arguments));
                     }
-                    body.push(ir::Node::new(Kind::Call, line(part)).with(call));
+                    body.push(ir::Node::new(Kind::Call, line_of(part)).with(call));
                 }
                 "statements" => body.push(self.braced(node)),
                 _ => {}
@@ -578,7 +541,7 @@ impl<'s> Lowerer<'s> {
     /// What an `override` satisfies, when `node` is marked one.
     fn implements(&self, node: Node<'_>) -> Option<ir::Type> {
         self.has_modifier(node, "override")
-            .then(|| self.code.overridden(line(node), "Any"))
+            .then(|| self.code.overridden(line_of(node), "Any"))
             .flatten()
     }
 
@@ -653,29 +616,23 @@ impl<'s> Lowerer<'s> {
     /// `context(store: Store)`: locals of the function's body, of their types.
     /// Callers pass them from their own context.
     fn context_parameters(&mut self, node: Node<'_>) {
-        let parameters: Vec<Node<'_>> = children(node)
-            .filter(|child| child.kind() == "modifiers")
-            .flat_map(children)
+        let parameters = modifiers(node)
             .filter(|modifier| modifier.kind() == "context_receiver")
-            .flat_map(children)
-            .filter(|parameter| parameter.kind() == "parameter")
-            .collect();
+            .flat_map(|receiver| children_of(receiver, &["parameter"]));
         for parameter in parameters {
             let Some(name) = self.name(parameter, "simple_identifier") else {
                 continue;
             };
-            let ty = children(parameter)
-                .find(|part| TYPES.contains(&part.kind()))
-                .map(|ty| self.ty(ty));
+            let ty = self.type_in(parameter);
             self.code.bind(name, ty, None);
         }
     }
 
     /// `{ ... }`, or `= value`, which returns it.
     pub fn function_body(&mut self, body: Node<'_>) -> ir::Node {
-        let at = line(body);
+        let at = line_of(body);
         match children(body).next() {
-            Some(value) if has_token(body, self.source, "=") => {
+            Some(value) if has_child(body, "=") => {
                 let value = self.expr(value);
                 ir::Node::new(Kind::Return, at).with(vec![value])
             }
@@ -702,17 +659,13 @@ impl<'s> Lowerer<'s> {
                     spread |= children(part).any(|modifier| self.text(modifier) == "vararg")
                 }
                 "parameter" => {
-                    let inner: Vec<Node<'_>> = children(part).collect();
                     let Some(name) = self.name(part, "simple_identifier") else {
                         continue;
                     };
                     let name = name.to_owned();
-                    let mut ty = inner
-                        .iter()
-                        .find(|part| TYPES.contains(&part.kind()))
-                        .map(|ty| self.ty(*ty));
+                    let mut ty = self.type_in(part);
                     if std::mem::take(&mut spread) {
-                        ty = ty.map(|ty| expr::array_of(ty, line(part)));
+                        ty = ty.map(|ty| expr::array_of(ty, line_of(part)));
                     }
                     self.code.declare(&name);
                     params.push(ir::Param {
@@ -746,8 +699,7 @@ impl<'s> Lowerer<'s> {
         constructor: &[String],
         parts: &mut Vec<ir::Node>,
     ) {
-        let Some(declaration) = children(node).find(|part| part.kind() == "variable_declaration")
-        else {
+        let Some(declaration) = child_of(node, &["variable_declaration"]) else {
             return;
         };
         let Some(name) = self.name(declaration, "simple_identifier") else {
@@ -758,14 +710,11 @@ impl<'s> Lowerer<'s> {
         // Without a type written, what follows `=` says it; what follows
         // `by` holds the value, and is not it.
         let delegated = children(node).any(|part| part.kind() == "property_delegate");
-        let ty = children(declaration)
-            .find(|part| TYPES.contains(&part.kind()))
-            .map(|ty| self.ty(ty))
-            .or_else(|| {
-                value
-                    .filter(|_| !delegated)
-                    .and_then(|value| self.value_type(value))
-            });
+        let ty = self.type_in(declaration).or_else(|| {
+            value
+                .filter(|_| !delegated)
+                .and_then(|value| self.value_type(value))
+        });
         let accessors = accessors(node);
         let getter = accessors
             .iter()
@@ -864,9 +813,7 @@ impl<'s> Lowerer<'s> {
         };
         let index = self.declare(name, DefKind::Type, owner, node);
         let bounds = self.type_parameters(node);
-        let ty = children(node)
-            .find(|part| TYPES.contains(&part.kind()))
-            .map(|ty| self.ty(ty));
+        let ty = self.type_in(node);
         let def = &mut self.out.decls[index].def;
         def.ty = ty;
         def.bounds = bounds;
@@ -891,7 +838,7 @@ impl<'s> Lowerer<'s> {
             }
         }
         self.code.leave_class();
-        ir::Node::named(Kind::Other, line(body), "class").with(parts)
+        ir::Node::named(Kind::Other, line_of(body), "class").with(parts)
     }
 }
 
@@ -923,4 +870,8 @@ fn accessors(node: Node<'_>) -> Vec<Node<'_>> {
         next = sibling.next_named_sibling();
     }
     found
+}
+
+fn modifiers(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    children_of(node, &["modifiers"]).flat_map(children)
 }

@@ -307,7 +307,8 @@ public final class Box {
     fn find_any<'a>(node: &'a crate::ir::Node, pred: &dyn Fn(&crate::ir::Node) -> bool) -> bool {
         pred(node) || node.children.iter().any(|c| find_any(c, pred))
     }
-    assert!(find_any(body, &|n| n.kind == Kind::Lit && n.name() == "str"));
+    assert!(find_any(body, &|n| n.kind == Kind::Lit
+        && n.name() == "\"count={} {}\""));
     assert!(find_any(body, &|n| n.kind == Kind::View && n.name() == "as"));
     assert!(find_any(body, &|n| n.kind == Kind::Op && n.name() == "as?"));
     assert!(find_any(body, &|n| n.kind == Kind::Op && n.name() == "is"));

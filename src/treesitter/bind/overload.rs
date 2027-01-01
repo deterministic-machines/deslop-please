@@ -9,7 +9,6 @@
 use std::collections::HashMap;
 
 use crate::ir::DefKind;
-use crate::language::Language;
 use crate::tree::NodeId;
 use crate::treesitter::lowered::{Decl, Lowered};
 
@@ -71,7 +70,7 @@ impl Binder {
         );
         let mut sets: HashMap<Key, Vec<Overload>> = HashMap::new();
         for (index, file) in files.iter().enumerate() {
-            if !matches!(file.language, Language::Java | Language::Kotlin) {
+            if !file.language.is_jvm() {
                 continue;
             }
             for (at, decl) in file.decls.iter().enumerate() {

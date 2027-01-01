@@ -23,7 +23,6 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -31,27 +30,15 @@ use tree_sitter::Node;
 
 use crate::ir::{self, DefKind, Kind};
 use crate::language::Language;
-use crate::treesitter::lang::{DiscoveredFile, named_children};
+use crate::treesitter::lang::DiscoveredFile;
 use crate::treesitter::line_count;
-use crate::treesitter::lowered::{Binding, Decl, Init, Lowered, Scope};
+use crate::treesitter::lowered::{Binding, Decl, Init, Lowered, Scope, unasked};
+use crate::treesitter::syntax::{
+    self, all_of, child_of, children, children_of, has_child, line_of,
+};
 
 use self::expr::Role;
-use self::scope::Scopes;
-
-thread_local! {
-    static TYPESCRIPT: RefCell<tree_sitter::Parser> =
-        RefCell::new(parser(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()));
-    static TSX: RefCell<tree_sitter::Parser> =
-        RefCell::new(parser(tree_sitter_typescript::LANGUAGE_TSX.into()));
-}
-
-fn parser(language: tree_sitter::Language) -> tree_sitter::Parser {
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&language)
-        .expect("tree-sitter-typescript is a linked language");
-    parser
-}
+use self::scope::{Scopes, bound_by};
 
 /// What a declaration that is a def may be.
 const DECLARATIONS: [&str; 11] = [
@@ -87,15 +74,11 @@ pub(crate) fn lower(file: &DiscoveredFile, source: &str, tsx: bool) -> Lowered {
         file.is_test,
         line_count(source),
     );
-    let parse = |parser: &RefCell<tree_sitter::Parser>| parser.borrow_mut().parse(source, None);
-    let tree = if tsx {
-        TSX.with(parse)
-    } else {
-        TYPESCRIPT.with(parse)
+    let grammar = match tsx {
+        true => tree_sitter_typescript::LANGUAGE_TSX,
+        false => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
     };
-    let Some(tree) = tree else {
-        return lowered;
-    };
+    let tree = syntax::parse(grammar, source);
     let root = tree.root_node();
     let mut lowerer = Lowerer {
         source,
@@ -122,32 +105,6 @@ struct Lowerer<'s, 't> {
     /// Classes and enums, by the text they span: what a member is written in.
     parents: Vec<(Range<usize>, usize)>,
     out: Lowered,
-}
-
-/// The named children of `node` that are code, comments left out.
-fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    named_children(node).filter(|child| !matches!(child.kind(), "comment" | "hash_bang_line"))
-}
-
-/// Every node under `node` of one of `kinds`, in the order they are written.
-fn all_of<'t>(node: Node<'t>, kinds: &[&str]) -> Vec<Node<'t>> {
-    let mut found = Vec::new();
-    let mut stack = vec![node];
-    while let Some(current) = stack.pop() {
-        if kinds.contains(&current.kind()) {
-            found.push(current);
-        }
-        let mut next: Vec<Node<'_>> = children(current).collect();
-        next.reverse();
-        stack.extend(next);
-    }
-    found
-}
-
-/// Whether `node` has a token of `kind` among its children.
-fn has_token(node: Node<'_>, kind: &str) -> bool {
-    let mut cursor = node.walk();
-    node.children(&mut cursor).any(|child| child.kind() == kind)
 }
 
 /// Whether a declaration is a def: written in the program, an `export`, a
@@ -178,7 +135,7 @@ fn export_flags(node: Node<'_>) -> (bool, bool) {
         };
         match parent.kind() {
             "ambient_declaration" => current = parent,
-            "export_statement" => return (true, has_token(parent, "default")),
+            "export_statement" => return (true, has_child(parent, "default")),
             _ => return (false, false),
         }
     }
@@ -200,10 +157,6 @@ impl<'s, 't> Lowerer<'s, 't> {
         self.source.get(node.byte_range()).unwrap_or("")
     }
 
-    fn line(&self, node: Node<'_>) -> u32 {
-        (node.start_position().row as u32).saturating_add(1)
-    }
-
     fn file(&mut self, root: Node<'t>) {
         for node in all_of(root, &["namespace_import"]) {
             if let Some(alias) = children(node).next() {
@@ -222,13 +175,10 @@ impl<'s, 't> Lowerer<'s, 't> {
             decl.def.body = contents.body;
             decl.bindings = contents.bindings;
         }
-        let mut parts = Vec::new();
-        for statement in children(root) {
-            self.statement(statement, &mut parts);
-        }
+        let parts = self.statements(root);
         self.out
             .bodies
-            .push((Scope::File, ir::Node::new(Kind::Block, 1).with(parts)));
+            .push((Scope::File, ir::Node::block(1, parts)));
     }
 
     /// A property's name: a string's value, a computed name's text inside
@@ -259,7 +209,7 @@ impl<'s, 't> Lowerer<'s, 't> {
     fn push(&mut self, name: &str, kind: DefKind, node: Node<'t>, parent: Option<usize>) -> usize {
         let mut def = ir::Def::new(String::new(), kind, name);
         def.file = Some(self.out.path.clone());
-        def.line = self.line(node);
+        def.line = line_of(node);
         def.test = self.out.test;
         if kind == DefKind::Type && CLASSES.contains(&node.kind()) {
             def.instances = Some(ir::Sharing::Object);
@@ -445,7 +395,7 @@ impl<'s, 't> Lowerer<'s, 't> {
         // instance it gets as `this`; a computed or a static one is a method.
         let constructor = node.kind() == "method_definition"
             && name.kind() != "computed_property_name"
-            && !has_token(node, "static");
+            && !has_child(node, "static");
         let name = self.property_name(name);
         let index = self.push(&name, DefKind::Function, node, Some(parent));
         self.out.decls[index].def.constructor = constructor && name == "constructor";
@@ -480,7 +430,7 @@ impl<'s, 't> Lowerer<'s, 't> {
                 continue;
             };
             if let Some(value) = declarator.child_by_field_name("value") {
-                if self.is_require(value) {
+                if self.required(value).is_some() {
                     continue;
                 }
                 if FUNCTION_VALUES.contains(&value.kind()) {
@@ -526,16 +476,13 @@ impl<'s, 't> Lowerer<'s, 't> {
         }
     }
 
-    /// `require('./m')`.
-    fn is_require(&self, value: Node<'_>) -> bool {
-        value.kind() == "call_expression"
-            && value
-                .child_by_field_name("function")
-                .is_some_and(|f| f.kind() == "identifier" && self.text(f) == "require")
-            && value
-                .child_by_field_name("arguments")
-                .and_then(|arguments| children(arguments).next())
-                .is_some_and(|argument| argument.kind() == "string")
+    /// What `value` requires, when it is a `require('./m')`.
+    fn required<'n>(&self, value: Node<'n>) -> Option<Node<'n>> {
+        let function = value.child_by_field_name("function")?;
+        let requires = value.kind() == "call_expression"
+            && function.kind() == "identifier"
+            && self.text(function) == "require";
+        child_of(value.child_by_field_name("arguments")?, &["string"]).filter(|_| requires)
     }
 
     // -------------------------------------------------------------- contents
@@ -546,17 +493,15 @@ impl<'s, 't> Lowerer<'s, 't> {
         match self.out.decls[index].def.kind {
             DefKind::Function => self.function_contents(index, node),
             DefKind::Field => Contents {
-                ty: node.child_by_field_name("type").map(|ty| self.ty(ty)),
+                ty: self.ty_at(node, "type"),
                 annotations: self.decorators(node),
-                body: node
-                    .child_by_field_name("value")
-                    .map(|value| self.expr(value, Role::Plain)),
+                body: self.expr_at(node, "value"),
                 ..Contents::default()
             },
             DefKind::Constant => Contents {
                 ty: node
                     .child_by_field_name("type")
-                    .map(|ty| types::unasked(self.ty(ty))),
+                    .map(|ty| unasked(self.ty(ty))),
                 ..Contents::default()
             },
             DefKind::Type => self.type_contents(node),
@@ -566,13 +511,9 @@ impl<'s, 't> Lowerer<'s, 't> {
 
     /// The decorators written on `node` itself.
     fn decorators(&mut self, node: Node<'_>) -> Vec<ir::Node> {
-        let mut found = Vec::new();
-        for child in children(node) {
-            if child.kind() == "decorator" {
-                found.extend(children(child).map(|d| self.expr(d, Role::Plain)));
-            }
-        }
-        found
+        children_of(node, &["decorator"])
+            .flat_map(|decorator| self.exprs(decorator))
+            .collect()
     }
 
     /// A class's, an interface's, an enum's, a type alias's or a
@@ -582,7 +523,7 @@ impl<'s, 't> Lowerer<'s, 't> {
         if let Some(generics) = node.child_by_field_name("type_parameters") {
             contents.bounds = self.generic_bounds(generics);
         }
-        let line = self.line(node);
+        let line = line_of(node);
         let mut parts = Vec::new();
         match node.kind() {
             "class_declaration" | "abstract_class_declaration" | "class" => {
@@ -603,11 +544,11 @@ impl<'s, 't> Lowerer<'s, 't> {
                     }
                 }
                 if let Some(body) = node.child_by_field_name("body") {
-                    contents.ty = Some(types::applied("{}", self.line(body), self.types(body)));
+                    contents.ty = Some(types::applied("{}", line_of(body), self.types(body)));
                 }
             }
             "type_alias_declaration" => {
-                contents.ty = node.child_by_field_name("value").map(|ty| self.ty(ty));
+                contents.ty = self.ty_at(node, "value");
             }
             "enum_declaration" => {
                 if let Some(body) = node.child_by_field_name("body") {
@@ -616,13 +557,11 @@ impl<'s, 't> Lowerer<'s, 't> {
             }
             _ => {
                 if let Some(body) = node.child_by_field_name("body") {
-                    for statement in children(body) {
-                        self.statement(statement, &mut parts);
-                    }
+                    parts.extend(self.statements(body));
                 }
             }
         }
-        contents.body = Some(ir::Node::new(Kind::Block, line).with(parts));
+        contents.body = Some(ir::Node::block(line, parts));
         contents
     }
 
@@ -642,7 +581,7 @@ impl<'s, 't> Lowerer<'s, 't> {
                         .map(|value| self.expr(value, Role::Plain))
                         .collect();
                     let mut extends =
-                        ir::Node::named(Kind::Other, self.line(clause), "extends").with(values);
+                        ir::Node::named(Kind::Other, line_of(clause), "extends").with(values);
                     extends.ty = self.type_arguments(clause);
                     parts.push(extends);
                 }
@@ -675,7 +614,7 @@ impl<'s, 't> Lowerer<'s, 't> {
             ) else {
                 continue;
             };
-            let line = self.line(member);
+            let line = line_of(member);
             let target = ir::Node::named(Kind::Name, line, self.property_name(name));
             let value = self.expr(value, Role::Plain);
             values.push(ir::Node::new(Kind::Assign, line).with(vec![target, value]));
@@ -687,7 +626,7 @@ impl<'s, 't> Lowerer<'s, 't> {
     fn function_contents(&mut self, index: usize, node: Node<'_>) -> Contents {
         let mut contents = Contents::default();
         let method = self.out.decls[index].parent.is_some();
-        if method && !has_token(node, "static") {
+        if method && !has_child(node, "static") {
             contents.params.push(ir::Param {
                 name: "this".to_owned(),
                 ty: None,
@@ -699,9 +638,7 @@ impl<'s, 't> Lowerer<'s, 't> {
         let (params, decorators) = self.parameters(node);
         contents.params.extend(params);
         contents.annotations.extend(decorators);
-        contents.ty = node
-            .child_by_field_name("return_type")
-            .map(|ty| self.ty(ty));
+        contents.ty = self.ty_at(node, "return_type");
         if let Some(generics) = node.child_by_field_name("type_parameters") {
             contents.bounds = self.generic_bounds(generics);
         }
@@ -740,10 +677,7 @@ impl<'s, 't> Lowerer<'s, 't> {
             ) {
                 continue;
             }
-            let Some(pattern) = parameter
-                .child_by_field_name("pattern")
-                .or_else(|| parameter.child_by_field_name("name"))
-            else {
+            let Some(pattern) = bound_by(parameter) else {
                 continue;
             };
             let name = match pattern.kind() {
@@ -754,15 +688,13 @@ impl<'s, 't> Lowerer<'s, 't> {
                 _ => self.text(pattern).to_owned(),
             };
             let field = self.defs.contains_key(&parameter.id());
-            let mut ty = parameter.child_by_field_name("type").map(|ty| self.ty(ty));
+            let mut ty = self.ty_at(parameter, "type");
             let mut default = None;
             if field {
-                ty = ty.map(types::unasked);
+                ty = ty.map(unasked);
             } else {
                 decorators.extend(self.decorators(parameter));
-                default = parameter
-                    .child_by_field_name("value")
-                    .map(|value| self.expr(value, Role::Plain));
+                default = self.expr_at(parameter, "value");
             }
             params.push(ir::Param {
                 name,
@@ -802,7 +734,7 @@ impl<'s, 't> Lowerer<'s, 't> {
             };
             let declared = declarator
                 .child_by_field_name("type")
-                .map(|ty| types::unasked(self.ty(ty)));
+                .map(|ty| unasked(self.ty(ty)));
             let init = declarator
                 .child_by_field_name("value")
                 .map(|value| Init::Value(self.expr(value, Role::Plain)));
@@ -818,5 +750,5 @@ impl<'s, 't> Lowerer<'s, 't> {
 
 /// `constructor(private items: Item[])`: a parameter that is a field.
 fn is_parameter_field(node: Node<'_>) -> bool {
-    has_token(node, "accessibility_modifier") || has_token(node, "readonly")
+    has_child(node, "accessibility_modifier") || has_child(node, "readonly")
 }

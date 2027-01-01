@@ -194,7 +194,37 @@ pub struct Type {
     pub query: Option<Box<Node>>,
 }
 
+impl Param {
+    /// Whether its type is a reference to read through.
+    pub fn is_reference(&self) -> bool {
+        let form = self.ty.as_ref().and_then(|ty| ty.form);
+        form == Some(Form::Reference)
+    }
+}
+
+/// The last name of a path written with `::`.
+pub fn last(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path)
+}
+
+/// Whether a type of this name is declared somewhere, unlike `[]`, `*` and
+/// what is made of other types where it is written, as Go's `map` is.
+pub fn is_declared_name(name: &str) -> bool {
+    let made = matches!(name, "map" | "chan" | "fn" | "struct" | "interface");
+    !made
+        && name.starts_with(|first: char| first.is_alphabetic() || first == '_')
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
 impl Type {
+    /// Whether it is a reference or a pointer.
+    pub fn points(&self) -> bool {
+        matches!(
+            self.form,
+            Some(Form::Reference | Form::MutableReference | Form::Pointer)
+        )
+    }
+
     pub fn new(name: impl Into<String>, line: u32) -> Type {
         Type {
             name: name.into(),
@@ -215,6 +245,17 @@ impl Type {
     pub fn shared(mut self, sharing: Sharing) -> Type {
         self.sharing = Some(sharing);
         self
+    }
+
+    /// The types it is applied to, without its lifetimes.
+    pub fn held(&self) -> impl Iterator<Item = &Type> {
+        let types = self.args.iter();
+        types.filter(|arg| arg.form != Some(Form::Lifetime))
+    }
+
+    /// Whether it is one name, and not a path or applied to something.
+    pub fn is_bare(&self) -> bool {
+        !self.name.contains('.') && self.args.is_empty()
     }
 
     /// It and every type inside it, outermost first.
@@ -282,6 +323,32 @@ impl Node {
         self
     }
 
+    /// A node of `kind` named `name`, holding `children`.
+    pub fn tree(kind: Kind, line: u32, name: &str, children: Vec<Node>) -> Node {
+        Node::named(kind, line, name).with(children)
+    }
+
+    pub fn block(line: u32, parts: Vec<Node>) -> Node {
+        Node::new(Kind::Block, line).with(parts)
+    }
+
+    /// What `parts` are as one node: the only one, or a block of them.
+    pub fn joined(line: u32, parts: Vec<Node>) -> Node {
+        match <[Node; 1]>::try_from(parts) {
+            Ok([only]) => only,
+            Err(parts) => Node::block(line, parts),
+        }
+    }
+
+    /// `parts`, or an empty block where there are none: what is run is there
+    /// though it does nothing.
+    pub fn or_nothing(line: u32, parts: Vec<Node>) -> Vec<Node> {
+        match parts.is_empty() {
+            true => vec![Node::new(Kind::Block, line)],
+            false => parts,
+        }
+    }
+
     /// The value inside grouping syntax, or the lowered parts of malformed syntax.
     pub fn ungroup(line: u32, parts: Vec<Node>) -> Node {
         match <[Node; 1]>::try_from(parts) {
@@ -296,8 +363,41 @@ impl Node {
         Node::new(Kind::Bind, line).with(value)
     }
 
+    /// What stands where a part is left out before another that is written:
+    /// the start of `..end`, or an element that a pattern does not name.
+    pub fn left_out(line: u32) -> Node {
+        Node::named(Kind::Other, line, "_")
+    }
+
     pub fn name(&self) -> &str {
         self.name.as_deref().unwrap_or_default()
+    }
+
+    /// Whether it is the first part of the node right above it, one of `kind`:
+    /// what a `call` calls, what a `field` is read from.
+    pub fn leads(&self, above: &[&Node], kind: Kind) -> bool {
+        above
+            .last()
+            .is_some_and(|parent| parent.kind == kind && self.is_first_of(parent))
+    }
+
+    /// Whether it is the first part of `parent`.
+    pub fn is_first_of(&self, parent: &Node) -> bool {
+        let first = parent.children.first();
+        first.is_some_and(|first| std::ptr::eq(first, self))
+    }
+
+    /// The local it is written on, when that is its first part.
+    pub fn on_local(&self) -> Option<&Node> {
+        let first = self.children.first()?;
+        (first.kind == Kind::Local).then_some(first)
+    }
+
+    /// The pattern and the body of an arm that tests a pattern.
+    pub fn as_arm(&self) -> Option<(&[Node], &Node)> {
+        let is_arm = self.kind == Kind::Other && self.name() == "arm";
+        let (body, pattern) = self.children.split_last()?;
+        is_arm.then_some((pattern, body))
     }
 }
 

@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use super::*;
+use crate::ir::Kind;
 use crate::tree::Tree;
 
 fn discovered(name: &str, is_test: bool) -> DiscoveredFile {
@@ -136,7 +137,10 @@ fn f_strings_keep_their_expressions_when_concatenated() {
         panic!("expected two string parts in {string:?}");
     };
     assert_eq!((prefix.kind, prefix.name()), (Kind::Lit, "'prefix'"));
-    assert_eq!((interpolated.kind, interpolated.name()), (Kind::Lit, "str"));
+    assert_eq!(
+        (interpolated.kind, interpolated.name()),
+        (Kind::Lit, "f'{}{}'")
+    );
     let names: Vec<_> = interpolated.children.iter().map(ir::Node::name).collect();
     assert_eq!(names, ["x", "y"]);
 }

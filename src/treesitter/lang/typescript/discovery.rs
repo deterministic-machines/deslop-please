@@ -2,15 +2,15 @@
 
 use std::path::{Path, PathBuf};
 
-use ignore::WalkBuilder;
 use serde_json::Value;
 
 use super::is_source_file;
 use crate::Error;
 use crate::tree::{NodeId, NodeKind};
+use crate::treesitter::lang::members::Members;
 use crate::treesitter::lang::{
-    DiscoveredFile, Language, WorkspaceLayout, matches_any_exclude, matches_any_glob, read_text,
-    relative_path,
+    DiscoveredFile, Language, WorkspaceLayout, file_stem, names_tests, read_text, relative_path,
+    walker,
 };
 
 /// Directories never descended into, whatever `.gitignore` says.
@@ -43,23 +43,15 @@ pub(super) fn discover(root: &Path, layout: &mut WorkspaceLayout) -> Result<(), 
 /// The workspace's packages, in a deterministic order.
 fn packages(root: &Path) -> Result<Vec<PackageDir>, Error> {
     let root_package = read_package_json(root)?;
-    let (mut includes, mut excludes) = workspace_patterns(root_package.as_ref());
-    let (pnpm_inc, pnpm_exc) = pnpm_patterns(root)?;
-    includes.extend(pnpm_inc);
-    excludes.extend(pnpm_exc);
-    includes.sort();
-    includes.dedup();
-    excludes.sort();
-    excludes.dedup();
-    if includes.is_empty() {
-        return Ok(vec![PackageDir {
-            name: package_name(root_package.as_ref(), root),
-            dir: root.to_path_buf(),
-        }]);
-    }
+    let mut members = Members::default();
+    add_listed(root_package.as_ref(), &mut members);
+    add_pnpm(root, &mut members)?;
     let mut packages = Vec::new();
-    for relative in expand_patterns(root, &includes, &excludes)? {
+    for relative in members.directories(root, is_skipped_directory)? {
         let dir = root.join(&relative);
+        if !dir.join("package.json").is_file() {
+            continue;
+        }
         let package = read_package_json(&dir)?;
         packages.push(PackageDir {
             name: package_name(package.as_ref(), &dir),
@@ -102,46 +94,27 @@ fn read_package_json(dir: &Path) -> Result<Option<Value>, Error> {
     Ok(Some(value))
 }
 
-/// npm, yarn, and pnpm workspace patterns (includes, excludes) from a root `package.json`.
-fn workspace_patterns(root_package: Option<&Value>) -> (Vec<String>, Vec<String>) {
-    let Some(workspaces) = root_package.and_then(|value| value.get("workspaces")) else {
-        return (Vec::new(), Vec::new());
+/// Adds the workspaces that a root `package.json` lists, as npm, yarn and
+/// pnpm read them.
+fn add_listed(root_package: Option<&Value>, members: &mut Members) {
+    let listed = match root_package.and_then(|value| value.get("workspaces")) {
+        Some(Value::Object(map)) => map.get("packages"),
+        listed => listed,
     };
-    let entries = match workspaces {
-        Value::Array(entries) => entries.as_slice(),
-        Value::Object(map) => match map.get("packages").and_then(Value::as_array) {
-            Some(entries) => entries.as_slice(),
-            None => return (Vec::new(), Vec::new()),
-        },
-        _ => return (Vec::new(), Vec::new()),
-    };
-    let (mut includes, mut excludes) = (Vec::new(), Vec::new());
-    for raw in entries.iter().filter_map(Value::as_str) {
-        let pattern = raw.trim().trim_end_matches('/');
-        if let Some(negated) = pattern.strip_prefix('!') {
-            let negated = negated.trim_start_matches("./").trim_end_matches('/');
-            if !negated.is_empty() {
-                excludes.push(negated.to_owned());
-            }
-        } else {
-            let pattern = pattern.trim_start_matches("./");
-            if !pattern.is_empty() {
-                includes.push(pattern.to_owned());
-            }
-        }
+    let entries = listed.and_then(Value::as_array).into_iter().flatten();
+    for pattern in entries.filter_map(Value::as_str) {
+        members.add(pattern);
     }
-    (includes, excludes)
 }
 
-/// Patterns (includes, excludes) listed under `packages:` in `pnpm-workspace.yaml`.
-fn pnpm_patterns(root: &Path) -> Result<(Vec<String>, Vec<String>), Error> {
+/// Adds what `pnpm-workspace.yaml` lists under `packages:`.
+fn add_pnpm(root: &Path, members: &mut Members) -> Result<(), Error> {
     let path = root.join("pnpm-workspace.yaml");
     if !path.is_file() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(());
     }
     let text = read_text(&path)
         .map_err(|e| Error::new(format!("cannot read `{}`: {e}", path.display())))?;
-    let (mut includes, mut excludes) = (Vec::new(), Vec::new());
     let mut in_packages = false;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -162,20 +135,9 @@ fn pnpm_patterns(root: &Path) -> Result<(Vec<String>, Vec<String>), Error> {
         else {
             continue;
         };
-        let item = unquote(item.trim()).trim_end_matches('/');
-        if let Some(negated) = item.strip_prefix('!') {
-            let negated = negated.trim_start_matches("./").trim_end_matches('/');
-            if !negated.is_empty() {
-                excludes.push(negated.to_owned());
-            }
-        } else {
-            let item = item.trim_start_matches("./");
-            if !item.is_empty() {
-                includes.push(item.to_owned());
-            }
-        }
+        members.add(unquote(item.trim()));
     }
-    Ok((includes, excludes))
+    Ok(())
 }
 
 fn unquote(text: &str) -> &str {
@@ -187,50 +149,6 @@ fn unquote(text: &str) -> &str {
         }
     }
     text
-}
-
-/// Directories matching the workspace globs (and not excluded) that hold a `package.json`.
-fn expand_patterns(
-    root: &Path,
-    includes: &[String],
-    excludes: &[String],
-) -> Result<Vec<String>, Error> {
-    let mut bounded = true;
-    let mut depth = 0;
-    for pattern in includes {
-        bounded &= !pattern.contains("**");
-        depth = depth.max(pattern.split('/').count());
-    }
-    let mut walk = WalkBuilder::new(root);
-    walk.standard_filters(true);
-    walk.follow_links(false);
-    walk.max_depth(bounded.then_some(depth));
-    walk.sort_by_file_path(|a, b| a.cmp(b));
-    walk.filter_entry(|entry| {
-        !(entry.file_type().is_some_and(|kind| kind.is_dir()) && is_skipped_directory(entry.path()))
-    });
-    let mut found = Vec::new();
-    for entry in walk.build() {
-        let entry =
-            entry.map_err(|e| Error::new(format!("cannot walk `{}`: {e}", root.display())))?;
-        if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let relative = relative_path(root, entry.path());
-        if relative.is_empty()
-            || !matches_any_glob(&relative, includes)
-            || matches_any_exclude(&relative, excludes)
-        {
-            continue;
-        }
-        if !entry.path().join("package.json").is_file() {
-            continue;
-        }
-        found.push(relative);
-    }
-    found.sort();
-    found.dedup();
-    Ok(found)
 }
 
 fn add_package(
@@ -263,10 +181,7 @@ fn add_files(
     package_id: NodeId,
     layout: &mut WorkspaceLayout,
 ) -> Result<(), Error> {
-    let mut walk = WalkBuilder::new(&package.dir);
-    walk.standard_filters(true);
-    walk.follow_links(false);
-    walk.sort_by_file_path(|a, b| a.cmp(b));
+    let mut walk = walker(&package.dir);
     walk.filter_entry(|entry| {
         !(entry.file_type().is_some_and(|kind| kind.is_dir()) && is_skipped_directory(entry.path()))
     });
@@ -329,16 +244,8 @@ fn is_barrel(file_name: &str) -> bool {
     file_stem(file_name) == "index"
 }
 
-fn file_stem(file_name: &str) -> &str {
-    file_name
-        .rsplit_once('.')
-        .map_or(file_name, |(stem, _)| stem)
-}
-
 fn is_test_directory(name: &str, depth: usize) -> bool {
-    name == "__tests__"
-        || name == "__mocks__"
-        || (depth == 0 && (name == "test" || name == "tests"))
+    matches!(name, "__tests__" | "__mocks__") || (depth == 0 && names_tests(name))
 }
 
 fn is_test_path(directories: &[&str], file_name: &str) -> bool {

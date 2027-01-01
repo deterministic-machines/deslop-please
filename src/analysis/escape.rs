@@ -15,6 +15,7 @@ use std::collections::HashMap;
 
 use super::code::{Code, Unresolved};
 use super::{ItemId, ItemKind, Language, Program, Wrapper};
+use crate::ir::last;
 
 pub(super) fn mark(program: &mut Program, code: &Code<'_>) {
     let unresolved = code.unresolved(program);
@@ -29,15 +30,12 @@ pub(super) fn mark(program: &mut Program, code: &Code<'_>) {
         if item.kind != ItemKind::Field || item.holds_nothing {
             continue;
         }
-        let Some(owner_type) = item
-            .parent
-            .filter(|&parent| program.items[parent.index()].kind == ItemKind::Type)
-        else {
+        let Some(owner_type) = program.type_around(field) else {
             continue;
         };
         let language = program.tree.node(item.owner).language;
         let def = code.index.def(field);
-        let bare = bare(&item.name);
+        let bare = last(&item.name);
         let escapes = (matches!(
             language,
             Some(
@@ -96,17 +94,12 @@ fn seen_from(
     }
 }
 
-/// `items` for `RunQueue::items`.
-fn bare(name: &str) -> &str {
-    name.rsplit("::").next().unwrap_or(name)
-}
-
 /// The bare names of the wrappers that hand each field out, forwarders that
 /// relay to an accessor or another forwarder too.
 fn field_wrappers(program: &Program) -> HashMap<ItemId, Vec<String>> {
     let mut field_wrappers: HashMap<ItemId, Vec<String>> = HashMap::new();
     for &wrapper in program.wrappers.keys() {
-        let name = bare(&program.items[wrapper.index()].name);
+        let name = last(&program.items[wrapper.index()].name);
         if name.is_empty() {
             continue;
         }

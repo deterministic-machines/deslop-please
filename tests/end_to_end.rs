@@ -123,10 +123,12 @@ fn configured_keys(workspace: &Path, flags: &[&str]) -> Vec<String> {
     keys
 }
 
-/// The keys of `family`'s base, or of one of its variants.
+/// The keys of `family`'s base, or of one of its variants, for what they say
+/// of its structure.
 fn variant_keys(family: &str, variant: Option<&str>) -> Vec<String> {
     let test = format!("{family}-{}", variant.unwrap_or("base"));
-    keys(&workspace(family, variant, &test))
+    let workspace = workspace(family, variant, &test);
+    configured_keys(&workspace, &["--ignore", "repeated-logic"])
 }
 
 #[test]
@@ -177,7 +179,7 @@ fn json_output_reports_diagnostics() {
     assert_eq!(value["diagnostics"], serde_json::json!([]));
 
     let leak_workspace = workspace("field_leak", None, "json-field-leak");
-    let result = run(&leak_workspace, &["--json"]);
+    let result = run(&leak_workspace, &["--json", "--ignore", "repeated-logic"]);
     assert_eq!(result.code, Some(1));
     let value: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
     assert_eq!(value["ok"], false);
@@ -206,12 +208,12 @@ fn sarif_output_reports_diagnostics() {
     assert_eq!(run_obj["tool"]["driver"]["name"], TOOL);
     assert_eq!(
         run_obj["tool"]["driver"]["rules"].as_array().unwrap().len(),
-        8
+        9
     );
     assert_eq!(run_obj["results"], serde_json::json!([]));
 
     let leak_workspace = workspace("field_leak", None, "sarif-field-leak");
-    let result = run(&leak_workspace, &["--sarif"]);
+    let result = run(&leak_workspace, &["--sarif", "--ignore", "repeated-logic"]);
     assert_eq!(result.code, Some(1));
     let value: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
     let results = value["runs"][0]["results"].as_array().unwrap();
@@ -575,7 +577,41 @@ fn work_is_repeated_when_one_result_would_do_for_both_times() {
     let twice = twice.map(|caller| {
         format!("repeated-work repeated_work::twice::{caller} -> repeated_work::work::words")
     });
-    assert_eq!(keys(&workspace), twice);
+    assert_eq!(
+        configured_keys(&workspace, &["--ignore", "repeated-logic"]),
+        twice
+    );
+}
+
+#[test]
+fn logic_is_repeated_when_one_name_would_do_for_each_place_it_is_written() {
+    let workspace = workspace("repeated_logic", None, "repeated_logic");
+    let report = run(&workspace, &[]);
+    assert!(report.stdout.contains(
+        "error[repeated-logic]: `repeated_logic::repeated::page_of` is `at - at % PAGE`, \
+         which is written out in 2 places more\n\
+         \x20 --> src/repeated.rs:23:1\n\
+         \x20 = note: src/repeated.rs:13:1: `repeated_logic::repeated::page_of`\n\
+         \x20 = note: src/repeated.rs:17:1: `repeated_logic::repeated::of_a_field`\n\
+         \x20 = note: src/repeated.rs:23:1: `repeated_logic::repeated::through_a_local`\n\
+         \x20   at - at % PAGE\n\
+         \x20     ┣━▶ 13  page_of\n\
+         \x20     ┣━▶ 17  of_a_field\n\
+         \x20     ┗━▶ 23  through_a_local\n"
+    ));
+    // All of `repeated`, and nothing of `apart`.
+    assert_eq!(
+        keys(&workspace),
+        [
+            "repeated-logic a - a % PAGE",
+            "repeated-logic a.state == State::Idle && a.owner.is_none() && a.left > 0",
+            "repeated-logic if a.closing && a.queue.is_empty() \
+             { self.by_id.remove(&b); self.gone.push(b) }",
+            "repeated-logic let a = b.first()?.trim(); a.split(' ').next().map(str::to_lowercase)",
+            "repeated-logic match a { Some(a) => self.until(a), None => self.for_good() }",
+            "repeated-logic matches!(a, State::Idle | State::Failed(_) | State::Done)",
+        ]
+    );
 }
 
 #[test]
@@ -681,7 +717,7 @@ fn the_allow_file_suppresses_only_existing_entries_and_notes_what_is_fixed() {
     copy_directory(&real, &workspace);
     let fixed = run(&workspace, &["--allow", allow]);
     assert_eq!(fixed.code, Some(0));
-    assert!(fixed.stdout.contains("2 allowed entries"));
+    assert!(fixed.stdout.contains("3 allowed entries"));
     assert!(fixed.stdout.contains("now fixed"));
 
     let lib = workspace.join("src/lib.rs");
@@ -1015,6 +1051,7 @@ fn a_typescript_workspace_reports_its_cycles_tangles_and_leaks() {
             "field-leak web/src/queue/ring/Ring::items",
             "module-cycle web/src/clock,web/src/queue",
             "module-cycle web/src/kernel/tasks,web/src/kernel/timers",
+            "repeated-logic a.items.length - a.head",
             "tangle web/src/clock/tick,web/src/queue/ring/Ring",
         ]
     );

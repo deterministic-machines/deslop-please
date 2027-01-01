@@ -265,7 +265,7 @@ fn a_template_literal_holds_its_expressions() {
     let (_, function) = decl(&lowered, "f");
     let body = function.def.body.as_ref().unwrap();
     let string = &body.children[0].children[0];
-    assert_eq!((string.kind, string.name()), (Kind::Lit, "str"));
+    assert_eq!((string.kind, string.name()), (Kind::Lit, "`{} {}`"));
     let names: Vec<_> = string.children.iter().map(ir::Node::name).collect();
     assert_eq!(names, ["x", "y"]);
 }

@@ -22,28 +22,20 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 
 use tree_sitter::Node;
 
-use crate::ir::{self, DefKind, Kind};
+use crate::ir::{self, DefKind};
 use crate::language::Language;
 use crate::treesitter::lang::DiscoveredFile;
 use crate::treesitter::line_count;
-use crate::treesitter::lowered::{Binding, Decl, Import, ImportKind, Init, Lowered, Scope};
+use crate::treesitter::lowered::{
+    Binding, Decl, Import, ImportKind, Init, Lowered, Scope, shared, unasked,
+};
+use crate::treesitter::syntax::{self, all_of, children, line_of, listed};
 
 use self::scope::Scopes;
-
-thread_local! {
-    static PARSER: RefCell<tree_sitter::Parser> = RefCell::new({
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_go::LANGUAGE.into())
-            .expect("tree-sitter-go is a linked language");
-        parser
-    });
-}
 
 /// Go's predeclared functions: names no def of the workspace can have.
 const BUILTINS: &[&str] = &[
@@ -60,9 +52,7 @@ pub(crate) fn lower(file: &DiscoveredFile, source: &str) -> Lowered {
         file.is_test,
         line_count(source),
     );
-    let Some(tree) = PARSER.with(|parser| parser.borrow_mut().parse(source, None)) else {
-        return lowered;
-    };
+    let tree = syntax::parse(tree_sitter_go::LANGUAGE, source);
     let root = tree.root_node();
     let mut lowerer = Lowerer {
         source,
@@ -89,14 +79,6 @@ struct Lowerer<'s> {
     out: Lowered,
 }
 
-/// The named children of `node` that are code, comments left out.
-fn children(node: Node<'_>) -> Vec<Node<'_>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .filter(|child| child.kind() != "comment")
-        .collect()
-}
-
 /// The children of `node` under `field`, comments left out.
 fn field_children<'t>(node: Node<'t>, field: &str) -> Vec<Node<'t>> {
     let mut cursor = node.walk();
@@ -120,32 +102,13 @@ fn walk_outside_literals<'t>(node: Node<'t>, visit: &mut impl FnMut(Node<'t>)) {
     }
 }
 
-/// Every node under `node` of one of `kinds`, in the order they are written.
-fn all_of<'t>(node: Node<'t>, kinds: &[&str]) -> Vec<Node<'t>> {
-    let mut found = Vec::new();
-    let mut stack = vec![node];
-    while let Some(current) = stack.pop() {
-        if kinds.contains(&current.kind()) {
-            found.push(current);
-        }
-        let mut next = children(current);
-        next.reverse();
-        stack.extend(next);
-    }
-    found
-}
-
 impl Lowerer<'_> {
     fn text(&self, node: Node<'_>) -> &str {
         self.source.get(node.byte_range()).unwrap_or("")
     }
 
-    fn line(&self, node: Node<'_>) -> u32 {
-        (node.start_position().row as u32).saturating_add(1)
-    }
-
     fn file(&mut self, root: Node<'_>) {
-        let top = children(root);
+        let top = listed(root);
         for node in &top {
             if node.kind() == "import_declaration" {
                 self.imports(*node);
@@ -161,10 +124,8 @@ impl Lowerer<'_> {
                         if matches!(spec.kind(), "type_spec" | "type_alias")
                             && let Some(index) = self.type_spec(spec)
                         {
-                            let holds = spec.child_by_field_name("type").is_some_and(|ty| {
-                                matches!(ty.kind(), "struct_type" | "interface_type")
-                            });
-                            if holds {
+                            let ty = spec.child_by_field_name("type");
+                            if ty.is_some_and(types::has_members) {
                                 holders.push((index, spec));
                             }
                         }
@@ -217,7 +178,7 @@ impl Lowerer<'_> {
     fn push(&mut self, name: &str, kind: DefKind, node: Node<'_>, parent: Option<usize>) -> usize {
         let mut def = ir::Def::new(String::new(), kind, name);
         def.file = Some(self.out.path.clone());
-        def.line = self.line(node);
+        def.line = line_of(node);
         def.test = self.out.test;
         def.exported = kind != DefKind::Impl && exported(name);
         self.out.decls.push(Decl {
@@ -245,8 +206,7 @@ impl Lowerer<'_> {
         let declared = node.child_by_field_name("type");
         // The fields and methods written anywhere in a struct or an
         // interface are its own defs.
-        self.members =
-            declared.is_some_and(|ty| matches!(ty.kind(), "struct_type" | "interface_type"));
+        self.members = declared.is_some_and(types::has_members);
         let mut bounds = self.type_parameters(node);
         if let Some(ty) = declared {
             match ty.kind() {
@@ -272,7 +232,6 @@ impl Lowerer<'_> {
             return Vec::new();
         };
         children(list)
-            .into_iter()
             .filter(|parameter| parameter.kind() == "type_parameter_declaration")
             .filter_map(|parameter| parameter.child_by_field_name("type"))
             .map(|constraint| self.ty(constraint))
@@ -287,17 +246,17 @@ impl Lowerer<'_> {
         let index = self.push(&name, DefKind::Function, node, None);
         let bounds = self.type_parameters(node);
         self.out.decls[index].def.bounds = bounds;
-        self.signature_and_body(node, index, Vec::new());
+        self.signature(node, index, None);
+        self.body(node, index);
     }
 
     /// A method, as an `impl` block for its receiver's type holding it. The
     /// block names nothing: the method's receiver names the type.
     fn method(&mut self, node: Node<'_>) {
-        let Some(parameter) = node.child_by_field_name("receiver").and_then(|list| {
-            children(list)
-                .into_iter()
-                .find(|child| child.kind() == "parameter_declaration")
-        }) else {
+        let Some(parameter) = node
+            .child_by_field_name("receiver")
+            .and_then(|list| children(list).find(|child| child.kind() == "parameter_declaration"))
+        else {
             return;
         };
         let (Some(receiver_type), Some(name)) = (
@@ -311,7 +270,7 @@ impl Lowerer<'_> {
             return;
         };
         let block = self.push(&type_name, DefKind::Impl, node, None);
-        self.out.decls[block].def.ty = Some(types::unasked(ty.clone()));
+        self.out.decls[block].def.ty = Some(unasked(ty.clone()));
         let name = self.text(name).to_owned();
         let index = self.push(&name, DefKind::Function, node, Some(block));
         let receiver_name = parameter
@@ -329,27 +288,32 @@ impl Lowerer<'_> {
             default: None,
         };
         let saved = self.receiver.replace(receiver_name);
-        self.signature_and_body(node, index, vec![receiver]);
+        self.signature(node, index, Some(receiver));
+        self.body(node, index);
         self.receiver = saved;
     }
 
-    /// A function's parameters after `params`, its results, its body, and
-    /// what it binds its locals to.
-    fn signature_and_body(&mut self, node: Node<'_>, index: usize, mut params: Vec<ir::Param>) {
+    /// A function's parameters after its `receiver`, and its results.
+    fn signature(&mut self, node: Node<'_>, index: usize, receiver: Option<ir::Param>) {
+        let mut params = Vec::from_iter(receiver);
         if let Some(list) = node.child_by_field_name("parameters") {
             params.extend(self.parameters(list));
         }
         let ty = node
             .child_by_field_name("result")
             .map(|result| self.results(result));
-        let body = node.child_by_field_name("body");
-        let bindings = body.map(|body| self.bindings(body)).unwrap_or_default();
-        let body = body.map(|body| self.expr(body));
         let def = &mut self.out.decls[index].def;
         def.params = params;
         def.ty = ty;
-        def.body = body;
-        self.out.decls[index].bindings = bindings;
+    }
+
+    /// A function's body, and what it binds its locals to.
+    fn body(&mut self, node: Node<'_>, index: usize) {
+        let Some(body) = node.child_by_field_name("body") else {
+            return;
+        };
+        self.out.decls[index].bindings = self.bindings(body);
+        self.out.decls[index].def.body = Some(self.expr(body));
     }
 
     /// The parameters of a list, one for each name; one named `_` for a
@@ -388,12 +352,10 @@ impl Lowerer<'_> {
                 });
                 continue;
             }
-            for (at, name) in names.into_iter().enumerate() {
+            for (name, ty) in names.into_iter().zip(shared(ty)) {
                 params.push(ir::Param {
                     name,
-                    ty: ty
-                        .clone()
-                        .map(|ty| if at == 0 { ty } else { types::unasked(ty) }),
+                    ty,
                     receiver: false,
                     passing: None,
                     default: None,
@@ -409,7 +371,7 @@ impl Lowerer<'_> {
         if result.kind() != "parameter_list" {
             return self.ty(result);
         }
-        let mut all = ir::Type::new("()", self.line(result)).formed(ir::Form::Results);
+        let mut all = ir::Type::new("()", line_of(result)).formed(ir::Form::Results);
         all.args = self
             .parameters(result)
             .into_iter()
@@ -422,22 +384,20 @@ impl Lowerer<'_> {
     /// declares. They share its type, which the first asks to bind, and the
     /// first holds its value.
     fn constants(&mut self, spec: Node<'_>) {
-        let ty = spec.child_by_field_name("type").map(|ty| self.ty(ty));
+        let ty = self.ty_at(spec, "type");
         let value = spec.child_by_field_name("value").map(|value| {
-            let values = children(value);
+            let values = listed(value);
             match values.as_slice() {
                 [one] => self.expr(*one),
                 _ => self.expr(value),
             }
         });
         let mut value = value;
-        for (at, name) in field_children(spec, "name").into_iter().enumerate() {
+        for (name, ty) in field_children(spec, "name").into_iter().zip(shared(ty)) {
             let name = self.text(name).to_owned();
             let index = self.push(&name, DefKind::Constant, spec, None);
             let def = &mut self.out.decls[index].def;
-            def.ty = ty
-                .clone()
-                .map(|ty| if at == 0 { ty } else { types::unasked(ty) });
+            def.ty = ty;
             def.body = value.take();
         }
     }
@@ -446,7 +406,7 @@ impl Lowerer<'_> {
     /// each name it declares; an embedded field is named by its type.
     fn field(&mut self, node: Node<'_>, owner: usize) {
         self.members = true;
-        let ty = node.child_by_field_name("type").map(|ty| self.ty(ty));
+        let ty = self.ty_at(node, "type");
         self.members = false;
         let mut names: Vec<String> = field_children(node, "name")
             .into_iter()
@@ -457,11 +417,9 @@ impl Lowerer<'_> {
         {
             names.push(embedded);
         }
-        for (at, name) in names.into_iter().enumerate() {
+        for (name, ty) in names.into_iter().zip(shared(ty)) {
             let index = self.push(&name, DefKind::Field, node, Some(owner));
-            self.out.decls[index].def.ty = ty
-                .clone()
-                .map(|ty| if at == 0 { ty } else { types::unasked(ty) });
+            self.out.decls[index].def.ty = ty;
         }
     }
 
@@ -473,24 +431,16 @@ impl Lowerer<'_> {
         };
         let name = self.text(name).to_owned();
         let index = self.push(&name, DefKind::Function, node, Some(owner));
-        let mut params = vec![ir::Param {
+        let receiver = ir::Param {
             name: "_".to_owned(),
             ty: None,
             receiver: true,
             passing: None,
             default: None,
-        }];
+        };
         self.members = true;
-        if let Some(list) = node.child_by_field_name("parameters") {
-            params.extend(self.parameters(list));
-        }
-        let ty = node
-            .child_by_field_name("result")
-            .map(|result| self.results(result));
+        self.signature(node, index, Some(receiver));
         self.members = false;
-        let def = &mut self.out.decls[index].def;
-        def.params = params;
-        def.ty = ty;
     }
 
     // -------------------------------------------------------------- imports
@@ -573,8 +523,8 @@ impl Lowerer<'_> {
             ) else {
                 continue;
             };
-            let names = children(left);
-            let values = children(right);
+            let names = listed(left);
+            let values = listed(right);
             for (at, name) in names.iter().enumerate() {
                 if name.kind() != "identifier" {
                     continue;
@@ -595,10 +545,10 @@ impl Lowerer<'_> {
             }
         }
         for spec in specs {
-            let declared = spec.child_by_field_name("type").map(|ty| self.ty(ty));
+            let declared = self.ty_at(spec, "type");
             let values = spec
                 .child_by_field_name("value")
-                .map(children)
+                .map(listed)
                 .unwrap_or_default();
             for (at, name) in field_children(spec, "name").into_iter().enumerate() {
                 let init = values.get(at).map(|value| Init::Value(self.expr(*value)));
@@ -633,9 +583,4 @@ fn is_major_version(segment: &str) -> bool {
         .filter(|digits| !digits.starts_with('0'))
         .and_then(|digits| digits.parse::<u32>().ok())
         .is_some_and(|major| major >= 2)
-}
-
-/// A node of `kind` named `name`, holding `children`.
-fn node(kind: Kind, line: u32, name: &str, children: Vec<ir::Node>) -> ir::Node {
-    ir::Node::named(kind, line, name).with(children)
 }

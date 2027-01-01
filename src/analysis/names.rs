@@ -143,6 +143,53 @@ const READS: [&str; 45] = [
     "windows",
 ];
 
+/// Whether a method of a library may change what it is called on.
+pub fn writes(method: &str) -> bool {
+    const STARTS: [&str; 9] = [
+        "extend", "fetch_", "fill", "pop", "push", "put", "read_", "sort", "write",
+    ];
+    method.ends_with("_mut")
+        || WRITES.contains(&method)
+        || STARTS.iter().any(|start| method.starts_with(start))
+}
+
+const WRITES: [&str; 34] = [
+    "advance",
+    "append",
+    "clear",
+    "clone_from",
+    "clone_from_slice",
+    "compare_exchange",
+    "copy_from_slice",
+    "copy_within",
+    "dedup",
+    "drain",
+    "entry",
+    "flush",
+    "get_or_insert",
+    "get_or_insert_with",
+    "insert",
+    "next",
+    "next_back",
+    "nth",
+    "read",
+    "remove",
+    "replace",
+    "resize",
+    "retain",
+    "reverse",
+    "rotate_left",
+    "rotate_right",
+    "set",
+    "shift",
+    "splice",
+    "split_off",
+    "store",
+    "swap",
+    "take",
+    "truncate",
+];
+
 /// Whether an operator only reads its operands: `+` takes the text before it.
 pub fn compares(operator: &str) -> bool {
     matches!(operator, "==" | "!=" | "<" | ">" | "<=" | ">=")

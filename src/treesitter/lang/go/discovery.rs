@@ -7,13 +7,11 @@
 
 use std::path::{Path, PathBuf};
 
-use ignore::WalkBuilder;
-
 use super::is_source_file;
 use crate::Error;
 use crate::tree::NodeKind;
 use crate::treesitter::lang::{
-    DiscoveredFile, Language, WorkspaceLayout, read_text, relative_path,
+    DiscoveredFile, Language, WorkspaceLayout, read_text, relative_path, walker,
 };
 
 /// Directories never descended into, whatever `.gitignore` says.
@@ -160,10 +158,7 @@ fn add_module(root: &Path, module: &GoModule, layout: &mut WorkspaceLayout) -> R
         .entry(module.import_path.clone())
         .or_insert(package);
     let module_dir = module.dir.clone();
-    let mut walk = WalkBuilder::new(&module_dir);
-    walk.standard_filters(true);
-    walk.follow_links(false);
-    walk.sort_by_file_path(|a, b| a.cmp(b));
+    let mut walk = walker(&module_dir);
     walk.filter_entry(move |entry| {
         let path = entry.path();
         if entry.file_type().is_some_and(|kind| kind.is_dir()) {

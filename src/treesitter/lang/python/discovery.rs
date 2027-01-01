@@ -5,13 +5,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ignore::WalkBuilder;
 use toml::Value;
 
 use crate::Error;
 use crate::tree::NodeKind;
+use crate::treesitter::lang::members::Members;
 use crate::treesitter::lang::{
-    DiscoveredFile, Language, WorkspaceLayout, matches_any_exclude, matches_any_glob, relative_path,
+    DiscoveredFile, Language, WorkspaceLayout, file_stem, names_tests, relative_path, walker,
 };
 
 /// Directories never descended into, whatever `.gitignore` says.
@@ -34,18 +34,17 @@ const SKIP_DIRECTORY_SUFFIXES: &[&str] = &[".egg-info"];
 
 /// Discover every Python package and module under `root`, filling `layout`.
 pub(super) fn discover(root: &Path, layout: &mut WorkspaceLayout) -> Result<(), Error> {
-    let (import_roots, excludes) = import_roots_and_excludes(root)?;
-    for path in python_files(root, &excludes)? {
+    let members = uv_members(root)?;
+    let import_roots = import_roots(projects(root, &members)?);
+    for path in python_files(root, members)? {
         add_file(root, &import_roots, &path, layout);
     }
     Ok(())
 }
 
-/// The directories absolute imports are resolved against (each project root,
-/// plus its `src/` directory when that holds Python sources), and any
-/// `[tool.uv.workspace]` exclude patterns.
-fn import_roots_and_excludes(root: &Path) -> Result<(Vec<PathBuf>, Vec<String>), Error> {
-    let (projects, excludes) = projects_and_excludes(root)?;
+/// The directories absolute imports are resolved against: each project's
+/// root, and its `src/` directory when that holds Python sources.
+fn import_roots(projects: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for project in projects {
         let src = project.join("src");
@@ -54,140 +53,59 @@ fn import_roots_and_excludes(root: &Path) -> Result<(Vec<PathBuf>, Vec<String>),
         }
         roots.push(project);
     }
-    Ok((roots, excludes))
+    roots
 }
 
-/// The workspace root, or the members of its `[tool.uv.workspace]` when it
-/// declares a multi-project workspace, alongside any exclude patterns.
-fn projects_and_excludes(root: &Path) -> Result<(Vec<PathBuf>, Vec<String>), Error> {
-    let pyproject = root.join("pyproject.toml");
-    if pyproject.is_file() {
-        let (members, excludes) = uv_workspace_members(root, &pyproject)?;
-        if !members.is_empty() {
-            return Ok((members, excludes));
-        }
-        return Ok((vec![root.to_path_buf()], excludes));
+/// The members of the `[tool.uv.workspace]` at `root` that hold a
+/// `pyproject.toml`, or else the root itself.
+fn projects(root: &Path, members: &Members) -> Result<Vec<PathBuf>, Error> {
+    let directories = members.directories(root, is_skipped_directory)?;
+    let mut projects: Vec<PathBuf> = directories.iter().map(|it| root.join(it)).collect();
+    projects.retain(|project| project.join("pyproject.toml").is_file());
+    if projects.is_empty() {
+        projects.push(root.to_path_buf());
     }
-    Ok((vec![root.to_path_buf()], Vec::new()))
+    Ok(projects)
 }
 
-/// Glob-expanded `[tool.uv.workspace].members` directories (minus `exclude` /
-/// `!`-negated patterns) that hold a `pyproject.toml`, and the parsed excludes.
-fn uv_workspace_members(
-    root: &Path,
-    pyproject: &Path,
-) -> Result<(Vec<PathBuf>, Vec<String>), Error> {
-    let text = fs::read_to_string(pyproject)
+/// What a `pyproject.toml` says of a workspace: `[tool.uv.workspace]`.
+pub(crate) fn uv_workspace(manifest: &Value) -> Option<&Value> {
+    manifest.get("tool")?.get("uv")?.get("workspace")
+}
+
+fn uv_members(root: &Path) -> Result<Members, Error> {
+    let mut members = Members::default();
+    let pyproject = root.join("pyproject.toml");
+    if !pyproject.is_file() {
+        return Ok(members);
+    }
+    let text = fs::read_to_string(&pyproject)
         .map_err(|e| Error::new(format!("cannot read `{}`: {e}", pyproject.display())))?;
     let manifest: Value = toml::from_str(&text)
         .map_err(|e| Error::new(format!("invalid `{}`: {e}", pyproject.display())))?;
-    let Some(workspace) = manifest
-        .get("tool")
-        .and_then(|tool| tool.get("uv"))
-        .and_then(|uv| uv.get("workspace"))
-    else {
-        return Ok((Vec::new(), Vec::new()));
+    let listed = |key: &str| {
+        let list = uv_workspace(&manifest).and_then(|workspace| workspace.get(key)?.as_array());
+        list.into_iter().flatten().filter_map(Value::as_str)
     };
-    let mut includes = Vec::new();
-    let mut excludes = Vec::new();
-    if let Some(entries) = workspace.get("members").and_then(Value::as_array) {
-        for raw in entries.iter().filter_map(Value::as_str) {
-            let pattern = raw.trim().trim_end_matches('/');
-            if let Some(negated) = pattern.strip_prefix('!') {
-                let negated = negated.trim_start_matches("./").trim_end_matches('/');
-                if !negated.is_empty() {
-                    excludes.push(negated.to_owned());
-                }
-            } else {
-                let pattern = pattern.trim_start_matches("./");
-                if !pattern.is_empty() {
-                    includes.push(pattern.to_owned());
-                }
-            }
-        }
-    }
-    if let Some(entries) = workspace.get("exclude").and_then(Value::as_array) {
-        for raw in entries.iter().filter_map(Value::as_str) {
-            let pattern = raw.trim().trim_start_matches("./").trim_end_matches('/');
-            if !pattern.is_empty() {
-                excludes.push(pattern.to_owned());
-            }
-        }
-    }
-    if includes.is_empty() {
-        return Ok((Vec::new(), excludes));
-    }
-    let mut bounded = true;
-    let mut depth = 0;
-    for pattern in &includes {
-        bounded &= !pattern.contains("**");
-        depth = depth.max(pattern.split('/').count());
-    }
-    let mut members: Vec<PathBuf> = Vec::new();
-    for candidate in candidate_directories(root, &includes, &excludes, bounded.then_some(depth))? {
-        let directory = root.join(candidate);
-        if directory.join("pyproject.toml").is_file() {
-            members.push(directory);
-        }
-    }
-    Ok((members, excludes))
+    listed("members").for_each(|pattern| members.add(pattern));
+    listed("exclude").for_each(|pattern| members.exclude(pattern));
+    Ok(members)
 }
 
-/// Directories under `root`, as `/`-separated relative paths, that the member
-/// globs match and none of `excludes` reject.
-fn candidate_directories(
-    root: &Path,
-    includes: &[String],
-    excludes: &[String],
-    depth: Option<usize>,
-) -> Result<Vec<String>, Error> {
-    let mut walk = WalkBuilder::new(root);
-    walk.standard_filters(true);
-    walk.follow_links(false);
-    walk.max_depth(depth);
-    walk.sort_by_file_path(|a, b| a.cmp(b));
-    walk.filter_entry(|entry| {
-        !(entry.file_type().is_some_and(|kind| kind.is_dir()) && is_skipped_directory(entry.path()))
-    });
-    let mut found = Vec::new();
-    for entry in walk.build() {
-        let entry =
-            entry.map_err(|e| Error::new(format!("cannot walk `{}`: {e}", root.display())))?;
-        if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let relative = relative_path(root, entry.path());
-        if !relative.is_empty()
-            && matches_any_glob(&relative, includes)
-            && !matches_any_exclude(&relative, excludes)
-        {
-            found.push(relative);
-        }
-    }
-    found.sort();
-    found.dedup();
-    Ok(found)
-}
-
-/// Every `.py` file in the workspace (skipping excluded workspace paths), sorted by path.
-fn python_files(root: &Path, excludes: &[String]) -> Result<Vec<PathBuf>, Error> {
+/// Every `.py` file under `root` that is not in what `members` leave out,
+/// sorted by path.
+fn python_files(root: &Path, members: Members) -> Result<Vec<PathBuf>, Error> {
     let root_buf = root.to_path_buf();
-    let excludes = excludes.to_vec();
-    let mut walk = WalkBuilder::new(root);
-    walk.standard_filters(true);
-    walk.follow_links(false);
-    walk.sort_by_file_path(|a, b| a.cmp(b));
+    let mut walk = walker(root);
     walk.filter_entry(move |entry| {
         let path = entry.path();
         if entry.file_type().is_some_and(|kind| kind.is_dir()) {
             if is_skipped_directory(path) {
                 return false;
             }
-            if !excludes.is_empty() {
-                let relative = relative_path(&root_buf, path);
-                if !relative.is_empty() && matches_any_exclude(&relative, &excludes) {
-                    return false;
-                }
+            let relative = relative_path(&root_buf, path);
+            if !relative.is_empty() && members.leaves_out(&relative) {
+                return false;
             }
         }
         true
@@ -295,12 +213,6 @@ fn import_root_for<'a>(roots: &'a [PathBuf], path: &Path) -> Option<&'a Path> {
         .map(PathBuf::as_path)
 }
 
-fn file_stem(file_name: &str) -> &str {
-    file_name
-        .rsplit_once('.')
-        .map_or(file_name, |(stem, _)| stem)
-}
-
 /// True when `dir` directly holds Python: a `.py` file or a package directory.
 fn has_python_contents(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -311,25 +223,25 @@ fn has_python_contents(dir: &Path) -> bool {
         if path.is_dir() {
             path.join("__init__.py").is_file() || holds_python_file(&path)
         } else {
-            path.extension().is_some_and(|extension| extension == "py")
+            is_python_file(&path)
         }
     })
+}
+
+pub(super) fn is_python_file(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "py")
 }
 
 fn holds_python_file(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
-    entries.filter_map(Result::ok).any(|entry| {
-        entry
-            .path()
-            .extension()
-            .is_some_and(|extension| extension == "py")
-    })
+    let mut entries = entries.filter_map(Result::ok);
+    entries.any(|entry| is_python_file(&entry.path()))
 }
 
 fn is_test_directory(name: &str) -> bool {
-    matches!(name, "test" | "tests" | "__tests__")
+    name == "__tests__" || names_tests(name)
 }
 
 fn is_test_path(directories: &[&str], file_name: &str) -> bool {

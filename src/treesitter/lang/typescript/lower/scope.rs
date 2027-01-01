@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use super::children;
+use crate::treesitter::syntax::children;
 
 /// What makes a scope of locals.
 const FUNCTIONS: [&str; 6] = [
@@ -75,10 +75,7 @@ impl<'s> Scopes<'s> {
         }
         if let Some(parameters) = function.child_by_field_name("parameters") {
             for parameter in children(parameters) {
-                let pattern = parameter
-                    .child_by_field_name("pattern")
-                    .or_else(|| parameter.child_by_field_name("name"));
-                if let Some(pattern) = pattern {
+                if let Some(pattern) = bound_by(parameter) {
                     self.pattern(pattern, &mut bound);
                 }
             }
@@ -159,4 +156,11 @@ impl<'s> Scopes<'s> {
             _ => {}
         }
     }
+}
+
+/// The pattern, or the name alone, that a parameter binds.
+pub(super) fn bound_by(parameter: Node<'_>) -> Option<Node<'_>> {
+    parameter
+        .child_by_field_name("pattern")
+        .or_else(|| parameter.child_by_field_name("name"))
 }

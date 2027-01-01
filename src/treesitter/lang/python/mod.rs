@@ -5,6 +5,8 @@ mod discovery;
 mod imports;
 mod lower;
 
+pub(crate) use discovery::uv_workspace;
+
 use std::fs;
 use std::path::Path;
 
@@ -71,7 +73,7 @@ fn holds_python(dir: &Path) -> bool {
         if path.is_dir() {
             path.join("__init__.py").is_file()
         } else {
-            path.extension().is_some_and(|extension| extension == "py")
+            discovery::is_python_file(&path)
         }
     })
 }

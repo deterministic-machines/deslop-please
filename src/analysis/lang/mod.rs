@@ -100,8 +100,7 @@ pub(super) fn holds_nothing(language: Option<Language>, ty: &Type) -> bool {
 
 /// The last name of a path.
 pub(super) fn last(path: &str) -> &str {
-    let after_dot = path.rsplit('.').next().unwrap_or(path);
-    after_dot.rsplit("::").next().unwrap_or(after_dot)
+    crate::ir::last(path.rsplit('.').next().unwrap_or(path))
 }
 
 /// Every node in `node`, each with what holds it, its parent last, in the

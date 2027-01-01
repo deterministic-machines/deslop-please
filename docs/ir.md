@@ -220,9 +220,9 @@ runs first is deepest.
 |---|---|---|---|
 | `name` | a def named by its path | the path | the types written in the path, and the literals among them: `Vec::<u32>::new` holds `u32`, and `lanes::<8>` holds `8` |
 | `local` | a local, a parameter or the receiver | its name | none |
-| `lit` | a literal, including a string with expressions to fill | its text or the string operator | the expressions or string parts, if any |
+| `lit` | a literal, including a string with expressions to fill | its text, with a `{}` for each expression in it | the expressions, if any |
 | `field` | a member of a value: a field, or a method named to be called | the member | the value |
-| `index` | an element or subrange of a value | the slicing operator when written | the value, then the index or the bounds written |
+| `index` | an element or subrange of a value | the slicing operator when written | the value, then the index or the bounds: a start that is left out before an end is an `other` named `_` |
 | `call` | a call | | what is called, then the arguments |
 | `new` | a value made by naming its type and its fields | the type | an `init` for each field given; an `other` named `..` for a value the rest is taken from |
 | `init` | one field of a `new` | the field | its value |
@@ -239,7 +239,7 @@ runs first is deepest.
 | `bind` | a binding pattern | | the value if given, then a `group` of the pattern's parts |
 | `return` | a return | | the value, if any |
 | `block` | parts that run in order, in one scope | | the parts |
-| `branch` | parts of which one runs | | what is tested, then each arm |
+| `branch` | parts of which one runs | the keyword or the macro, where it says more than that | what is tested, then each arm |
 | `loop` | parts that run any number of times | | what it runs over, what each turn binds, then its body |
 | `closure` | a function written in place | | a `let` for each parameter, then its body |
 | `op` | something worked out from its parts: an operator, a comparison, a macro | the operator or macro | its parts |
@@ -260,9 +260,20 @@ value has an `op` in its value position. A declaration without a value
 and a removal have only the place. An assignment in a loop can omit the
 value when the loop supplies it.
 
-A `let` binds one name. A more complex pattern is a `bind` with a
-`let` for each name it binds. An arm of a `branch` that tests a pattern
-is an `other` named `arm` holding the pattern, guard and arm value.
+A `let` binds one name. A more complex pattern is a `bind`. An arm of a
+`branch` that tests a pattern is an `other` named `arm` holding the
+pattern, guard and arm value.
+
+A pattern keeps its shape. A name it binds is a `let`, and a literal or a
+path that it compares to is itself. Around them is an `other` named for how
+the parts are written: `tuple`, `array` or `object`, `()` and `{}` for the
+name of a type or a variant and its parts, `|` for patterns of which one has
+to fit, `@` for a name and its pattern, `..` for the rest and `_` for a part
+left out between others. Two patterns that differ only in their variant or
+in where a name is bound so have different trees.
+
+Several conditions of which one can bind what the next one reads are an
+`other` named `&&`.
 
 `op`, `branch` and `loop` say the code works something out. `other`
 only holds its parts.
@@ -278,8 +289,13 @@ only holds its parts.
   form. Other constructors include `fn`, `impl`, `dyn`, `+`, `as`,
   `!` and `for`. A written lifetime is a type argument with form `lifetime`.
 - A macro is an `op` with its `!`, holding the arguments that parse as
-  code. `vec!` builds a value and is an `other`. A method's turbofish
-  holds the member and its types. A struct literal is a `new`.
+  code. `vec!` builds a value and is an `other`. `matches!` is a `branch`
+  with one `arm`, which gives `true`. A method's turbofish holds the member
+  and its types. A struct literal is a `new`. A `use` in a body is an
+  `other` of its text.
+- `let .. else` is a `branch` named `let` of its `bind` and what runs when
+  the pattern does not fit. What it binds is in scope after it. `if let`
+  tests a `bind`. A range is an `other` named `..` or `..=`.
 - A struct pattern borrows each field it names, `&mut` when written
   `ref mut` and `&` otherwise, before what the field binds. The field is
   one of the value the pattern takes apart when that value is a variable,
@@ -296,7 +312,8 @@ only holds its parts.
   field is named for the last part of its type.
 - A receiver is a `local` whose name is the receiver parameter. A selector
   is a `field`. `&x` takes a writable address and `*x` dereferences.
-  `x[i:j]` is an `index` named `[:]` holding `x`, `i` and `j`.
+  `x[i:j]` is an `index` named `[:]` holding `x`, `i` and `j`, and `x[:j]`
+  has an `other` named `_` for `i`.
   `T{..}` is a `new` when it names a type. `new(T)` is a call.
 - `a, b := f()` is a `bind` with one value and two bindings. `a, b = x, y`
   uses a `group` for each side. `++` and `--` work out the value an
@@ -331,10 +348,11 @@ only holds its parts.
   its `assign`. A `for` writes its target each turn. `del` is an
   `assign` named `del` with a group of targets and no value.
 - A subscript is an `index`. A slice used as a subscript is an `other`
-  named `:` holding its bounds. An f-string with expressions to fill is
-  a `lit` named `str` holding the expressions.
+  named `:` holding its bounds. Several strings written together are one
+  `lit`, named `str` when one of them has expressions to fill.
 - `with`, `try`, `raise` and `yield` are operations. `await` holds
-  the value waited for. A comprehension is a loop.
+  the value waited for. A comprehension is a loop. An `import` or a
+  `global` in a body is an `other` of its text.
 
 ### TypeScript
 
@@ -349,8 +367,10 @@ only holds its parts.
 - A name used as the base of a member through `import * as` is a namespace
   qualifier. `new X(a)` is a call of a constructor. A closure carries its
   written return type and bounds. A call can carry its type arguments.
-- A template literal with substitutions is a `lit` named `str` holding
-  the expressions.
+- An object pattern is an `object` holding a `:` of each key and what it
+  binds, and a `...` of the rest. A name with a default is a `let` of it.
+- A JSX element is an `other` holding its opening tag, then its children. A
+  tag holds its name and its attributes.
 - A write through destructuring has a group of targets. `for .. of` binds
   new names or writes existing places. `delete` is an `op` that gives
   back whether it succeeded. It holds an `assign` named `delete` with
@@ -381,8 +401,10 @@ only holds its parts.
   Receiver passing is `object` for classes and actors, `copy` for structs
   and enums, `mutable_borrow` for `mutating` methods, and omitted for
   non-mutating extension and protocol members.
-- Interpolated strings lower to a `lit` named `str` holding their
-  expressions. `try`, `!` and `?` propagate; `await` awaits; `&x` takes a
+- A condition that binds, `let x = y` or `case .some(x) = y`, is a `bind` of
+  `y`. `guard` is a `branch` named so, and what it binds is in scope after
+  it.
+- `try`, `!` and `?` propagate; `await` awaits; `&x` takes a
   writable address; `as` lowers to `view`; `as?`, `as!`, `is`, `throw` and
   `do`/`catch` lower to `op`; compound assignments wrap their value in `op`.
 - Optionals (`?`), arrays (`[]`), dictionaries (`[:]`), tuples (`()`) and
@@ -470,7 +492,8 @@ only holds its parts.
   function type is `fn` of its parameters' types, then the type it
   returns; `A.(B) -> C` has a type named `this` of `A` first.
 - A cast and Kotlin's `as` and `!!` are views. `instanceof` and `is` are
-  operations; a pattern binds a `let`. `switch` and `when` are branches of
+  operations that carry the type asked for; a pattern binds a `let` of it
+  instead. A Kotlin call carries its type arguments. `switch` and `when` are branches of
   `other`s named `case` and `default`. `try`, `throw`, `yield`, `assert`
   and `synchronized` are operations. `x++` and `x += 1` work out the value
   an assignment writes.
@@ -496,6 +519,8 @@ only holds its parts.
 - A literal quoted include makes declarations in the reachable header files
   available for lookup. A reference carries a workspace symbol when lookup
   finds one target. Ambiguous calls keep their syntax without a target.
+- Syntax with no kind of its own is an `other` named for the grammar's word
+  for it, or for its text when it has no parts.
 - A lambda is a `closure` with bindings for its explicit captures and
   named parameters, followed by its body. Capture initializers resolve in
   the enclosing scope. Both prefix and postfix `++` and `--` write their
@@ -653,8 +678,9 @@ resolve it.
 - **Symbols outside the workspace.** A producer with a type checker knows where
   a thing is defined (`std::sync::poison::mutex::Mutex`); a syntax-only one
   knows how it is imported (`std::sync::Mutex`). The tables will need both.
-- **Patterns.** A pattern's parts are kept, but not which part of the value
-  each name takes, except the fields a Rust struct pattern names.
+- **Patterns.** A pattern keeps its shape, but only a Rust struct pattern
+  says which part of the value each name takes. Those of Python's `match`,
+  Swift, Java and Kotlin keep their names and not the shape above.
 - **Macros.** A syntax-only producer reads a macro's arguments as code when
   they parse as such; what does not parse is read as far as it does.
 - **Visibility.** `exported` is one bit. How far a def can be seen
