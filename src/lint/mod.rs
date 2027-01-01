@@ -2,12 +2,14 @@
 //! written; `tangle`, `field-leak` and `shallow-module` read the graph of
 //! which things know which, wherever they are written; `wide-directory` and
 //! `long-file` read how the files are laid out; `time-in-test` reads which
-//! tests use the real clock.
+//! tests use the real clock; `repeated-work` reads what each body has done
+//! twice.
 
 mod clocks;
 mod cycles;
 mod layout;
 mod leaks;
+mod repeats;
 mod shallow;
 mod tangles;
 
@@ -33,6 +35,7 @@ pub enum Lint {
     WideDirectory,
     LongFile,
     TimeInTest,
+    RepeatedWork,
 }
 
 impl Lint {
@@ -45,6 +48,7 @@ impl Lint {
             Lint::WideDirectory => "wide-directory",
             Lint::LongFile => "long-file",
             Lint::TimeInTest => "time-in-test",
+            Lint::RepeatedWork => "repeated-work",
         }
     }
 
@@ -57,6 +61,7 @@ impl Lint {
             "wide-directory" => Some(Lint::WideDirectory),
             "long-file" => Some(Lint::LongFile),
             "time-in-test" => Some(Lint::TimeInTest),
+            "repeated-work" => Some(Lint::RepeatedWork),
             _ => None,
         }
     }
@@ -113,10 +118,10 @@ pub enum Picture {
         length: usize,
         most: usize,
     },
-    /// A test, and what it calls of the clock, with how many times, most
-    /// first.
+    /// What calls, and its calls, each with a number: how many times it is
+    /// made, or the line it is on.
     Calls {
-        test: String,
+        caller: String,
         calls: Vec<(usize, String)>,
     },
 }
@@ -140,6 +145,7 @@ pub fn check(program: &Program, scope: Option<NodeId>) -> Vec<Diagnostic> {
     diagnostics.extend(shallow::check(program, &graph, scope));
     diagnostics.extend(layout::check(program, scope));
     diagnostics.extend(clocks::check(program, scope));
+    diagnostics.extend(repeats::check(program, scope));
     diagnostics.sort_by(|a, b| a.lint.cmp(&b.lint).then_with(|| a.key.cmp(&b.key)));
     diagnostics
 }

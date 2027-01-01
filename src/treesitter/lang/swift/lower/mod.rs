@@ -23,7 +23,7 @@ use tree_sitter::Node;
 
 use crate::ir::{self, DefKind, Kind};
 use crate::language::Language;
-use crate::treesitter::lang::DiscoveredFile;
+use crate::treesitter::lang::{DiscoveredFile, named_children};
 use crate::treesitter::line_count;
 use crate::treesitter::lowered::{Binding, Decl, Import, ImportKind, Init, Lowered, Scope};
 
@@ -128,11 +128,8 @@ struct Lowerer<'s> {
 }
 
 /// Named children of `node`, skipping comments.
-pub(super) fn children(node: Node<'_>) -> Vec<Node<'_>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .filter(|child| !matches!(child.kind(), "comment" | "multiline_comment"))
-        .collect()
+pub(super) fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    named_children(node).filter(|child| !matches!(child.kind(), "comment" | "multiline_comment"))
 }
 
 /// Walk `node` in source order, skipping nested `lambda_literal` bodies.
@@ -155,7 +152,7 @@ impl Lowerer<'_> {
     }
 
     fn file(&mut self, root: Node<'_>) {
-        let top = children(root);
+        let top: Vec<Node<'_>> = children(root).collect();
         for &child in &top {
             if child.kind() == "import_declaration" {
                 self.import(child);
@@ -222,16 +219,10 @@ impl Lowerer<'_> {
     // -------------------------------------------------------------- imports
 
     fn import(&mut self, node: Node<'_>) {
-        let Some(ident) = children(node)
-            .into_iter()
-            .find(|c| c.kind() == "identifier")
-        else {
+        let Some(ident) = children(node).find(|c| c.kind() == "identifier") else {
             return;
         };
-        let segments: Vec<String> = children(ident)
-            .into_iter()
-            .map(|c| self.text(c).to_owned())
-            .collect();
+        let segments: Vec<String> = children(ident).map(|c| self.text(c).to_owned()).collect();
         let Some(module) = segments.first().cloned() else {
             return;
         };
@@ -313,7 +304,6 @@ impl Lowerer<'_> {
         };
         let ty = self.ty(name_node);
         let inheritances: Vec<ir::Type> = children(node)
-            .into_iter()
             .filter(|c| c.kind() == "inheritance_specifier")
             .map(|c| self.ty(c))
             .collect();
@@ -609,11 +599,8 @@ impl Lowerer<'_> {
     }
 
     fn setter_param(&self, computed: Node<'_>, ty: Option<ir::Type>) -> Option<ir::Param> {
-        let setter = children(computed)
-            .into_iter()
-            .find(|c| c.kind() == "computed_setter")?;
+        let setter = children(computed).find(|c| c.kind() == "computed_setter")?;
         let name = children(setter)
-            .into_iter()
             .find(|c| c.kind() == "simple_identifier")
             .map(|id| self.text(id).to_owned())
             .unwrap_or_else(|| "newValue".to_owned());
@@ -763,9 +750,7 @@ impl Lowerer<'_> {
         }
         params.extend(self.parameters(node));
         let return_ty = node.child_by_field_name("return_type").map(|t| self.ty(t));
-        let computed = children(node)
-            .into_iter()
-            .find(|c| c.kind() == "computed_property");
+        let computed = children(node).find(|c| c.kind() == "computed_property");
         if let Some(computed_node) = computed
             && let Some(param) = self.setter_param(computed_node, return_ty.clone())
         {
@@ -860,7 +845,7 @@ impl Lowerer<'_> {
 
     fn parameters(&mut self, node: Node<'_>) -> Vec<ir::Param> {
         let mut params = Vec::new();
-        let named = children(node);
+        let named: Vec<Node<'_>> = children(node).collect();
         for (idx, &child) in named.iter().enumerate() {
             if child.kind() != "parameter" {
                 continue;
@@ -909,7 +894,7 @@ impl Lowerer<'_> {
         let computeds: Vec<Node<'t>> = node
             .children_by_field_name("computed_value", &mut cc)
             .collect();
-        let all_children = children(node);
+        let all_children: Vec<Node<'_>> = children(node).collect();
         let type_anns: Vec<Node<'t>> = all_children
             .iter()
             .copied()
@@ -1121,7 +1106,6 @@ impl Lowerer<'_> {
 
     fn attribute_name(&self, attr: Node<'_>) -> String {
         children(attr)
-            .into_iter()
             .find(|c| {
                 matches!(
                     c.kind(),
@@ -1198,7 +1182,6 @@ impl Lowerer<'_> {
                 }
                 "for_statement" => {
                     let declared = children(node)
-                        .into_iter()
                         .find(|c| c.kind() == "type_annotation")
                         .map(|t| self.ty(t));
                     let init = node

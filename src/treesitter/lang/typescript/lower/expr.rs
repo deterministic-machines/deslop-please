@@ -76,7 +76,6 @@ impl Lowerer<'_, '_> {
             }
             "export_statement" => {
                 let decorators: Vec<ir::Node> = children(node)
-                    .into_iter()
                     .filter(|child| child.kind() == "decorator")
                     .flat_map(children)
                     .collect::<Vec<_>>()
@@ -147,7 +146,6 @@ impl Lowerer<'_, '_> {
             }
             "return_statement" => {
                 let parts = children(node)
-                    .into_iter()
                     .map(|value| self.expr(value, Role::Asked))
                     .collect();
                 ir::Node::new(Kind::Return, line).with(parts)
@@ -270,10 +268,7 @@ impl Lowerer<'_, '_> {
                             parts.push(node_at(Kind::Other, self.line(part), "catch", inner));
                         }
                         "finally_clause" => {
-                            let inner = children(part)
-                                .into_iter()
-                                .map(|block| self.single(block))
-                                .collect();
+                            let inner = children(part).map(|block| self.single(block)).collect();
                             parts.push(node_at(Kind::Other, self.line(part), "finally", inner));
                         }
                         _ => {}
@@ -449,7 +444,6 @@ impl Lowerer<'_, '_> {
         match node.kind() {
             "decorator" => {
                 let parts = children(node)
-                    .into_iter()
                     .map(|decorator| self.expr(decorator, Role::Plain))
                     .collect();
                 node_at(Kind::Other, line, "@", parts)
@@ -475,10 +469,7 @@ impl Lowerer<'_, '_> {
                 node_at(Kind::Let, line, &name, vec![closure])
             }
             "class_static_block" => {
-                let parts = children(node)
-                    .into_iter()
-                    .map(|block| self.single(block))
-                    .collect();
+                let parts = children(node).map(|block| self.single(block)).collect();
                 node_at(Kind::Other, line, "static", parts)
             }
             _ => {
@@ -573,7 +564,6 @@ impl Lowerer<'_, '_> {
             "identifier" => self.identifier(node, role),
             "parenthesized_expression" => {
                 let parts = children(node)
-                    .into_iter()
                     .map(|value| self.expr(value, Role::Plain))
                     .collect();
                 ir::Node::ungroup(line, parts)
@@ -589,7 +579,6 @@ impl Lowerer<'_, '_> {
             }
             "template_string" => {
                 let fields: Vec<ir::Node> = children(node)
-                    .into_iter()
                     .filter(|child| child.kind() == "template_substitution")
                     .flat_map(children)
                     .collect::<Vec<_>>()
@@ -726,10 +715,7 @@ impl Lowerer<'_, '_> {
             }
             "class" => self.class(node),
             "object" => {
-                let parts = children(node)
-                    .into_iter()
-                    .map(|entry| self.entry(entry))
-                    .collect();
+                let parts = children(node).map(|entry| self.entry(entry)).collect();
                 node_at(Kind::Other, line, "object", parts)
             }
             "pair" => self.entry(node),
@@ -742,10 +728,7 @@ impl Lowerer<'_, '_> {
         let line = self.line(node);
         match node.kind() {
             "array_pattern" | "object_pattern" | "rest_pattern" => {
-                let parts = children(node)
-                    .into_iter()
-                    .map(|part| self.target(part))
-                    .collect();
+                let parts = children(node).map(|part| self.target(part)).collect();
                 ir::Node::new(Kind::Group, line).with(parts)
             }
             "pair_pattern" | "assignment_pattern" | "object_assignment_pattern" => {
@@ -832,7 +815,6 @@ impl Lowerer<'_, '_> {
                     parts.push(match key.kind() {
                         "computed_property_name" => {
                             let inner = children(key)
-                                .into_iter()
                                 .map(|inner| self.expr(inner, Role::Plain))
                                 .collect();
                             node_at(Kind::Other, self.line(key), "[]", inner)
@@ -867,7 +849,6 @@ impl Lowerer<'_, '_> {
             return vec![self.expr(node, Role::Plain)];
         }
         children(node)
-            .into_iter()
             .map(|argument| self.expr(argument, Role::Asked))
             .collect()
     }

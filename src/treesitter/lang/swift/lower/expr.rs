@@ -27,21 +27,18 @@ impl Lowerer<'_> {
             "call_expression" => self.call(node),
             "constructor_expression" => self.constructor(node),
             "assignment" => self.assignment(node),
-            "directly_assignable_expression" => match children(node).first() {
-                Some(inner) => self.expr(*inner),
+            "directly_assignable_expression" => match children(node).next() {
+                Some(inner) => self.expr(inner),
                 None => ir::Node::named(Kind::Name, line, self.text(node)),
             },
             "try_expression" => {
                 let op = children(node)
-                    .into_iter()
                     .find(|c| c.kind() == "try_operator")
                     .map(|c| self.text(c).trim().to_owned())
                     .unwrap_or_else(|| "try".to_owned());
-                let inner = node.child_by_field_name("expr").or_else(|| {
-                    children(node)
-                        .into_iter()
-                        .find(|c| c.kind() != "try_operator")
-                });
+                let inner = node
+                    .child_by_field_name("expr")
+                    .or_else(|| children(node).find(|c| c.kind() != "try_operator"));
                 match inner {
                     Some(e) => super::node(Kind::Propagate, line, &op, vec![self.expr(e)]),
                     None => ir::Node::named(Kind::Other, line, &op),
@@ -50,7 +47,7 @@ impl Lowerer<'_> {
             "await_expression" => {
                 let inner = node
                     .child_by_field_name("expr")
-                    .or_else(|| children(node).into_iter().next());
+                    .or_else(|| children(node).next());
                 match inner {
                     Some(e) => super::node(Kind::Await, line, "await", vec![self.expr(e)]),
                     None => ir::Node::named(Kind::Other, line, "await"),
@@ -215,7 +212,6 @@ impl Lowerer<'_> {
     fn as_expr(&mut self, node: Node<'_>) -> ir::Node {
         let line = self.line(node);
         let op = children(node)
-            .into_iter()
             .find(|c| c.kind() == "as_operator")
             .map(|c| self.text(c).trim().to_owned())
             .unwrap_or_else(|| "as".to_owned());
@@ -295,10 +291,7 @@ impl Lowerer<'_> {
     }
 
     fn all(&mut self, node: Node<'_>) -> Vec<ir::Node> {
-        children(node)
-            .into_iter()
-            .map(|child| self.expr(child))
-            .collect()
+        children(node).map(|child| self.expr(child)).collect()
     }
 
     fn identifier(&self, node: Node<'_>) -> ir::Node {
@@ -370,7 +363,7 @@ impl Lowerer<'_> {
 
     fn call(&mut self, call: Node<'_>) -> ir::Node {
         let line = self.line(call);
-        let mut named = children(call).into_iter();
+        let mut named = children(call);
         let Some(callee_node) = named.next() else {
             return ir::Node::named(Kind::Other, line, "call");
         };
@@ -600,7 +593,6 @@ impl Lowerer<'_> {
         let line = self.line(node);
         let mut parts = self.parts(node, &["collection"]);
         let item_ty = children(node)
-            .into_iter()
             .find(|c| c.kind() == "type_annotation")
             .map(|t| self.ty(t));
         if let Some(item) = node.child_by_field_name("item") {

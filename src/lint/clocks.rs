@@ -87,6 +87,9 @@ fn report(
         message: format!("`{test}` uses the real clock: {}", listed(&named)),
         location: Some(site(uses[0])),
         notes,
-        picture: Picture::Calls { test, calls },
+        picture: Picture::Calls {
+            caller: test,
+            calls,
+        },
     }
 }

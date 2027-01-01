@@ -397,6 +397,7 @@ impl Lowerer<'_> {
         {
             let mut binding = ir::Node::named(Kind::Let, line, single.name()).with(value);
             binding.ty = ty;
+            binding.mutable = has_child(node, "mutable_specifier");
             return binding;
         }
         let mut binding = ir::Node::binding(line, parts, value);
@@ -423,6 +424,7 @@ impl Lowerer<'_> {
         {
             let mut binding = ir::Node::named(Kind::Let, line, single.name()).with(value);
             binding.ty = ty;
+            binding.mutable = single.mutable;
             return binding;
         }
         let mut binding = ir::Node::binding(line, parts, value);
@@ -438,11 +440,21 @@ impl Lowerer<'_> {
             "identifier" => vec![ir::Node::named(Kind::Let, line, self.text(node))],
             "_" => Vec::new(),
             "mut_pattern" | "ref_pattern" | "reference_pattern" | "tuple_pattern"
-            | "slice_pattern" | "or_pattern" | "match_pattern" | "field_pattern" => self
-                .children(node)
-                .into_iter()
-                .flat_map(|child| self.pattern_part(child))
-                .collect(),
+            | "slice_pattern" | "or_pattern" | "match_pattern" | "field_pattern" => {
+                let mut parts: Vec<ir::Node> = self
+                    .children(node)
+                    .into_iter()
+                    .flat_map(|child| self.pattern_part(child))
+                    .collect();
+                // `&mut x` takes a reference apart and declares nothing.
+                if node.kind() != "reference_pattern"
+                    && has_child(node, "mutable_specifier")
+                    && let [name] = parts.as_mut_slice()
+                {
+                    name.mutable = true;
+                }
+                parts
+            }
             "captured_pattern" => self
                 .children(node)
                 .into_iter()
@@ -657,6 +669,8 @@ impl Lowerer<'_> {
             }
             "primitive_type" | "metavariable" => ir::Node::named(Kind::Name, line, self.text(node)),
             "never_type" => ir::Node::named(Kind::Name, line, "!"),
+            // What a constant parameter is given: `8` in `lanes::<8>`.
+            kind if kind.ends_with("_literal") => self.expr(node),
             "scoped_type_identifier" => self.path_name(node, !self.in_use_declaration(node)),
             "scoped_identifier" | "generic_function" => {
                 self.path_name(node, !self.path_handled_elsewhere(node))

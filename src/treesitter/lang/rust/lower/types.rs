@@ -90,6 +90,7 @@ impl Lowerer<'_> {
                     ty.args.extend(
                         self.type_arguments(arguments)
                             .into_iter()
+                            .filter(|argument| !argument.kind().ends_with("_literal"))
                             .map(|argument| self.ty(argument)),
                     );
                 }
@@ -254,8 +255,7 @@ impl Lowerer<'_> {
         children
             .into_iter()
             .filter_map(|child| match child.kind() {
-                "lifetime" | "block" | "integer_literal" | "string_literal" | "line_comment"
-                | "block_comment" => None,
+                "lifetime" | "block" | "line_comment" | "block_comment" => None,
                 "type_binding" => child.child_by_field_name("type"),
                 _ => Some(child),
             })

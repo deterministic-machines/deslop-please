@@ -135,12 +135,11 @@ impl<'s> Lowerer<'s> {
 
     /// `import a.b.C`, `import a.b.*`, `import a.b.C as D`.
     fn import(&mut self, node: Node<'_>) {
-        let parts = children(node);
+        let parts: Vec<Node<'_>> = children(node).collect();
         let Some(path) = parts.iter().find(|part| part.kind() == "identifier") else {
             return;
         };
         let segments: Vec<String> = children(*path)
-            .into_iter()
             .map(|segment| self.text(segment).to_owned())
             .collect();
         let alias = parts
@@ -148,8 +147,8 @@ impl<'s> Lowerer<'s> {
             .find(|part| part.kind() == "import_alias")
             .and_then(|alias| {
                 children(*alias)
-                    .first()
-                    .map(|name| self.text(*name).to_owned())
+                    .next()
+                    .map(|name| self.text(name).to_owned())
             });
         let glob = parts.iter().any(|part| part.kind() == "wildcard_import");
         if let Some(import) = crate::treesitter::lang::jvm::lower::import(segments, glob, alias) {
@@ -159,7 +158,6 @@ impl<'s> Lowerer<'s> {
 
     fn has_modifier(&self, node: Node<'_>, word: &str) -> bool {
         children(node)
-            .into_iter()
             .filter(|child| child.kind() == "modifiers")
             .flat_map(children)
             .any(|modifier| modifier.kind() != "annotation" && self.text(modifier) == word)
@@ -168,7 +166,6 @@ impl<'s> Lowerer<'s> {
     /// `val` or `var`, as `node` declares it.
     fn binding(&self, node: Node<'_>) -> Option<&'s str> {
         children(node)
-            .into_iter()
             .find(|child| child.kind() == "binding_pattern_kind")
             .map(|kind| self.text(kind))
     }
@@ -176,7 +173,6 @@ impl<'s> Lowerer<'s> {
     /// The name `node` declares: its first child of `kind`.
     fn name(&self, node: Node<'_>, kind: &str) -> Option<&'s str> {
         children(node)
-            .into_iter()
             .find(|child| child.kind() == kind)
             .map(|name| self.text(name))
     }
@@ -184,9 +180,7 @@ impl<'s> Lowerer<'s> {
     /// The type a receiver is written as: `Queue` in `fun Queue.size()`.
     fn receiver(&mut self, node: Node<'_>) -> Option<ir::Type> {
         let receiver = node.child_by_field_name("receiver")?;
-        let ty = children(receiver)
-            .into_iter()
-            .find(|part| TYPES.contains(&part.kind()))?;
+        let ty = children(receiver).find(|part| TYPES.contains(&part.kind()))?;
         Some(self.ty(ty))
     }
 
@@ -211,7 +205,6 @@ impl<'s> Lowerer<'s> {
     /// The annotations written on `node`.
     fn annotations(&mut self, node: Node<'_>) -> Vec<ir::Node> {
         let annotations: Vec<Node<'_>> = children(node)
-            .into_iter()
             .filter(|child| child.kind() == "modifiers")
             .flat_map(children)
             .filter(|modifier| modifier.kind() == "annotation")
@@ -254,14 +247,11 @@ impl<'s> Lowerer<'s> {
     /// The names of the type parameters `node` declares: `T` of `<T : Any>`.
     fn type_parameter_names(&self, node: Node<'_>) -> Vec<String> {
         children(node)
-            .into_iter()
             .filter(|list| list.kind() == "type_parameters")
             .flat_map(children)
             .filter(|parameter| parameter.kind() == "type_parameter")
             .filter_map(|parameter| {
-                children(parameter)
-                    .into_iter()
-                    .find(|part| part.kind() == "type_identifier")
+                children(parameter).find(|part| part.kind() == "type_identifier")
             })
             .map(|name| self.text(name).to_owned())
             .collect()
@@ -281,13 +271,11 @@ impl<'s> Lowerer<'s> {
         let object = node.kind() == "object_declaration";
         let interface = has_token(node, self.source, "interface");
         let parameters: Vec<Node<'_>> = children(node)
-            .into_iter()
             .filter(|child| child.kind() == "primary_constructor")
             .flat_map(children)
             .filter(|child| child.kind() == "class_parameter")
             .collect();
         let members: Vec<Node<'_>> = children(node)
-            .into_iter()
             .filter(|child| matches!(child.kind(), "class_body" | "enum_class_body"))
             .flat_map(children)
             .collect();
@@ -324,7 +312,6 @@ impl<'s> Lowerer<'s> {
                 continue;
             };
             let ty = children(parameter)
-                .into_iter()
                 .find(|part| TYPES.contains(&part.kind()))
                 .map(|ty| self.ty(ty));
             if self.binding(parameter).is_some() {
@@ -372,9 +359,7 @@ impl<'s> Lowerer<'s> {
     pub fn heritage<'t>(&mut self, node: Node<'t>) -> (Vec<ir::Type>, Vec<Node<'t>>) {
         let mut types = Vec::new();
         let mut code = Vec::new();
-        let specifiers = children(node)
-            .into_iter()
-            .filter(|child| child.kind() == "delegation_specifier");
+        let specifiers = children(node).filter(|child| child.kind() == "delegation_specifier");
         for specifier in specifiers {
             for part in children(specifier) {
                 match part.kind() {
@@ -383,7 +368,6 @@ impl<'s> Lowerer<'s> {
                     "constructor_invocation" => {
                         types.extend(
                             children(part)
-                                .into_iter()
                                 .filter(|inner| TYPES.contains(&inner.kind()))
                                 .map(|inner| {
                                     let mut ty = self.ty(inner);
@@ -442,7 +426,6 @@ impl<'s> Lowerer<'s> {
         let add = |class: &mut Class, member: Node<'_>, is_static: bool| {
             let name = match member.kind() {
                 "property_declaration" => children(member)
-                    .into_iter()
                     .find(|part| part.kind() == "variable_declaration")
                     .and_then(|declaration| self.name(declaration, "simple_identifier")),
                 "function_declaration" => self.name(member, "simple_identifier"),
@@ -471,7 +454,6 @@ impl<'s> Lowerer<'s> {
             }
             if member.kind() == "companion_object" {
                 for inner in children(*member)
-                    .into_iter()
                     .filter(|part| part.kind() == "class_body")
                     .flat_map(children)
                 {
@@ -507,7 +489,6 @@ impl<'s> Lowerer<'s> {
             "type_alias" => self.type_alias(member, Some(owner)),
             "companion_object" => {
                 for inner in children(member)
-                    .into_iter()
                     .filter(|part| part.kind() == "class_body")
                     .flat_map(children)
                 {
@@ -603,7 +584,7 @@ impl<'s> Lowerer<'s> {
 
     /// A function: of the module at the top, else of the type `owner`.
     fn function(&mut self, node: Node<'_>, owner: Option<usize>, place: Place) {
-        let parts = children(node);
+        let parts: Vec<Node<'_>> = children(node).collect();
         let parameters = parts
             .iter()
             .position(|part| part.kind() == "function_value_parameters");
@@ -673,7 +654,6 @@ impl<'s> Lowerer<'s> {
     /// Callers pass them from their own context.
     fn context_parameters(&mut self, node: Node<'_>) {
         let parameters: Vec<Node<'_>> = children(node)
-            .into_iter()
             .filter(|child| child.kind() == "modifiers")
             .flat_map(children)
             .filter(|modifier| modifier.kind() == "context_receiver")
@@ -685,7 +665,6 @@ impl<'s> Lowerer<'s> {
                 continue;
             };
             let ty = children(parameter)
-                .into_iter()
                 .find(|part| TYPES.contains(&part.kind()))
                 .map(|ty| self.ty(ty));
             self.code.bind(name, ty, None);
@@ -695,9 +674,9 @@ impl<'s> Lowerer<'s> {
     /// `{ ... }`, or `= value`, which returns it.
     pub fn function_body(&mut self, body: Node<'_>) -> ir::Node {
         let at = line(body);
-        match children(body).first() {
+        match children(body).next() {
             Some(value) if has_token(body, self.source, "=") => {
-                let value = self.expr(*value);
+                let value = self.expr(value);
                 ir::Node::new(Kind::Return, at).with(vec![value])
             }
             _ => self.block(body),
@@ -707,7 +686,6 @@ impl<'s> Lowerer<'s> {
     /// Whether a parameter of a list is a `vararg`.
     fn variadic(&self, list: Node<'_>) -> bool {
         children(list)
-            .into_iter()
             .filter(|part| part.kind() == "parameter_modifiers")
             .flat_map(children)
             .any(|modifier| self.text(modifier) == "vararg")
@@ -721,12 +699,10 @@ impl<'s> Lowerer<'s> {
         for part in children(list) {
             match part.kind() {
                 "parameter_modifiers" => {
-                    spread |= children(part)
-                        .into_iter()
-                        .any(|modifier| self.text(modifier) == "vararg")
+                    spread |= children(part).any(|modifier| self.text(modifier) == "vararg")
                 }
                 "parameter" => {
-                    let inner = children(part);
+                    let inner: Vec<Node<'_>> = children(part).collect();
                     let Some(name) = self.name(part, "simple_identifier") else {
                         continue;
                     };
@@ -770,9 +746,7 @@ impl<'s> Lowerer<'s> {
         constructor: &[String],
         parts: &mut Vec<ir::Node>,
     ) {
-        let Some(declaration) = children(node)
-            .into_iter()
-            .find(|part| part.kind() == "variable_declaration")
+        let Some(declaration) = children(node).find(|part| part.kind() == "variable_declaration")
         else {
             return;
         };
@@ -783,11 +757,8 @@ impl<'s> Lowerer<'s> {
         let value = self.property_value(node);
         // Without a type written, what follows `=` says it; what follows
         // `by` holds the value, and is not it.
-        let delegated = children(node)
-            .into_iter()
-            .any(|part| part.kind() == "property_delegate");
+        let delegated = children(node).any(|part| part.kind() == "property_delegate");
         let ty = children(declaration)
-            .into_iter()
             .find(|part| TYPES.contains(&part.kind()))
             .map(|ty| self.ty(ty))
             .or_else(|| {
@@ -799,11 +770,7 @@ impl<'s> Lowerer<'s> {
         let getter = accessors
             .iter()
             .find(|part| part.kind() == "getter")
-            .and_then(|getter| {
-                children(*getter)
-                    .into_iter()
-                    .find(|part| part.kind() == "function_body")
-            });
+            .and_then(|getter| children(*getter).find(|part| part.kind() == "function_body"));
         let abstract_member = place == Place::Interface && value.is_none();
         let val = self.binding(node) == Some("val");
         let is_static = matches!(place, Place::Top | Place::Static);
@@ -851,7 +818,7 @@ impl<'s> Lowerer<'s> {
             self.code.end(saved);
         }
         if let Some(setter) = accessors.iter().find(|part| part.kind() == "setter") {
-            let pieces = children(*setter);
+            let pieces: Vec<Node<'_>> = children(*setter).collect();
             if let Some(body) = pieces.iter().find(|part| part.kind() == "function_body") {
                 let saved = self.code.begin(is_static);
                 let parameter = pieces
@@ -880,7 +847,7 @@ impl<'s> Lowerer<'s> {
         let mut after = false;
         for child in node.children(&mut cursor) {
             if child.kind() == "property_delegate" {
-                return children(child).into_iter().next();
+                return children(child).next();
             }
             if after && child.is_named() && !child.kind().contains("comment") {
                 return Some(child);
@@ -898,7 +865,6 @@ impl<'s> Lowerer<'s> {
         let index = self.declare(name, DefKind::Type, owner, node);
         let bounds = self.type_parameters(node);
         let ty = children(node)
-            .into_iter()
             .find(|part| TYPES.contains(&part.kind()))
             .map(|ty| self.ty(ty));
         let def = &mut self.out.decls[index].def;
@@ -911,7 +877,7 @@ impl<'s> Lowerer<'s> {
     /// as a closure. Its members are reached through its own `this`, in a
     /// lambda around it too.
     pub fn anonymous(&mut self, body: Node<'_>) -> ir::Node {
-        let members = children(body);
+        let members: Vec<Node<'_>> = children(body).collect();
         let class = self.class(self.code.class_path(), &members, false);
         self.code.enter_class(class);
         let mut parts = Vec::new();
@@ -945,7 +911,6 @@ fn extended_this(extended: ir::Type) -> ir::Param {
 /// on the lines after it, which the grammar reads as the next members.
 fn accessors(node: Node<'_>) -> Vec<Node<'_>> {
     let mut found: Vec<Node<'_>> = children(node)
-        .into_iter()
         .filter(|part| matches!(part.kind(), "getter" | "setter"))
         .collect();
     let mut next = node.next_named_sibling();

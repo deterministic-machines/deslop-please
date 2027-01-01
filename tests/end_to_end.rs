@@ -206,7 +206,7 @@ fn sarif_output_reports_diagnostics() {
     assert_eq!(run_obj["tool"]["driver"]["name"], TOOL);
     assert_eq!(
         run_obj["tool"]["driver"]["rules"].as_array().unwrap().len(),
-        7
+        8
     );
     assert_eq!(run_obj["results"], serde_json::json!([]));
 
@@ -547,6 +547,35 @@ fn small_types_that_each_show_a_few_functions_are_not_shallow_however_many_they_
     let stats = run(&workspace("small_types", None, "small_types"), &[]);
     assert!(stats.stdout.contains(&format!("{TOOL}: ok")));
     assert_eq!(stats.code, Some(0));
+}
+
+#[test]
+fn work_is_repeated_when_one_result_would_do_for_both_times() {
+    let workspace = workspace("repeated_work", None, "repeated_work");
+    let report = run(&workspace, &[]);
+    assert!(report.stdout.contains(
+        "error[repeated-work]: `repeated_work::twice::after_a_check` has `repeated_work::work::words` \
+         done twice on `text`\n\
+         \x20 --> src/twice.rs:11:1\n\
+         \x20 = note: src/twice.rs:8:1: `is_short`, which calls `words` at src/work.rs:26:1\n\
+         \x20 = note: src/twice.rs:11:1: `words`\n\
+         \x20   repeated_work::twice::after_a_check\n\
+         \x20     ┣━▶  8  is_short ━▶ words\n\
+         \x20     ┗━▶ 11  words\n"
+    ));
+    // Every function of `twice`, and none of `once`.
+    let twice = [
+        "after_a_check",
+        "before_a_change",
+        "by_itself",
+        "for_each_line",
+        "in_a_match",
+        "through_two_helpers",
+    ];
+    let twice = twice.map(|caller| {
+        format!("repeated-work repeated_work::twice::{caller} -> repeated_work::work::words")
+    });
+    assert_eq!(keys(&workspace), twice);
 }
 
 #[test]

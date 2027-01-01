@@ -43,9 +43,9 @@ impl Lowerer<'_, '_> {
             match child.kind() {
                 "import_clause" => kinds.extend(self.clause(child)),
                 "import_require_clause" => {
-                    if let Some(alias) = children(child).first() {
+                    if let Some(alias) = children(child).next() {
                         kinds.push(ImportKind::Default {
-                            alias: self.text(*alias).to_owned(),
+                            alias: self.text(alias).to_owned(),
                         });
                     }
                 }
@@ -69,9 +69,9 @@ impl Lowerer<'_, '_> {
                     alias: self.text(child).to_owned(),
                 }),
                 "namespace_import" => {
-                    if let Some(alias) = children(child).first() {
+                    if let Some(alias) = children(child).next() {
                         kinds.push(ImportKind::Namespace {
-                            alias: self.text(*alias).to_owned(),
+                            alias: self.text(alias).to_owned(),
                         });
                     }
                 }
@@ -114,11 +114,7 @@ impl Lowerer<'_, '_> {
         }
         let source = value
             .child_by_field_name("arguments")
-            .and_then(|arguments| {
-                children(arguments)
-                    .into_iter()
-                    .find(|argument| argument.kind() == "string")
-            });
+            .and_then(|arguments| children(arguments).find(|argument| argument.kind() == "string"));
         let Some(specifier) = self.string(source) else {
             return;
         };
@@ -229,9 +225,9 @@ impl Lowerer<'_, '_> {
                 }
                 "namespace_export" => {
                     glob = false;
-                    if let Some(alias) = children(child).first() {
+                    if let Some(alias) = children(child).next() {
                         let kind = ImportKind::Namespace {
-                            alias: self.property_name(*alias),
+                            alias: self.property_name(alias),
                         };
                         found.push((at, import(&specifier, kind, true)));
                     }

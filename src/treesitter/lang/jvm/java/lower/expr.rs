@@ -21,10 +21,7 @@ pub(super) fn array_of(element: ir::Type, line: u32) -> ir::Type {
 impl Lowerer<'_> {
     /// Each named child of `node`, lowered.
     pub fn all(&mut self, node: Node<'_>) -> Vec<ir::Node> {
-        children(node)
-            .into_iter()
-            .map(|child| self.expr(child))
-            .collect()
+        children(node).map(|child| self.expr(child)).collect()
     }
 
     /// A block of statements, in a scope of its own.
@@ -183,7 +180,6 @@ impl Lowerer<'_> {
             ),
             "labeled_statement" => {
                 let parts = children(node)
-                    .into_iter()
                     .filter(|part| part.kind() != "identifier")
                     .map(|part| self.single(part))
                     .collect();
@@ -268,7 +264,6 @@ impl Lowerer<'_> {
                                     continue;
                                 };
                                 let types: Vec<ir::Type> = children(part)
-                                    .into_iter()
                                     .filter(|child| child.kind() == "catch_type")
                                     .flat_map(children)
                                     .map(|ty| self.ty(ty))
@@ -294,10 +289,7 @@ impl Lowerer<'_> {
                     parts.push(tree(Kind::Other, at, "catch", inner));
                 }
                 "finally_clause" => {
-                    let inner = children(clause)
-                        .into_iter()
-                        .map(|block| self.block(block))
-                        .collect();
+                    let inner = children(clause).map(|block| self.block(block)).collect();
                     parts.push(tree(Kind::Other, at, "finally", inner));
                 }
                 _ => {}
@@ -316,8 +308,8 @@ impl Lowerer<'_> {
         );
         for arm in node
             .child_by_field_name("body")
-            .map(children)
-            .unwrap_or_default()
+            .into_iter()
+            .flat_map(children)
         {
             self.code.enter();
             let mut inner = Vec::new();
@@ -327,7 +319,8 @@ impl Lowerer<'_> {
                     self.statement(part, &mut inner);
                     continue;
                 }
-                default |= children(part).is_empty() || self.text(part).starts_with("default");
+                default |=
+                    children(part).next().is_none() || self.text(part).starts_with("default");
                 for label in children(part) {
                     match label.kind() {
                         "pattern" | "type_pattern" | "record_pattern" => {
@@ -355,7 +348,7 @@ impl Lowerer<'_> {
                 }
             }
             "type_pattern" | "record_pattern_component" => {
-                let parts = children(node);
+                let parts: Vec<Node<'_>> = children(node).collect();
                 let ty = parts
                     .iter()
                     .find(|part| !matches!(part.kind(), "identifier" | "underscore_pattern"))
@@ -415,7 +408,6 @@ impl Lowerer<'_> {
             | "text_block" => ir::Node::named(Kind::Lit, at, self.text(node)),
             "string_literal" => {
                 let fields: Vec<ir::Node> = children(node)
-                    .into_iter()
                     .filter(|child| child.kind() == "string_interpolation")
                     .flat_map(children)
                     .map(|field| self.expr(field))
@@ -596,7 +588,7 @@ impl Lowerer<'_> {
                         "identifier" | "inferred_parameters" => {
                             let names = match parameters.kind() {
                                 "identifier" => vec![parameters],
-                                _ => children(parameters),
+                                _ => children(parameters).collect(),
                             };
                             for name in names {
                                 let name = self.text(name);
@@ -619,7 +611,7 @@ impl Lowerer<'_> {
                 ir::Node::new(Kind::Closure, at).with(parts)
             }
             "method_reference" => {
-                let parts = children(node);
+                let parts: Vec<Node<'_>> = children(node).collect();
                 let base = parts.first().map(|base| match base.kind() {
                     "identifier" | "scoped_identifier" | "field_access" => self.expr(*base),
                     "type_identifier"
@@ -644,7 +636,7 @@ impl Lowerer<'_> {
             }
             "class_literal" => {
                 let mut literal = ir::Node::named(Kind::Other, at, ".class");
-                literal.ty = children(node).first().map(|ty| self.ty(*ty));
+                literal.ty = children(node).next().map(|ty| self.ty(ty));
                 literal
             }
             "template_expression" => {
@@ -730,7 +722,6 @@ impl Lowerer<'_> {
             "type_identifier" => named_type(&self.code.type_name(self.text(node)), at, Vec::new()),
             "scoped_type_identifier" => {
                 let name: String = children(node)
-                    .into_iter()
                     .filter(|part| !matches!(part.kind(), "annotation" | "marker_annotation"))
                     .map(|part| self.ty(part).name)
                     .collect::<Vec<_>>()
@@ -743,7 +734,7 @@ impl Lowerer<'_> {
                 for part in children(node) {
                     match part.kind() {
                         "type_arguments" => {
-                            args.extend(children(part).into_iter().map(|arg| self.ty(arg)));
+                            args.extend(children(part).map(|arg| self.ty(arg)));
                         }
                         _ => base = Some(self.ty(part)),
                     }
@@ -768,7 +759,6 @@ impl Lowerer<'_> {
             "wildcard" => {
                 let mut wildcard = ir::Type::new("?", at);
                 wildcard.args = children(node)
-                    .into_iter()
                     .filter(|part| {
                         !matches!(part.kind(), "annotation" | "marker_annotation" | "super")
                     })
@@ -777,15 +767,11 @@ impl Lowerer<'_> {
                 wildcard
             }
             "annotated_type" => children(node)
-                .into_iter()
                 .find(|part| !matches!(part.kind(), "annotation" | "marker_annotation"))
                 .map_or_else(|| ir::Type::new("", at), |inner| self.ty(inner)),
             "intersection_type" => {
                 let mut both = ir::Type::new("&", at).formed(ir::Form::Intersection);
-                both.args = children(node)
-                    .into_iter()
-                    .map(|part| self.ty(part))
-                    .collect();
+                both.args = children(node).map(|part| self.ty(part)).collect();
                 both
             }
             _ => ir::Type::new(self.text(node), at),
