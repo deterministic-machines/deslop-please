@@ -13,7 +13,7 @@ use crate::ir::{Def, DefKind, Form, Kind, Node, Type};
 /// of each of its parameters differ in size.
 pub(super) fn find(index: &Index<'_>, all: &[(ItemId, &Def)]) -> HashMap<ItemId, Vec<bool>> {
     let mut types = Types::new(index);
-    let mut callers: HashMap<ItemId, Vec<ItemId>> = HashMap::new();
+    let mut users: HashMap<ItemId, Vec<ItemId>> = HashMap::new();
     let mut outside = HashSet::new();
     let mut works = Vec::new();
     for &(item, def) in all {
@@ -21,24 +21,23 @@ pub(super) fn find(index: &Index<'_>, all: &[(ItemId, &Def)]) -> HashMap<ItemId,
         if let Some(node) = &def.body {
             lang::walk(node, &mut |node, above| body.read(index, node, above));
         }
-        for called in body.calls {
-            callers.entry(called).or_default().push(item);
+        for used in body.uses {
+            users.entry(used).or_default().push(item);
         }
+        outside.extend(body.assigns);
         let mut given = def.params.iter().filter_map(|param| param.ty.as_ref());
-        if body.outside || given.any(holds_cell) {
+        if body.outside || given.any(|ty| holds_cell(index, ty)) {
             outside.insert(item);
         }
         let collects = def.ty.as_ref().is_some_and(|ty| types.collects(ty));
-        if (body.loops || body.computes && collects)
-            && gives_something(def)
-            && !types.is_chosen_by_caller(def)
-        {
+        if (body.loops || body.computes && collects) && gives_something(def) {
             works.push((item, def));
         }
     }
+    dispatch(index, &mut users, &mut outside);
     let mut open: Vec<ItemId> = outside.iter().copied().collect();
     while let Some(item) = open.pop() {
-        let more = callers.remove(&item).unwrap_or_default();
+        let more = users.remove(&item).unwrap_or_default();
         open.extend(more.into_iter().filter(|&caller| outside.insert(caller)));
     }
     works
@@ -48,6 +47,42 @@ pub(super) fn find(index: &Index<'_>, all: &[(ItemId, &Def)]) -> HashMap<ItemId,
         .collect()
 }
 
+/// Adds that a trait's method runs each implementation of it, and that one
+/// with neither a body nor an implementation can do anything.
+fn dispatch(
+    index: &Index<'_>,
+    users: &mut HashMap<ItemId, Vec<ItemId>>,
+    outside: &mut HashSet<ItemId>,
+) {
+    let functions = || {
+        let functions = index
+            .defs
+            .iter()
+            .filter(|def| def.kind == DefKind::Function);
+        functions.filter_map(|def| Some((index.item(Some(&def.symbol))?, def)))
+    };
+    let mut implementations: HashMap<_, Vec<ItemId>> = HashMap::new();
+    for (item, def) in functions() {
+        if let Some(of) = &def.implements {
+            let method = (lang::last(&of.name), lang::last(&def.name));
+            implementations.entry(method).or_default().push(item);
+        }
+    }
+    for (item, def) in functions() {
+        let of = index.item(def.of.as_deref()).map(|of| index.def(of));
+        let method = of.map(|of| (lang::last(&of.name), lang::last(&def.name)));
+        match method.and_then(|method| implementations.get(&method)) {
+            Some(all) => {
+                for &implementation in all {
+                    users.entry(implementation).or_default().push(item);
+                }
+            }
+            None if def.body.is_none() => _ = outside.insert(item),
+            None => {}
+        }
+    }
+}
+
 /// What the code of a body says of the work it does.
 #[derive(Default)]
 struct Body {
@@ -55,7 +90,10 @@ struct Body {
     computes: bool,
     /// It asks something that can answer otherwise the next time.
     outside: bool,
-    calls: Vec<ItemId>,
+    /// The functions and statics it names.
+    uses: Vec<ItemId>,
+    /// What it assigns to by name: a `static mut`.
+    assigns: Vec<ItemId>,
 }
 
 impl Body {
@@ -71,17 +109,21 @@ impl Body {
         let Some(item) = index.item(node.symbol.as_deref()) else {
             let runs = lang::is_callee(node, above) || node.kind == Kind::Op;
             let name = node.symbol.as_deref().or(runs.then(|| node.name()));
-            self.outside |= name.is_some_and(names::asks_outside);
+            self.outside |= name.is_some_and(names::asks_outside)
+                || node.kind == Kind::Name && names::is_static(node.name());
             return;
         };
         let def = index.def(item);
-        match def.kind {
-            DefKind::Function => self.calls.push(item),
-            DefKind::Field | DefKind::Constant => {
-                self.outside |= def.ty.as_ref().is_some_and(holds_cell);
-            }
-            _ => {}
+        if matches!(def.kind, DefKind::Function | DefKind::Constant) {
+            self.uses.push(item);
         }
+        if let [.., assign] = above
+            && assign.kind == Kind::Assign
+            && std::ptr::eq(&assign.children[0], node)
+        {
+            self.assigns.push(item);
+        }
+        self.outside |= def.ty.as_ref().is_some_and(|ty| holds_cell(index, ty));
     }
 }
 
@@ -96,11 +138,23 @@ fn gives_something(def: &Def) -> bool {
         })
 }
 
-/// Whether what a `ty` holds can change while it is only borrowed.
-fn holds_cell(ty: &Type) -> bool {
-    ty.walk()
-        .iter()
-        .any(|ty| names::is_cell(lang::last(&ty.name)))
+/// Whether what a `ty` holds can change while it is only borrowed, or is
+/// unknown, as another crate's is.
+fn holds_cell(index: &Index<'_>, ty: &Type) -> bool {
+    ty.walk().iter().any(|ty| {
+        let stands_for = index.item(ty.symbol.as_deref()).map(|item| index.def(item));
+        match stands_for {
+            Some(def) if def.kind == DefKind::Type => {
+                def.ty.as_ref().is_some_and(|ty| holds_cell(index, ty))
+            }
+            Some(_) => false,
+            None => {
+                ty.form == Some(Form::Pointer)
+                    || names::is_cell(lang::last(&ty.name))
+                    || ty.symbol.as_deref().is_some_and(names::asks_outside)
+            }
+        }
+    })
 }
 
 /// What the types of the workspace hold.
@@ -112,8 +166,6 @@ struct Types<'a, 'w> {
     /// are made before the work is done.
     collections: HashSet<&'w str>,
     fixed: HashMap<ItemId, bool>,
-    /// What each type's `impl` blocks write it as.
-    implemented: HashMap<&'w str, Vec<&'w Type>>,
 }
 
 impl<'a, 'w> Types<'a, 'w> {
@@ -123,7 +175,6 @@ impl<'a, 'w> Types<'a, 'w> {
             fields: HashMap::new(),
             collections: HashSet::new(),
             fixed: HashMap::new(),
-            implemented: HashMap::new(),
         };
         let mut iterators = HashSet::new();
         for def in &index.defs {
@@ -136,9 +187,6 @@ impl<'a, 'w> Types<'a, 'w> {
                 .is_some_and(|of| lang::last(&of.name) == "Iterator")
             {
                 iterators.insert(of);
-            }
-            if let (DefKind::Impl, Some(ty)) = (def.kind, &def.ty) {
-                types.implemented.entry(of).or_default().push(ty);
             }
             if let (DefKind::Field, Some(ty)) = (def.kind, &def.ty) {
                 let holder = index.item(Some(of)).map(|holder| index.def(holder));
@@ -161,22 +209,6 @@ impl<'a, 'w> Types<'a, 'w> {
             .map(|(of, _)| *of)
             .collect();
         types
-    }
-
-    /// Whether the result of `def` is of a type that what it is given does not
-    /// settle, as that of `parse` is: two calls can ask for different ones.
-    fn is_chosen_by_caller(&self, def: &Def) -> bool {
-        let own = def.of.as_deref().and_then(|of| self.implemented.get(of));
-        let given: Vec<&Type> = own
-            .into_iter()
-            .flatten()
-            .copied()
-            .chain(def.params.iter().filter_map(|param| param.ty.as_ref()))
-            .flat_map(Type::walk)
-            .collect();
-        def.ty.iter().flat_map(Type::walk).any(|ty| {
-            names::is_type_parameter(ty) && given.iter().all(|given| given.name != ty.name)
-        })
     }
 
     /// Whether making a `ty` makes a collection.

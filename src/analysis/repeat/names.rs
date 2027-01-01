@@ -3,7 +3,6 @@
 
 use crate::analysis::Language;
 use crate::analysis::lang::types;
-use crate::ir::Type;
 
 /// Whether a macro ends its function in a failure.
 pub fn gives_up(name: &str) -> bool {
@@ -15,7 +14,7 @@ pub fn is_cell(ty: &str) -> bool {
     ty.starts_with("Atomic") || CELLS.contains(&ty)
 }
 
-const CELLS: [&str; 14] = [
+const CELLS: [&str; 15] = [
     "ArcSwap",
     "Cell",
     "Condvar",
@@ -24,6 +23,7 @@ const CELLS: [&str; 14] = [
     "LazyCell",
     "LazyLock",
     "Mutex",
+    "NonNull",
     "OnceCell",
     "OnceLock",
     "RefCell",
@@ -34,28 +34,18 @@ const CELLS: [&str; 14] = [
 
 /// Whether what a name outside the workspace stands for, a path or a method,
 /// asks what can answer otherwise the next time: a file, the environment,
-/// another process or thread, a clock.
+/// another process or thread, a clock. What another crate does is unknown.
 pub fn asks_outside(name: &str) -> bool {
-    OUTSIDE.iter().any(|module| {
-        name.strip_prefix(module)
-            .is_some_and(|rest| rest.starts_with("::"))
-    }) || ASKS.contains(&name)
+    match name.split_once("::") {
+        Some(("std" | "core" | "alloc", rest)) => {
+            OUTSIDE.contains(&rest.split("::").next().unwrap_or(rest))
+        }
+        Some((of, _)) => of.starts_with(|first: char| first.is_ascii_lowercase()),
+        None => ASKS.contains(&name),
+    }
 }
 
-const OUTSIDE: [&str; 12] = [
-    "fs_err",
-    "libc",
-    "rand",
-    "std::env",
-    "std::fs",
-    "std::io",
-    "std::net",
-    "std::os",
-    "std::process",
-    "std::thread",
-    "std::time",
-    "tokio",
-];
+const OUTSIDE: [&str; 8] = ["env", "fs", "io", "net", "os", "process", "thread", "time"];
 
 const ASKS: [&str; 19] = [
     "asm!",
@@ -99,7 +89,69 @@ pub fn is_fixed(ty: &str) -> bool {
     types(Some(Language::Rust)).scalars.contains(&ty)
 }
 
-/// Whether `ty` is a type parameter, by how they are named.
-pub fn is_type_parameter(ty: &Type) -> bool {
-    ty.form.is_none() && ty.symbol.is_none() && matches!(ty.name.as_bytes(), [b'A'..=b'Z'])
+/// Whether a method of a library only reads what it is called on, and gives
+/// nothing that holds it.
+pub fn only_reads(method: &str) -> bool {
+    READS.contains(&method)
+}
+
+const READS: [&str; 45] = [
+    "all",
+    "any",
+    "as_bytes",
+    "as_deref",
+    "as_path",
+    "as_ref",
+    "as_slice",
+    "as_str",
+    "binary_search",
+    "bytes",
+    "chars",
+    "clone",
+    "cloned",
+    "concat",
+    "contains",
+    "contains_key",
+    "copied",
+    "count",
+    "ends_with",
+    "eq",
+    "first",
+    "get",
+    "is_empty",
+    "is_err",
+    "is_none",
+    "is_ok",
+    "is_some",
+    "iter",
+    "join",
+    "keys",
+    "last",
+    "len",
+    "lines",
+    "max",
+    "min",
+    "position",
+    "split",
+    "starts_with",
+    "sum",
+    "to_owned",
+    "to_string",
+    "to_vec",
+    "trim",
+    "values",
+    "windows",
+];
+
+/// Whether an operator only reads its operands: `+` takes the text before it.
+pub fn compares(operator: &str) -> bool {
+    matches!(operator, "==" | "!=" | "<" | ">" | "<=" | ">=")
+}
+
+/// Whether a name that nothing declares is a static that a macro made.
+pub fn is_static(name: &str) -> bool {
+    name.len() > 1
+        && name
+            .bytes()
+            .all(|byte| !byte.is_ascii_lowercase() && byte != b':')
 }
