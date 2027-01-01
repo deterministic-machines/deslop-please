@@ -16,6 +16,7 @@ use super::is_source_file;
 use crate::Error;
 use crate::tree::NodeKind;
 use crate::treesitter::lang::{DiscoveredFile, Language, WorkspaceLayout};
+use crate::treesitter::syntax;
 
 /// Directories never descended into, whatever `.gitignore` says.
 const SKIP_DIRECTORIES: &[&str] = &[
@@ -323,16 +324,7 @@ struct RawTarget {
 /// Statically parse `Package.swift` with `tree-sitter-swift` to extract the
 /// package name and declared targets.
 fn parse_package_manifest(source: &str) -> ParsedManifest {
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_swift::LANGUAGE.into())
-        .expect("tree-sitter-swift is a linked language");
-    let Some(tree) = parser.parse(source, None) else {
-        return ParsedManifest {
-            package_name: None,
-            targets: Vec::new(),
-        };
-    };
+    let tree = syntax::parse(tree_sitter_swift::LANGUAGE, source);
     let mut parsed = ParsedManifest {
         package_name: None,
         targets: Vec::new(),

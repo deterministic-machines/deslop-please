@@ -8,20 +8,14 @@ use tree_sitter::Node;
 
 use crate::ir::{self, Form, Sharing};
 use crate::treesitter::lowered::ask;
+use crate::treesitter::syntax::{children, line_of, listed};
 
-use super::{Lowerer, children};
-
-/// `ty` asking for no symbol anywhere in it.
-pub(super) fn unasked(mut ty: ir::Type) -> ir::Type {
-    ty.symbol = None;
-    ty.args = ty.args.into_iter().map(unasked).collect();
-    ty
-}
+use super::Lowerer;
 
 impl Lowerer<'_> {
     /// The annotation `node` as a type, each name in it asking for a symbol.
     pub(super) fn annotation(&self, node: Node<'_>) -> ir::Type {
-        self.ty(node, self.line(node))
+        self.ty(node, line_of(node))
     }
 
     fn ty(&self, node: Node<'_>, line: u32) -> ir::Type {
@@ -34,10 +28,7 @@ impl Lowerer<'_> {
             ..ir::Type::new(name, line).shared(Sharing::Object)
         };
         let all = |node: Node<'_>| -> Vec<ir::Type> {
-            children(node)
-                .into_iter()
-                .map(|child| self.ty(child, line))
-                .collect()
+            children(node).map(|child| self.ty(child, line)).collect()
         };
         match node.kind() {
             "identifier" => path(self.text(node).to_owned()),
@@ -56,7 +47,7 @@ impl Lowerer<'_> {
                 ty
             }
             "generic_type" => {
-                let parts = children(node);
+                let parts = listed(node);
                 let Some((base, rest)) = parts.split_first() else {
                     return named(self.text(node), Vec::new());
                 };
@@ -82,7 +73,7 @@ impl Lowerer<'_> {
                 }
             }
             "type" | "parenthesized_expression" | "constrained_type" | "splat_type" => {
-                match children(node).as_slice() {
+                match listed(node).as_slice() {
                     [one] => self.ty(*one, line),
                     _ => named(self.text(node), all(node)),
                 }
@@ -96,20 +87,14 @@ impl Lowerer<'_> {
         }
     }
 
-    /// `a.b.c`, with what is written between the parts left out.
+    /// A dotted name's segments, as one path.
     pub(super) fn dotted(&self, node: Node<'_>) -> String {
-        self.text(node)
-            .split('.')
-            .map(str::trim)
-            .filter(|segment| !segment.is_empty())
-            .collect::<Vec<_>>()
-            .join(".")
+        self.segments(node).join(".")
     }
 
     /// The path a string written as a type holds: `"Queue"`, `'app.Queue'`.
     fn forward_reference(&self, node: Node<'_>) -> Option<String> {
         let name: String = children(node)
-            .into_iter()
             .filter(|child| child.kind() == "string_content")
             .map(|child| self.text(child))
             .collect();
@@ -124,7 +109,7 @@ impl Lowerer<'_> {
     /// The type a field holds when only its first value says: a literal's,
     /// or what a call of a class or a collection makes.
     pub(super) fn value_type(&self, value: Node<'_>) -> Option<ir::Type> {
-        let line = self.line(value);
+        let line = line_of(value);
         let simple = |name: &str| Some(ir::Type::new(name, line).shared(Sharing::Object));
         match value.kind() {
             "list" | "list_comprehension" => simple("list"),

@@ -15,7 +15,7 @@ use crate::tree::NodeId;
 use crate::treesitter::lowered::{ASK, Import, ImportKind, InlineModule, Lowered, Scope, asks};
 
 use super::Binder;
-use super::env::{Env, Extended, Found, Outside, Reader, Recv};
+use super::env::{Env, Extended, Found, Outside, Reader, Recv, chained};
 use super::lambda::Lambda;
 use super::scope::Place;
 
@@ -154,7 +154,7 @@ impl Binder {
                     || (decl.def.kind == DefKind::Function
                         && decl.name == "init"
                         && env.contains_key("self")));
-            let jvm_implicit_this = matches!(language, Language::Java | Language::Kotlin)
+            let jvm_implicit_this = language.is_jvm()
                 && (decl.def.params.first().is_some_and(|p| p.name == "this")
                     || matches!(decl.def.kind, DefKind::Type | DefKind::Field));
             let mut site = Site {
@@ -305,7 +305,7 @@ impl Binder {
             // chains treat them identically to direct class members. A
             // Kotlin extension called bare stays a name. Kotlin's lowering
             // writes a local in scope as one, so a name is none.
-            if matches!(site.reader.language, Language::Java | Language::Kotlin)
+            if site.reader.language.is_jvm()
                 && node.kind == Kind::Name
                 && !node.name().contains('.')
                 && (site.reader.language == Language::Kotlin || !site.env.contains_key(node.name()))
@@ -590,7 +590,7 @@ impl Binder {
             let symbol = full.join(".");
             return (!full.is_empty() && !self.symbols.contains(&symbol)).then_some(symbol);
         }
-        if matches!(site.reader.language, Language::Java | Language::Kotlin) {
+        if site.reader.language.is_jvm() {
             let mut full = match imported(site, first) {
                 Some(full) => full,
                 // What a star import of a package outside the workspace may
@@ -704,10 +704,12 @@ impl Binder {
     /// what one of them declares, or there is no next.
     fn in_jvm_package(&self, path: &[String]) -> bool {
         self.package_names.values().any(|&package| {
-            if !matches!(
-                self.tree.node(package).language,
-                Some(Language::Java | Language::Kotlin)
-            ) {
+            if !self
+                .tree
+                .node(package)
+                .language
+                .is_some_and(Language::is_jvm)
+            {
                 return false;
             }
             let mut module = package;
@@ -853,11 +855,8 @@ fn imported(site: &Site<'_>, name: &str) -> Option<Vec<String>> {
 /// from, `node:` left off, and the name imported there:
 /// `timers/promises.setTimeout`.
 fn specified(site: &Site<'_>, name: &str) -> Option<String> {
-    let import = site.imports.iter().find(|import| match &import.kind {
-        ImportKind::Named { name: named, alias } => alias.as_deref().unwrap_or(named) == name,
-        ImportKind::Namespace { alias } | ImportKind::Default { alias } => alias == name,
-        ImportKind::Glob | ImportKind::SideEffect | ImportKind::Include { .. } => false,
-    })?;
+    let mut imports = site.imports.iter();
+    let import = imports.find(|import| import.binds() == Some(name))?;
     let specifier = import.specifier.as_deref()?;
     let module = specifier.strip_prefix("node:").unwrap_or(specifier);
     Some(match &import.kind {
@@ -876,32 +875,22 @@ fn binding(import: &Import, language: Language) -> Option<(&str, Vec<String>)> {
         }
         _ => import.path.clone(),
     };
-    match &import.kind {
-        ImportKind::Namespace { alias } | ImportKind::Default { alias } => Some((alias, path)),
-        ImportKind::Named { name, alias } => {
-            // Rust and Swift write the name in the path: `use std::time::Instant as Now`,
-            // `import struct Core.Queue`.
-            if !matches!(language, Language::Rust | Language::Swift) {
-                path.push(name.clone());
-            }
-            Some((alias.as_deref().unwrap_or(name), path))
-        }
-        ImportKind::Glob | ImportKind::SideEffect | ImportKind::Include { .. } => None,
+    // Rust and Swift write the name in the path: `use std::time::Instant as Now`,
+    // `import struct Core.Queue`.
+    if let ImportKind::Named { name, .. } = &import.kind
+        && !matches!(language, Language::Rust | Language::Swift)
+    {
+        path.push(name.clone());
     }
+    Some((import.binds()?, path))
 }
 
 /// The path a chain of fields on a name writes: `time.Sleep`.
 fn field_path(node: &ir::Node) -> Option<Vec<String>> {
-    let mut path = Vec::new();
-    let mut current = node;
-    while current.kind == Kind::Field {
-        path.push(current.name().to_owned());
-        current = current.children.first()?;
-    }
-    if current.kind != Kind::Name || current.name().is_empty() {
+    let (start, mut path) = chained(node)?;
+    if start.kind != Kind::Name || start.name().is_empty() {
         return None;
     }
-    path.push(current.name().to_owned());
-    path.reverse();
+    path.insert(0, start.name().to_owned());
     Some(path)
 }

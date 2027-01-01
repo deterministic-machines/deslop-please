@@ -1,6 +1,7 @@
-use super::{children, declarator_name, declared_type, inner, line, qualified_name, text};
+use super::{declarator_name, declared_type, inner, qualified_name, text};
 use crate::ir::{self, Kind, Param};
 use crate::treesitter::lowered::ask;
+use crate::treesitter::syntax::{children, line_of, listed};
 use tree_sitter::Node;
 
 pub(super) struct Body<'s> {
@@ -17,7 +18,7 @@ fn bound_names(declarator: Node<'_>) -> Vec<Node<'_>> {
     let mut at = Some(declarator);
     while let Some(node) = at {
         if node.kind() == "structured_binding_declarator" {
-            return children(node);
+            return listed(node);
         }
         at = inner(node);
     }
@@ -33,10 +34,7 @@ impl<'s> Body<'s> {
     }
 
     fn parts(&mut self, node: Node<'_>) -> Vec<ir::Node> {
-        children(node)
-            .into_iter()
-            .map(|n| self.expression(n))
-            .collect()
+        children(node).map(|n| self.expression(n)).collect()
     }
 
     /// A local for each name, with no value or type of its own.
@@ -46,7 +44,7 @@ impl<'s> Body<'s> {
             .map(|&node| {
                 let name = text(node, self.source);
                 self.locals.push(name.to_owned());
-                ir::Node::named(Kind::Let, line(node), name)
+                ir::Node::named(Kind::Let, line_of(node), name)
             })
             .collect()
     }
@@ -70,7 +68,7 @@ impl<'s> Body<'s> {
                     _ => continue,
                 };
                 parts.push(
-                    ir::Node::named(Kind::Let, line(name), text(name, self.source))
+                    ir::Node::named(Kind::Let, line_of(name), text(name, self.source))
                         .with(vec![self.expression(value)]),
                 );
             }
@@ -85,7 +83,8 @@ impl<'s> Body<'s> {
                 let Some(name) = declarator.and_then(declarator_name) else {
                     continue;
                 };
-                let mut binding = ir::Node::named(Kind::Let, line(name), text(name, self.source));
+                let mut binding =
+                    ir::Node::named(Kind::Let, line_of(name), text(name, self.source));
                 binding.ty = declared_type(param, declarator, self.source);
                 parts.push(binding);
             }
@@ -97,13 +96,13 @@ impl<'s> Body<'s> {
         }
         self.locals.truncate(start);
         if parts.is_empty() {
-            return ir::Node::named(Kind::Other, line(node), node.kind());
+            return ir::Node::named(Kind::Other, line_of(node), node.kind());
         }
-        ir::Node::new(Kind::Closure, line(node)).with(parts)
+        ir::Node::new(Kind::Closure, line_of(node)).with(parts)
     }
 
     pub(super) fn expression(&mut self, node: Node<'_>) -> ir::Node {
-        let at = line(node);
+        let at = line_of(node);
         let other = || ir::Node::named(Kind::Other, at, node.kind());
         match node.kind() {
             "identifier" | "qualified_identifier" | "this" => {
@@ -152,13 +151,13 @@ impl<'s> Body<'s> {
                 let start = self.locals.len();
                 let parts = self.parts(node);
                 self.locals.truncate(start);
-                ir::Node::new(Kind::Block, at).with(parts)
+                ir::Node::block(at, parts)
             }
             "expression_statement" | "parenthesized_expression" => {
                 ir::Node::ungroup(at, self.parts(node))
             }
             "return_statement" => ir::Node::new(Kind::Return, at).with(
-                children(node)
+                listed(node)
                     .first()
                     .map(|n| self.expression(*n))
                     .into_iter()
@@ -217,7 +216,7 @@ impl<'s> Body<'s> {
                 let mut parts = vec![];
                 for param in node
                     .child_by_field_name("parameters")
-                    .map(children)
+                    .map(listed)
                     .into_iter()
                     .flatten()
                 {
@@ -233,7 +232,7 @@ impl<'s> Body<'s> {
                     parts.push(self.expression(body));
                 }
                 self.locals.truncate(start);
-                ir::Node::new(Kind::Block, at).with(parts)
+                ir::Node::block(at, parts)
             }
             "assignment_expression" => {
                 let (Some(left), Some(right)) = (
@@ -309,6 +308,10 @@ impl<'s> Body<'s> {
             "lambda_expression" => self.lambda(node),
             "ERROR" => other(),
             kind if kind.starts_with("preproc_") => other(),
+            // A leaf, like the name of a type, is only its text.
+            _ if node.named_child_count() == 0 => {
+                ir::Node::named(Kind::Other, at, text(node, self.source))
+            }
             _ => other().with(self.parts(node)),
         }
     }

@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ir::{self, DefKind};
 use crate::language::Language;
 use crate::tree::{NodeId, NodeKind, Tree};
+use crate::treesitter::lang::rust::is_test_module;
 use crate::treesitter::lang::{LanguageFrontend, WorkspaceLayout};
 use crate::treesitter::lowered::{Lowered, Scope};
 
@@ -522,8 +523,4 @@ fn add_inline(tree: &mut Tree, parent: NodeId, name: &str, test: bool) -> NodeId
         tree.node_mut(node).test = true;
     }
     node
-}
-
-fn is_test_module(name: &str) -> bool {
-    name == "tests" || name == "test" || name.ends_with("_tests") || name.starts_with("test_")
 }

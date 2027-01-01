@@ -71,10 +71,7 @@ fn forwarder(
     }
     let mut fields = Vec::new();
     if !forwarding.fields.is_empty() {
-        let parent = program.items[item.index()].parent?;
-        if program.items[parent.index()].kind != ItemKind::Type {
-            return None;
-        }
+        let parent = program.type_around(item)?;
         for field in &forwarding.fields {
             let field = code.index.item(field.symbol.as_deref())?;
             if program.items[field.index()].kind != ItemKind::Field {
@@ -114,10 +111,7 @@ fn accessor(program: &Program, code: &Code<'_>, item: ItemId, body: &Body<'_>) -
     if !function.takes_self || candidate.ops.is_empty() {
         return None;
     }
-    let parent = function.parent?;
-    if program.items[parent.index()].kind != ItemKind::Type {
-        return None;
-    }
+    let parent = program.type_around(item)?;
     let def = code.index.def(item);
     let passing = def.params.first().and_then(|param| param.passing);
     let types = lang::types(language(program, item));
@@ -143,10 +137,13 @@ fn accessor(program: &Program, code: &Code<'_>, item: ItemId, body: &Body<'_>) -
         && !lends_to_write
         && def.ty.as_ref().is_some_and(|ty| {
             !ty.walk().into_iter().any(|part| {
-                matches!(
-                    part.form,
-                    Some(Form::Reference | Form::MutableReference | Form::Pointer | Form::Lifetime)
-                ) || types.lends(lang::last(&part.name)).is_some()
+                // A type of the workspace that holds a borrow hides what it
+                // borrows.
+                let holds = code.index.item(part.symbol.as_deref()).is_none()
+                    && part.args.iter().any(|arg| arg.form == Some(Form::Lifetime));
+                holds
+                    || part.points()
+                    || types.lends(lang::last(&part.name)).is_some()
                     || shares(code, types, part, lang::shape(part).as_ref())
             })
         });

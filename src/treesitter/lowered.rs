@@ -26,6 +26,20 @@ pub fn asks(symbol: Option<&ir::Symbol>) -> bool {
     symbol.is_some_and(|symbol| symbol == ASK)
 }
 
+/// `ty` with nothing in it asking to be bound: the type of a second name, or
+/// of a second def, that the code writes once.
+pub fn unasked(mut ty: ir::Type) -> ir::Type {
+    ty.symbol = None;
+    ty.args = ty.args.into_iter().map(unasked).collect();
+    ty
+}
+
+/// The type of each name that a declaration of several gives `ty`, without
+/// end: what the code writes once asks to be bound once.
+pub fn shared(ty: Option<ir::Type>) -> impl Iterator<Item = Option<ir::Type>> {
+    std::iter::successors(Some(ty), |ty| Some(ty.clone().map(unasked)))
+}
+
 /// Which module of a file something is written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Scope {
@@ -101,6 +115,17 @@ pub struct Import {
     pub kind: ImportKind,
     /// `pub use ...`, `export ... from '...'`.
     pub reexport: bool,
+}
+
+impl Import {
+    /// The one name that it binds.
+    pub fn binds(&self) -> Option<&str> {
+        match &self.kind {
+            ImportKind::Named { name, alias } => Some(alias.as_deref().unwrap_or(name)),
+            ImportKind::Namespace { alias } | ImportKind::Default { alias } => Some(alias),
+            ImportKind::Glob | ImportKind::SideEffect | ImportKind::Include { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

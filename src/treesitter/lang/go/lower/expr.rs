@@ -5,14 +5,22 @@
 use tree_sitter::Node;
 
 use crate::ir::{self, Kind};
-use crate::treesitter::lowered::ask;
+use crate::treesitter::lowered::{ask, shared};
+use crate::treesitter::syntax::{children, has_child, line_of, listed};
 
-use super::{BUILTINS, Lowerer, children, field_children, node};
+use super::types::{applied_to, each_type};
+use super::{BUILTINS, Lowerer, field_children};
 
 impl Lowerer<'_> {
+    /// What `node` has as its `field`, as code.
+    pub(super) fn expr_at(&mut self, node: Node<'_>, field: &str) -> Option<ir::Node> {
+        let value = node.child_by_field_name(field)?;
+        Some(self.expr(value))
+    }
+
     /// `node`, as code.
     pub(super) fn expr(&mut self, node: Node<'_>) -> ir::Node {
-        let line = self.line(node);
+        let line = line_of(node);
         match node.kind() {
             "identifier" => self.identifier(node),
             "int_literal"
@@ -36,9 +44,9 @@ impl Lowerer<'_> {
                     .unwrap_or_default();
                 let operand = self.parts(node, &["operand"]);
                 match operator.as_str() {
-                    "&" => super::node(Kind::Address, line, "&", operand),
-                    "*" => super::node(Kind::Deref, line, "*", operand),
-                    _ => super::node(Kind::Op, line, &operator, operand),
+                    "&" => ir::Node::tree(Kind::Address, line, "&", operand),
+                    "*" => ir::Node::tree(Kind::Deref, line, "*", operand),
+                    _ => ir::Node::tree(Kind::Op, line, &operator, operand),
                 }
             }
             "binary_expression" => {
@@ -47,7 +55,7 @@ impl Lowerer<'_> {
                     .map(|operator| self.text(operator).to_owned())
                     .unwrap_or_default();
                 let parts = self.parts(node, &["left", "right"]);
-                super::node(Kind::Op, line, &operator, parts)
+                ir::Node::tree(Kind::Op, line, &operator, parts)
             }
             "parenthesized_expression" => ir::Node::ungroup(line, self.all(node)),
             "index_expression" => {
@@ -55,12 +63,15 @@ impl Lowerer<'_> {
                 if parts.len() == 2 {
                     ir::Node::new(Kind::Index, line).with(parts)
                 } else {
-                    super::node(Kind::Other, line, "[]", parts)
+                    ir::Node::tree(Kind::Other, line, "[]", parts)
                 }
             }
             "slice_expression" => {
-                let parts = self.parts(node, &["operand", "start", "end", "capacity"]);
-                super::node(Kind::Index, line, "[:]", parts)
+                let mut parts = self.parts(node, &["operand", "start", "end", "capacity"]);
+                if node.child_by_field_name("start").is_none() && parts.len() > 1 {
+                    parts.insert(1, ir::Node::left_out(line));
+                }
+                ir::Node::tree(Kind::Index, line, "[:]", parts)
             }
             "type_assertion_expression" => {
                 let mut parts = self.parts(node, &["operand"]);
@@ -68,7 +79,7 @@ impl Lowerer<'_> {
                     node.child_by_field_name("type")
                         .map(|ty| self.type_node(ty)),
                 );
-                super::node(Kind::Other, line, ".()", parts)
+                ir::Node::tree(Kind::Other, line, ".()", parts)
             }
             "type_conversion_expression" => {
                 let mut parts: Vec<ir::Node> = node
@@ -77,7 +88,7 @@ impl Lowerer<'_> {
                     .into_iter()
                     .collect();
                 parts.extend(self.parts(node, &["operand"]));
-                super::node(Kind::Other, line, "as", parts)
+                ir::Node::tree(Kind::Other, line, "as", parts)
             }
             "type_identifier"
             | "qualified_type"
@@ -101,7 +112,7 @@ impl Lowerer<'_> {
             "literal_value" => self.literal_value(node, None),
             "variadic_argument" => {
                 let inner = self.all(node);
-                super::node(Kind::Spread, line, "...", inner)
+                ir::Node::tree(Kind::Spread, line, "...", inner)
             }
             "block" | "statement_list" => {
                 let mut parts = Vec::new();
@@ -114,17 +125,12 @@ impl Lowerer<'_> {
                         self.statement(child, &mut parts);
                     }
                 }
-                ir::Node::new(Kind::Block, line).with(parts)
+                ir::Node::block(line, parts)
             }
-            kind => {
+            _ => {
                 let mut parts = Vec::new();
-                self.statement_of(node, kind, &mut parts);
-                match parts.len() {
-                    1 => parts
-                        .pop()
-                        .unwrap_or_else(|| ir::Node::new(Kind::Block, line)),
-                    _ => ir::Node::new(Kind::Block, line).with(parts),
-                }
+                self.statement(node, &mut parts);
+                ir::Node::joined(line, parts)
             }
         }
     }
@@ -140,16 +146,13 @@ impl Lowerer<'_> {
 
     /// Every named child of `node`, as code.
     fn all(&mut self, node: Node<'_>) -> Vec<ir::Node> {
-        children(node)
-            .into_iter()
-            .map(|child| self.expr(child))
-            .collect()
+        children(node).map(|child| self.expr(child)).collect()
     }
 
     /// An identifier read as a value: a `local` when the code around it
     /// binds it, a `name` otherwise, asking unless it is a builtin.
     fn identifier(&self, node: Node<'_>) -> ir::Node {
-        let line = self.line(node);
+        let line = line_of(node);
         let name = self.text(node);
         if self.is_local(node) {
             return ir::Node::named(Kind::Local, line, name);
@@ -178,13 +181,13 @@ impl Lowerer<'_> {
         } else {
             Kind::Name
         };
-        ir::Node::named(kind, self.line(node), self.text(node))
+        ir::Node::named(kind, line_of(node), self.text(node))
     }
 
     /// `x.f`: a `field` of what it is written on, at the line the whole
     /// selector starts.
     fn selector(&mut self, node: Node<'_>) -> ir::Node {
-        let line = self.line(node);
+        let line = line_of(node);
         let member = node
             .child_by_field_name("field")
             .map(|field| self.text(field).to_owned())
@@ -200,27 +203,26 @@ impl Lowerer<'_> {
             Some(operand) => self.expr(operand),
             None => ir::Node::named(Kind::Other, line, "?"),
         };
-        let mut field = super::node(Kind::Field, line, &member, vec![value]);
+        let mut field = ir::Node::tree(Kind::Field, line, &member, vec![value]);
         field.symbol = ask();
         field
     }
 
     fn call(&mut self, node: Node<'_>) -> ir::Node {
-        let line = self.line(node);
+        let line = line_of(node);
         let Some(function) = node.child_by_field_name("function") else {
-            return super::node(Kind::Other, line, "call", self.all(node));
+            return ir::Node::tree(Kind::Other, line, "call", self.all(node));
         };
         let mut callee = self.expr(function);
         if let Some(arguments) = node.child_by_field_name("type_arguments") {
             let types: Vec<ir::Node> = children(arguments)
-                .into_iter()
                 .map(|argument| self.type_node(argument))
                 .collect();
             callee = if callee.kind == Kind::Name {
                 callee.children.extend(types);
                 callee
             } else {
-                super::node(
+                ir::Node::tree(
                     Kind::Other,
                     line,
                     "[T]",
@@ -238,7 +240,7 @@ impl Lowerer<'_> {
     /// `T{..}`: a `new` when `T` names a type, an `other` named `{}` when it
     /// is built.
     fn composite(&mut self, node: Node<'_>) -> ir::Node {
-        let line = self.line(node);
+        let line = line_of(node);
         let ty = node.child_by_field_name("type");
         let body = node.child_by_field_name("body");
         let named = ty.filter(|ty| match ty.kind() {
@@ -252,16 +254,16 @@ impl Lowerer<'_> {
             let ty = ty.map(|ty| self.type_node(ty));
             return match body {
                 Some(body) => self.literal_value(body, ty),
-                None => super::node(Kind::Other, line, "{}", ty.into_iter().collect()),
+                None => ir::Node::tree(Kind::Other, line, "{}", ty.into_iter().collect()),
             };
         };
         let ty = self.type_node(named);
         let name = ty.name().to_owned();
-        let mut new = super::node(Kind::New, line, &name, ty.children);
+        let mut new = ir::Node::tree(Kind::New, line, &name, ty.children);
         new.symbol = ask();
-        let elements = body.map(children).unwrap_or_default();
+        let elements = body.map(listed).unwrap_or_default();
         for (index, element) in elements.into_iter().enumerate() {
-            let at = self.line(element);
+            let at = line_of(element);
             let (key, value) = match element.kind() {
                 "keyed_element" => {
                     let key = element
@@ -277,7 +279,7 @@ impl Lowerer<'_> {
                 |value| self.element(value),
             );
             new.children
-                .push(super::node(Kind::Init, at, &key, vec![value]));
+                .push(ir::Node::tree(Kind::Init, at, &key, vec![value]));
         }
         new
     }
@@ -285,13 +287,13 @@ impl Lowerer<'_> {
     /// The elements of a literal whose type is built or left to be
     /// inferred, after `ty` when it is written.
     fn literal_value(&mut self, body: Node<'_>, ty: Option<ir::Node>) -> ir::Node {
-        let line = self.line(body);
+        let line = line_of(body);
         let mut parts: Vec<ir::Node> = ty.into_iter().collect();
         for element in children(body) {
             if element.kind() == "keyed_element" {
-                let at = self.line(element);
+                let at = line_of(element);
                 let key = element.child_by_field_name("key").map(|key| {
-                    let inner = children(key).into_iter().next();
+                    let inner = children(key).next();
                     match inner {
                         Some(inner) if inner.kind() == "identifier" => self.bare(inner),
                         _ => self.element(key),
@@ -301,12 +303,12 @@ impl Lowerer<'_> {
                     .child_by_field_name("value")
                     .map(|value| self.element(value));
                 let pair = key.into_iter().chain(value).collect();
-                parts.push(super::node(Kind::Other, at, ":", pair));
+                parts.push(ir::Node::tree(Kind::Other, at, ":", pair));
             } else {
                 parts.push(self.element(element));
             }
         }
-        super::node(Kind::Other, line, "{}", parts)
+        ir::Node::tree(Kind::Other, line, "{}", parts)
     }
 
     /// What a `literal_element` holds: code, or a literal of its own.
@@ -314,16 +316,16 @@ impl Lowerer<'_> {
         if node.kind() != "literal_element" {
             return self.expr(node);
         }
-        match children(node).into_iter().next() {
+        match children(node).next() {
             Some(inner) => self.expr(inner),
-            None => ir::Node::named(Kind::Other, self.line(node), "?"),
+            None => ir::Node::named(Kind::Other, line_of(node), "?"),
         }
     }
 
     /// A function written in place: a `let` for each parameter, an `other`
     /// named `result` holding what it returns, then its body.
     fn closure(&mut self, node: Node<'_>) -> ir::Node {
-        let line = self.line(node);
+        let line = line_of(node);
         let mut parts = Vec::new();
         if let Some(list) = node.child_by_field_name("parameters") {
             for param in self.parameters(list) {
@@ -334,14 +336,15 @@ impl Lowerer<'_> {
         }
         if let Some(result) = node.child_by_field_name("result") {
             let types = match result.kind() {
-                "parameter_list" => children(result)
-                    .into_iter()
-                    .filter_map(|parameter| parameter.child_by_field_name("type"))
-                    .map(|ty| self.type_node(ty))
-                    .collect(),
+                "parameter_list" => each_type(result).map(|ty| self.type_node(ty)).collect(),
                 _ => vec![self.type_node(result)],
             };
-            parts.push(super::node(Kind::Other, self.line(result), "result", types));
+            parts.push(ir::Node::tree(
+                Kind::Other,
+                line_of(result),
+                "result",
+                types,
+            ));
         }
         match node.child_by_field_name("body") {
             Some(body) => parts.push(self.expr(body)),
@@ -354,13 +357,8 @@ impl Lowerer<'_> {
 
     /// `node`, a statement, as what it adds to the block it is in.
     fn statement(&mut self, node: Node<'_>, out: &mut Vec<ir::Node>) {
-        let kind = node.kind();
-        self.statement_of(node, kind, out);
-    }
-
-    fn statement_of(&mut self, node: Node<'_>, kind: &str, out: &mut Vec<ir::Node>) {
-        let line = self.line(node);
-        match kind {
+        let line = line_of(node);
+        match node.kind() {
             "comment" | "empty_statement" => {}
             "expression_statement" => out.extend(self.all(node)),
             "block" | "statement_list" => out.push(self.expr(node)),
@@ -370,7 +368,11 @@ impl Lowerer<'_> {
             }
             "assignment_statement" => out.push(self.assignment(node)),
             "inc_statement" | "dec_statement" => {
-                let operator = if kind == "inc_statement" { "++" } else { "--" };
+                let operator = if node.kind() == "inc_statement" {
+                    "++"
+                } else {
+                    "--"
+                };
                 let operand = self.all(node);
                 let operation = ir::Node::named(Kind::Op, line, operator);
                 let parts = operand.into_iter().chain([operation]).collect();
@@ -399,10 +401,7 @@ impl Lowerer<'_> {
                 let mut parts = Vec::new();
                 for spec in children(node) {
                     let name = spec.child_by_field_name("name");
-                    for child in children(spec)
-                        .into_iter()
-                        .filter(|child| Some(*child) != name)
-                    {
+                    for child in children(spec).filter(|child| Some(*child) != name) {
                         match child.kind() {
                             "type_parameter_list" => {
                                 for parameter in children(child) {
@@ -416,13 +415,12 @@ impl Lowerer<'_> {
                         }
                     }
                 }
-                out.push(node_named(Kind::Other, line, "type", parts));
+                out.push(ir::Node::tree(Kind::Other, line, "type", parts));
             }
             "return_statement" => {
                 let values: Vec<Node<'_>> = children(node)
-                    .into_iter()
                     .flat_map(|list| match list.kind() {
-                        "expression_list" => children(list),
+                        "expression_list" => listed(list),
                         _ => vec![list],
                     })
                     .collect();
@@ -437,33 +435,27 @@ impl Lowerer<'_> {
                 out.push(ir::Node::new(Kind::Return, line).with(value.into_iter().collect()));
             }
             "if_statement" => {
-                let initializer = node
-                    .child_by_field_name("initializer")
-                    .map(|initializer| self.expr(initializer));
+                let initializer = self.expr_at(node, "initializer");
                 let parts = self.parts(node, &["condition", "consequence", "alternative"]);
                 let branch = ir::Node::new(Kind::Branch, line).with(parts);
                 out.push(with_initializer(initializer, branch, line));
             }
             "for_statement" => out.push(self.for_statement(node)),
             "expression_switch_statement" | "type_switch_statement" | "select_statement" => {
-                let initializer = node
-                    .child_by_field_name("initializer")
-                    .map(|initializer| self.expr(initializer));
+                let initializer = self.expr_at(node, "initializer");
                 let mut parts = Vec::new();
-                if kind == "type_switch_statement" {
-                    let value = node
-                        .child_by_field_name("value")
-                        .map(|value| self.expr(value));
+                if node.kind() == "type_switch_statement" {
+                    let value = self.expr_at(node, "value");
                     let alias = node
                         .child_by_field_name("alias")
-                        .map(children)
+                        .map(listed)
                         .unwrap_or_default();
                     match alias.first() {
                         Some(alias) => {
                             let name = self.text(*alias).to_owned();
-                            let binding = node_named(
+                            let binding = ir::Node::tree(
                                 Kind::Let,
-                                self.line(*alias),
+                                line_of(*alias),
                                 &name,
                                 value.into_iter().collect(),
                             );
@@ -483,24 +475,22 @@ impl Lowerer<'_> {
                         _ => {}
                     }
                 }
-                if parts.is_empty() {
-                    parts.push(ir::Node::new(Kind::Block, line));
-                }
+                let parts = ir::Node::or_nothing(line, parts);
                 let branch = ir::Node::new(Kind::Branch, line).with(parts);
                 out.push(with_initializer(initializer, branch, line));
             }
             "go_statement" | "defer_statement" => {
-                let name = if kind == "go_statement" {
+                let name = if node.kind() == "go_statement" {
                     "go"
                 } else {
                     "defer"
                 };
                 let inner = self.all(node);
-                out.push(node_named(Kind::Op, line, name, inner));
+                out.push(ir::Node::tree(Kind::Op, line, name, inner));
             }
             "send_statement" => {
                 let parts = self.parts(node, &["channel", "value"]);
-                out.push(node_named(Kind::Other, line, "<-", parts));
+                out.push(ir::Node::tree(Kind::Other, line, "<-", parts));
             }
             "receive_statement" => out.push(self.receive(node)),
             "labeled_statement" => {
@@ -510,18 +500,18 @@ impl Lowerer<'_> {
                         self.statement(child, &mut inner);
                     }
                 }
-                out.push(node_named(Kind::Other, line, "label", inner));
+                out.push(ir::Node::tree(Kind::Other, line, "label", inner));
             }
             "break_statement"
             | "continue_statement"
             | "goto_statement"
             | "fallthrough_statement" => {
-                let name = kind.trim_end_matches("_statement");
+                let name = node.kind().trim_end_matches("_statement");
                 out.push(ir::Node::named(Kind::Other, line, name));
             }
-            _ => {
+            kind => {
                 let inner = self.all(node);
-                out.push(node_named(Kind::Other, line, kind, inner));
+                out.push(ir::Node::tree(Kind::Other, line, kind, inner));
             }
         }
     }
@@ -529,14 +519,14 @@ impl Lowerer<'_> {
     /// `a, b := ..`: a `let` for each name given its own value, or an
     /// `other` named `let` of the values and a `let` for each name.
     fn short_var(&mut self, node: Node<'_>) -> Vec<ir::Node> {
-        let line = self.line(node);
+        let line = line_of(node);
         let names = node
             .child_by_field_name("left")
-            .map(children)
+            .map(listed)
             .unwrap_or_default();
         let values = node
             .child_by_field_name("right")
-            .map(children)
+            .map(listed)
             .unwrap_or_default();
         self.bind(&names, values, None, line)
     }
@@ -553,21 +543,15 @@ impl Lowerer<'_> {
             names
                 .iter()
                 .zip(values)
-                .enumerate()
-                .map(|(at, (name, value))| {
-                    let mut binding = node_named(
+                .zip(shared(declared.clone()))
+                .map(|((name, value), ty)| {
+                    let mut binding = ir::Node::tree(
                         Kind::Let,
-                        lowerer.line(*name),
+                        line_of(*name),
                         lowerer.text(*name),
                         value.into_iter().collect(),
                     );
-                    binding.ty = declared.clone().map(|ty| {
-                        if at == 0 {
-                            ty
-                        } else {
-                            super::types::unasked(ty)
-                        }
-                    });
+                    binding.ty = ty;
                     binding
                 })
                 .collect()
@@ -592,18 +576,18 @@ impl Lowerer<'_> {
 
     /// `var` or `const` in a body.
     fn local_spec(&mut self, spec: Node<'_>) -> Vec<ir::Node> {
-        let line = self.line(spec);
-        let declared = spec.child_by_field_name("type").map(|ty| self.ty(ty));
+        let line = line_of(spec);
+        let declared = self.ty_at(spec, "type");
         let values = spec
             .child_by_field_name("value")
-            .map(children)
+            .map(listed)
             .unwrap_or_default();
         let names = field_children(spec, "name");
         self.bind(&names, values, declared, line)
     }
 
     fn assignment(&mut self, node: Node<'_>) -> ir::Node {
-        let line = self.line(node);
+        let line = line_of(node);
         let operator = node
             .child_by_field_name("operator")
             .map(|operator| self.text(operator).to_owned())
@@ -611,7 +595,7 @@ impl Lowerer<'_> {
         let side = |lowerer: &mut Self, field: &str| {
             let items = node
                 .child_by_field_name(field)
-                .map(children)
+                .map(listed)
                 .unwrap_or_default();
             match items.as_slice() {
                 [one] => lowerer.expr(*one),
@@ -624,17 +608,15 @@ impl Lowerer<'_> {
         let left = side(self, "left");
         let mut right = side(self, "right");
         if operator != "=" {
-            right = node_named(Kind::Op, line, &operator, vec![right]);
+            right = ir::Node::tree(Kind::Op, line, &operator, vec![right]);
         }
         ir::Node::new(Kind::Assign, line).with(vec![left, right])
     }
 
     fn for_statement(&mut self, node: Node<'_>) -> ir::Node {
-        let line = self.line(node);
-        let body = node.child_by_field_name("body").map(|body| self.expr(body));
-        let header = children(node)
-            .into_iter()
-            .find(|child| Some(*child) != node.child_by_field_name("body"));
+        let line = line_of(node);
+        let body = self.expr_at(node, "body");
+        let header = children(node).find(|child| Some(*child) != node.child_by_field_name("body"));
         let Some(header) = header else {
             return ir::Node::new(Kind::Loop, line).with(body.into_iter().collect());
         };
@@ -643,17 +625,11 @@ impl Lowerer<'_> {
                 let mut parts = self.parts(header, &["right"]);
                 let left = header
                     .child_by_field_name("left")
-                    .map(children)
+                    .map(listed)
                     .unwrap_or_default();
-                let declares = {
-                    let mut cursor = header.walk();
-                    header
-                        .children(&mut cursor)
-                        .any(|child| !child.is_named() && self.text(child) == ":=")
-                };
-                if declares {
+                if has_child(header, ":=") {
                     for name in left {
-                        let binding = ir::Node::named(Kind::Let, self.line(name), self.text(name));
+                        let binding = ir::Node::named(Kind::Let, line_of(name), self.text(name));
                         parts.push(binding);
                     }
                 } else if !left.is_empty() {
@@ -671,15 +647,11 @@ impl Lowerer<'_> {
                 ir::Node::new(Kind::Loop, line).with(parts)
             }
             "for_clause" => {
-                let initializer = header
-                    .child_by_field_name("initializer")
-                    .map(|initializer| self.expr(initializer));
+                let initializer = self.expr_at(header, "initializer");
                 let mut parts = self.parts(header, &["condition"]);
                 parts.extend(body);
                 parts.extend(self.parts(header, &["update"]));
-                if parts.is_empty() {
-                    parts.push(ir::Node::new(Kind::Block, line));
-                }
+                let parts = ir::Node::or_nothing(line, parts);
                 let found = ir::Node::new(Kind::Loop, line).with(parts);
                 with_initializer(initializer, found, line)
             }
@@ -693,7 +665,7 @@ impl Lowerer<'_> {
 
     /// A case of a `switch` or a `select`: what it tests, then its body.
     fn case(&mut self, node: Node<'_>, name: &str) -> ir::Node {
-        let line = self.line(node);
+        let line = line_of(node);
         let mut parts = Vec::new();
         let mut body = Vec::new();
         for child in children(node) {
@@ -710,29 +682,22 @@ impl Lowerer<'_> {
                 _ => parts.push(self.expr(child)),
             }
         }
-        parts.push(ir::Node::new(Kind::Block, line).with(body));
-        node_named(Kind::Other, line, name, parts)
+        parts.push(ir::Node::block(line, body));
+        ir::Node::tree(Kind::Other, line, name, parts)
     }
 
     /// `v := <-ch`, `v, ok := <-ch`, `v = <-ch` or `<-ch` in a `select`.
     fn receive(&mut self, node: Node<'_>) -> ir::Node {
-        let line = self.line(node);
-        let value = node
-            .child_by_field_name("right")
-            .map(|value| self.expr(value));
+        let line = line_of(node);
+        let value = self.expr_at(node, "right");
         let left = node
             .child_by_field_name("left")
-            .map(children)
+            .map(listed)
             .unwrap_or_default();
         if left.is_empty() {
             return value.unwrap_or_else(|| ir::Node::named(Kind::Other, line, "<-"));
         }
-        let declares = {
-            let mut cursor = node.walk();
-            node.children(&mut cursor)
-                .any(|child| !child.is_named() && self.text(child) == ":=")
-        };
-        if !declares {
+        if !has_child(node, ":=") {
             let targets: Vec<ir::Node> = left.into_iter().map(|target| self.expr(target)).collect();
             let target = match targets.len() {
                 1 => targets
@@ -746,7 +711,7 @@ impl Lowerer<'_> {
         }
         let lets: Vec<ir::Node> = left
             .into_iter()
-            .map(|name| ir::Node::named(Kind::Let, self.line(name), self.text(name)))
+            .map(|name| ir::Node::named(Kind::Let, line_of(name), self.text(name)))
             .collect();
         match lets.as_slice() {
             [_] => {
@@ -765,20 +730,16 @@ impl Lowerer<'_> {
 /// `found`, after the statement written before it, when there is one.
 fn with_initializer(initializer: Option<ir::Node>, found: ir::Node, line: u32) -> ir::Node {
     match initializer {
-        Some(initializer) => ir::Node::new(Kind::Block, line).with(vec![initializer, found]),
+        Some(initializer) => ir::Node::block(line, vec![initializer, found]),
         None => found,
     }
-}
-
-fn node_named(kind: Kind, line: u32, name: &str, children: Vec<ir::Node>) -> ir::Node {
-    node(kind, line, name, children)
 }
 
 impl Lowerer<'_> {
     /// A type written where code goes, as a node: a `name` for what names a
     /// type, an `other` for what Go builds types with.
     pub(super) fn type_node(&mut self, node: Node<'_>) -> ir::Node {
-        let line = self.line(node);
+        let line = line_of(node);
         match node.kind() {
             "type_identifier" | "qualified_type" => {
                 let mut name = ir::Node::named(
@@ -794,14 +755,7 @@ impl Lowerer<'_> {
                     Some(base) => self.type_node(base),
                     None => ir::Node::named(Kind::Other, line, node.kind()),
                 };
-                let arguments = match node.kind() {
-                    "generic_type" => node
-                        .child_by_field_name("type_arguments")
-                        .map(children)
-                        .unwrap_or_default(),
-                    _ => children(node).into_iter().skip(1).collect(),
-                };
-                let arguments: Vec<ir::Node> = arguments
+                let arguments: Vec<ir::Node> = applied_to(node)
                     .into_iter()
                     .map(|argument| self.type_node(argument))
                     .collect();
@@ -814,12 +768,12 @@ impl Lowerer<'_> {
                 }
             }
             "type_elem" | "type_constraint" | "parenthesized_type" => {
-                let terms = children(node);
+                let terms = listed(node);
                 match terms.as_slice() {
                     [one] => self.type_node(*one),
                     _ => {
                         let parts = terms.into_iter().map(|term| self.type_node(term)).collect();
-                        super::node(Kind::Other, line, "|", parts)
+                        ir::Node::tree(Kind::Other, line, "|", parts)
                     }
                 }
             }
@@ -832,17 +786,17 @@ impl Lowerer<'_> {
                     .into_iter()
                     .collect();
                 parts.extend(length.map(|length| self.expr(length)));
-                super::node(Kind::Other, line, &name, parts)
+                ir::Node::tree(Kind::Other, line, &name, parts)
             }
             "function_type" => {
                 let parts = self.function_type_nodes(node);
-                super::node(Kind::Other, line, "fn", parts)
+                ir::Node::tree(Kind::Other, line, "fn", parts)
             }
             "struct_type" | "interface_type" => {
                 let mut parts = Vec::new();
                 let list = match node.kind() {
-                    "struct_type" => children(node).into_iter().next().map(children),
-                    _ => Some(children(node)),
+                    "struct_type" => children(node).next().map(listed),
+                    _ => Some(listed(node)),
                 };
                 for member in list.unwrap_or_default() {
                     match member.kind() {
@@ -856,7 +810,7 @@ impl Lowerer<'_> {
                         "type_elem" => parts.push(self.type_node(member)),
                         "method_elem" => {
                             let inner = self.function_type_nodes(member);
-                            parts.push(super::node(Kind::Other, self.line(member), "fn", inner));
+                            parts.push(ir::Node::tree(Kind::Other, line_of(member), "fn", inner));
                         }
                         _ => {}
                     }
@@ -866,7 +820,7 @@ impl Lowerer<'_> {
                 } else {
                     "interface"
                 };
-                super::node(Kind::Other, line, name, parts)
+                ir::Node::tree(Kind::Other, line, name, parts)
             }
             "pointer_type"
             | "negated_type"
@@ -882,11 +836,8 @@ impl Lowerer<'_> {
                     "map_type" => "map".to_owned(),
                     _ => self.channel_name(node),
                 };
-                let parts = children(node)
-                    .into_iter()
-                    .map(|inner| self.type_node(inner))
-                    .collect();
-                super::node(Kind::Other, line, &name, parts)
+                let parts = children(node).map(|inner| self.type_node(inner)).collect();
+                ir::Node::tree(Kind::Other, line, &name, parts)
             }
             _ => self.expr(node),
         }
@@ -894,24 +845,18 @@ impl Lowerer<'_> {
 
     /// A function type's parameters as one `()`, then its result.
     fn function_type_nodes(&mut self, node: Node<'_>) -> Vec<ir::Node> {
-        let line = self.line(node);
+        let line = line_of(node);
         let parameters: Vec<ir::Node> = node
             .child_by_field_name("parameters")
-            .map(children)
-            .unwrap_or_default()
             .into_iter()
-            .filter_map(|parameter| parameter.child_by_field_name("type"))
+            .flat_map(each_type)
             .map(|ty| self.type_node(ty))
             .collect();
-        let mut parts = vec![super::node(Kind::Other, line, "()", parameters)];
+        let mut parts = vec![ir::Node::tree(Kind::Other, line, "()", parameters)];
         if let Some(result) = node.child_by_field_name("result") {
             if result.kind() == "parameter_list" {
-                let results = children(result)
-                    .into_iter()
-                    .filter_map(|parameter| parameter.child_by_field_name("type"))
-                    .map(|ty| self.type_node(ty))
-                    .collect();
-                parts.push(super::node(Kind::Other, self.line(result), "()", results));
+                let results = each_type(result).map(|ty| self.type_node(ty)).collect();
+                parts.push(ir::Node::tree(Kind::Other, line_of(result), "()", results));
             } else {
                 parts.push(self.type_node(result));
             }

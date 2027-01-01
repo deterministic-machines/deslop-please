@@ -3,10 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::names;
 use crate::analysis::ItemId;
 use crate::analysis::items::Index;
 use crate::analysis::lang;
+use crate::analysis::names;
 use crate::ir::{Def, DefKind, Form, Kind, Node, Type};
 
 /// The functions of `all` that do such work, each with whether the values
@@ -246,11 +246,7 @@ impl<'a, 'w> Types<'a, 'w> {
     fn is_fixed(&mut self, ty: &Type) -> bool {
         match ty.form {
             Some(Form::Reference | Form::MutableReference | Form::Array) => {
-                let mut held = ty
-                    .args
-                    .iter()
-                    .filter(|arg| arg.form != Some(Form::Lifetime));
-                held.next().is_some_and(|held| self.is_fixed(held))
+                ty.held().next().is_some_and(|held| self.is_fixed(held))
             }
             Some(Form::Tuple) => ty.args.iter().all(|part| self.is_fixed(part)),
             Some(_) => false,

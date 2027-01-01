@@ -131,7 +131,7 @@ fn typescript_written(ty: &ir::Type) -> Option<Written> {
         "typeof" => ty
             .args
             .first()
-            .filter(|arg| !arg.name.contains('.') && arg.args.is_empty())
+            .filter(|arg| arg.is_bare())
             .and_then(typescript_written),
         "[]" if ty.args.len() == 1 => Some(Written::named(vec!["[]".to_owned()], vec![first()?])),
         "[]" => first(),
@@ -537,11 +537,8 @@ impl Binder {
     /// The type `Self` is in what `entry` writes: its `impl` block's, or the
     /// type it is part of.
     pub(super) fn self_type(&self, entry: usize) -> Option<usize> {
-        self.self_types.get(&entry).copied().or_else(|| {
-            self.entries[entry]
-                .parent
-                .filter(|&parent| self.entries[parent].kind == DefKind::Type)
-        })
+        let written = self.self_types.get(&entry).copied();
+        written.or_else(|| self.type_around(entry))
     }
 
     fn register_member(&mut self, parent: usize, name: &str, entry: usize, kind: DefKind) {
@@ -623,7 +620,7 @@ impl Binder {
         if ty.path.last().map(String::as_str) == Some("Self") {
             return self_type;
         }
-        let entry = if self.tree.node(place.module).language == Some(Language::Swift)
+        let entry = if self.is_swift(place.module)
             && let Some(st) = self_type
             && let Some(nested) = self.resolve_nested_from(st, &ty.path)
         {

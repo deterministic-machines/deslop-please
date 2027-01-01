@@ -17,28 +17,15 @@
 
 mod expr;
 
-use std::cell::RefCell;
-
 use tree_sitter::Node;
 
 use crate::ir::{self, DefKind, Kind};
 use crate::language::Language;
 use crate::treesitter::lang::DiscoveredFile;
-use crate::treesitter::lang::jvm::lower::{
-    Class, Context, accessor, asking, children, def_line, has_token, line, push, this, unasked,
-};
+use crate::treesitter::lang::jvm::lower::{Class, Context, accessor, asking, def_line, push, this};
 use crate::treesitter::line_count;
-use crate::treesitter::lowered::Lowered;
-
-thread_local! {
-    static PARSER: RefCell<tree_sitter::Parser> = RefCell::new({
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_java::LANGUAGE.into())
-            .expect("tree-sitter-java is a linked language");
-        parser
-    });
-}
+use crate::treesitter::lowered::{Lowered, shared, unasked};
+use crate::treesitter::syntax::{self, child_of, children, has_child, line_of};
 
 /// The node kinds that declare a type.
 pub(super) const TYPES: [&str; 5] = [
@@ -58,9 +45,7 @@ pub(crate) fn lower(file: &DiscoveredFile, source: &str) -> Lowered {
         file.is_test,
         line_count(source),
     );
-    let Some(tree) = PARSER.with(|parser| parser.borrow_mut().parse(source, None)) else {
-        return lowered;
-    };
+    let tree = syntax::parse(tree_sitter_java::LANGUAGE, source);
     let mut lowerer = Lowerer {
         source,
         code: Context::default(),
@@ -110,11 +95,11 @@ impl<'s> Lowerer<'s> {
     }
 
     fn modifiers(node: Node<'_>) -> Option<Node<'_>> {
-        children(node).find(|child| child.kind() == "modifiers")
+        child_of(node, &["modifiers"])
     }
 
     fn has_modifier(&self, node: Node<'_>, word: &str) -> bool {
-        Self::modifiers(node).is_some_and(|modifiers| has_token(modifiers, self.source, word))
+        Self::modifiers(node).is_some_and(|modifiers| has_child(modifiers, word))
     }
 
     /// Whether code outside the type `node` is written in can name it.
@@ -136,7 +121,7 @@ impl<'s> Lowerer<'s> {
             let Some(name) = annotation.child_by_field_name("name") else {
                 continue;
             };
-            let at = line(annotation);
+            let at = line_of(annotation);
             let name = self.text(name).replace(char::is_whitespace, "");
             overrides |= name == "Override" || name == "java.lang.Override";
             let named = asking(Kind::Name, at, &name, Vec::new());
@@ -156,7 +141,7 @@ impl<'s> Lowerer<'s> {
 
     /// An annotation's argument: `key = value`, a value, or an annotation.
     fn element_value(&mut self, node: Node<'_>) -> ir::Node {
-        let at = line(node);
+        let at = line_of(node);
         match node.kind() {
             "element_value_pair" => {
                 let key = node
@@ -262,7 +247,7 @@ impl<'s> Lowerer<'s> {
                 &mut self.out,
                 &name,
                 DefKind::Field,
-                line(component),
+                line_of(component),
                 Some(index),
                 true,
             );
@@ -290,7 +275,7 @@ impl<'s> Lowerer<'s> {
         } else {
             ir::Sharing::Object
         });
-        def.body = Some(ir::Node::new(Kind::Block, line(node)).with(parts));
+        def.body = Some(ir::Node::block(line_of(node), parts));
         Some(index)
     }
 
@@ -453,14 +438,14 @@ impl<'s> Lowerer<'s> {
                 );
                 self.code.end(saved);
                 if !values.is_empty() {
-                    parts.push(ir::Node::named(Kind::Other, line(member), &name).with(values));
+                    parts.push(ir::Node::named(Kind::Other, line_of(member), &name).with(values));
                 }
             }
             "static_initializer" | "block" => {
                 let saved = self.code.begin(member.kind() == "static_initializer");
                 let found = match member.kind() {
                     "block" => self.expr(member),
-                    _ => ir::Node::ungroup(line(member), self.all(member)),
+                    _ => ir::Node::ungroup(line_of(member), self.all(member)),
                 };
                 self.code.end(saved);
                 parts.push(found);
@@ -481,13 +466,13 @@ impl<'s> Lowerer<'s> {
         };
         let exported = self.exported(node, interface);
         let (annotations, _) = self.annotations(node);
-        let ty = node.child_by_field_name("type").map(|ty| self.ty(ty));
+        let ty = self.ty_at(node, "type");
         let mut annotations = Some(annotations);
         let mut cursor = node.walk();
         let declarators: Vec<Node<'_>> = node
             .children_by_field_name("declarator", &mut cursor)
             .collect();
-        for (at, declarator) in declarators.into_iter().enumerate() {
+        for (declarator, ty) in declarators.into_iter().zip(shared(ty)) {
             let Some(name) = declarator.child_by_field_name("name") else {
                 continue;
             };
@@ -496,17 +481,15 @@ impl<'s> Lowerer<'s> {
                 &mut self.out,
                 &name,
                 kind,
-                line(declarator),
+                line_of(declarator),
                 Some(owner),
                 exported,
             );
             let saved = self.code.begin(is_static);
-            let body = declarator
-                .child_by_field_name("value")
-                .map(|value| self.expr(value));
+            let body = self.expr_at(declarator, "value");
             let bindings = self.code.end(saved);
             let decl = &mut self.out.decls[index];
-            decl.def.ty = ty.clone().map(|ty| if at == 0 { ty } else { unasked(ty) });
+            decl.def.ty = ty;
             decl.def.body = body;
             decl.def.annotations = annotations.take().unwrap_or_default();
             decl.bindings = bindings;
@@ -535,7 +518,7 @@ impl<'s> Lowerer<'s> {
         );
         let (annotations, overrides) = self.annotations(node);
         let implements = overrides
-            .then(|| self.code.overridden(line(node), "Object"))
+            .then(|| self.code.overridden(line_of(node), "Object"))
             .flatten();
         let ty = (!constructor)
             .then(|| node.child_by_field_name("type"))
@@ -554,13 +537,10 @@ impl<'s> Lowerer<'s> {
         if node.kind() == "compact_constructor_declaration" {
             self.code.declare_fields();
         }
-        let body = node
-            .child_by_field_name("body")
-            .map(|body| self.expr(body))
-            .or_else(|| {
-                node.child_by_field_name("value")
-                    .map(|value| self.element_value(value))
-            });
+        let body = self.expr_at(node, "body").or_else(|| {
+            node.child_by_field_name("value")
+                .map(|value| self.element_value(value))
+        });
         let bindings = self.code.end(saved);
         let decl = &mut self.out.decls[index];
         decl.def.params = params;
@@ -581,7 +561,7 @@ impl<'s> Lowerer<'s> {
             let (name, ty) = match parameter.kind() {
                 "formal_parameter" => (
                     parameter.child_by_field_name("name"),
-                    parameter.child_by_field_name("type").map(|ty| self.ty(ty)),
+                    self.ty_at(parameter, "type"),
                 ),
                 // `Item... items` is an array of them.
                 "spread_parameter" => {
@@ -603,7 +583,7 @@ impl<'s> Lowerer<'s> {
                         })
                         .map(|ty| {
                             let element = self.ty(*ty);
-                            expr::array_of(element, line(parameter))
+                            expr::array_of(element, line_of(parameter))
                         });
                     (name, ty)
                 }
@@ -657,7 +637,7 @@ impl<'s> Lowerer<'s> {
         self.code.enter_class(class);
         let mut parts = Vec::new();
         for member in members {
-            let at = line(member);
+            let at = line_of(member);
             match member.kind() {
                 "method_declaration" | "constructor_declaration" => {
                     self.code.enter();
@@ -668,15 +648,9 @@ impl<'s> Lowerer<'s> {
                             .unwrap_or_default(),
                         at,
                     );
-                    closure.extend(
-                        member
-                            .child_by_field_name("body")
-                            .map(|body| self.expr(body)),
-                    );
+                    closure.extend(self.expr_at(member, "body"));
                     self.code.leave();
-                    if closure.is_empty() {
-                        closure.push(ir::Node::new(Kind::Block, at));
-                    }
+                    let closure = ir::Node::or_nothing(at, closure);
                     parts.push(ir::Node::new(Kind::Closure, at).with(closure));
                 }
                 "field_declaration" | "block" => self.statement(member, &mut parts),
@@ -684,7 +658,7 @@ impl<'s> Lowerer<'s> {
             }
         }
         self.code.leave_class();
-        ir::Node::named(Kind::Other, line(body), "class").with(parts)
+        ir::Node::named(Kind::Other, line_of(body), "class").with(parts)
     }
 }
 

@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use super::*;
+use crate::ir::Kind;
 use crate::tree::Tree;
 use crate::treesitter::lowered::{Decl, Init};
 

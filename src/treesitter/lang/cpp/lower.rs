@@ -5,29 +5,11 @@ use crate::ir::{Def, DefKind, Form, Param, Passing, Sharing, Type};
 use crate::treesitter::lang::DiscoveredFile;
 use crate::treesitter::line_count;
 use crate::treesitter::lowered::{Decl, Import, ImportKind, Lowered, Scope, ask};
-use std::cell::RefCell;
-use tree_sitter::{Node, Parser};
-
-thread_local! {
-    static PARSER: RefCell<Parser> = RefCell::new({
-        let mut parser = Parser::new();
-        parser.set_language(&tree_sitter_cpp::LANGUAGE.into()).expect("linked C++ grammar");
-        parser
-    });
-}
-
-fn children(node: Node<'_>) -> Vec<Node<'_>> {
-    node.named_children(&mut node.walk())
-        .filter(|n| n.kind() != "comment")
-        .collect()
-}
+use crate::treesitter::syntax::{self, children, line_of, listed};
+use tree_sitter::Node;
 
 fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
     &source[node.byte_range()]
-}
-
-fn line(node: Node<'_>) -> u32 {
-    node.start_position().row as u32 + 1
 }
 
 fn qualified(prefix: &str, name: &str) -> String {
@@ -44,7 +26,7 @@ fn qualified_name(node: Node<'_>, source: &str) -> String {
 
 // A conventional whole-file header guard describes the header on first inclusion.
 fn top_level<'t>(root: Node<'t>, source: &str) -> Vec<Node<'t>> {
-    let nodes = children(root);
+    let nodes = listed(root);
     let [guard] = nodes.as_slice() else {
         return nodes;
     };
@@ -57,7 +39,7 @@ fn top_level<'t>(root: Node<'t>, source: &str) -> Vec<Node<'t>> {
     let Some(name) = guard.child_by_field_name("name") else {
         return nodes;
     };
-    let body = children(*guard);
+    let body = listed(*guard);
     if body.iter().find(|n| **n != name).is_some_and(|first| {
         first.kind() == "preproc_def"
             && first
@@ -78,9 +60,7 @@ fn include<'s>(node: Node<'_>, source: &'s str) -> Option<&'s str> {
 }
 
 pub(super) fn includes(source: &str) -> Vec<String> {
-    let Some(tree) = PARSER.with(|parser| parser.borrow_mut().parse(source, None)) else {
-        return vec![];
-    };
+    let tree = syntax::parse(tree_sitter_cpp::LANGUAGE, source);
     top_level(tree.root_node(), source)
         .into_iter()
         .filter(|n| n.kind() == "preproc_include")
@@ -96,14 +76,13 @@ pub(super) fn lower(file: &DiscoveredFile, source: &str) -> Lowered {
         file.is_test,
         line_count(source),
     );
-    if let Some(tree) = PARSER.with(|parser| parser.borrow_mut().parse(source, None)) {
-        let mut reader = Reader {
-            source,
-            out: &mut out,
-        };
-        for node in top_level(tree.root_node(), source) {
-            reader.declaration(node, "", None, true);
-        }
+    let tree = syntax::parse(tree_sitter_cpp::LANGUAGE, source);
+    let mut reader = Reader {
+        source,
+        out: &mut out,
+    };
+    for node in top_level(tree.root_node(), source) {
+        reader.declaration(node, "", None, true);
     }
     out
 }
@@ -114,7 +93,7 @@ struct Reader<'s, 'o> {
 }
 
 fn has_token(node: Node<'_>, source: &str, kind: &str, token: &str) -> bool {
-    children(node)
+    listed(node)
         .iter()
         .any(|n| n.kind() == kind && text(*n, source) == token)
 }
@@ -129,11 +108,7 @@ fn inner(node: Node<'_>) -> Option<Node<'_>> {
                 | "parenthesized_declarator"
                 | "abstract_parenthesized_declarator"
         )
-        .then(|| {
-            children(node)
-                .into_iter()
-                .find(|n| n.kind() != "type_qualifier")
-        })
+        .then(|| children(node).find(|n| n.kind() != "type_qualifier"))
         .flatten()
     })
 }
@@ -211,7 +186,7 @@ fn signature_tokens<'s>(
 
 fn declared_type(node: Node<'_>, declarator: Option<Node<'_>>, source: &str) -> Option<Type> {
     let base = node.child_by_field_name("type")?;
-    let mut ty = Type::new(text(base, source), line(base));
+    let mut ty = Type::new(text(base, source), line_of(base));
     if matches!(base.kind(), "type_identifier" | "qualified_identifier") {
         ty.symbol = ask();
     }
@@ -229,10 +204,10 @@ fn declared_type(node: Node<'_>, declarator: Option<Node<'_>>, source: &str) -> 
                 if function_declarator(d) != Some(d) =>
             {
                 let list = d.child_by_field_name("parameters")?;
-                let mut parameters = Type::new("()", line(list)).formed(Form::Tuple);
+                let mut parameters = Type::new("()", line_of(list)).formed(Form::Tuple);
                 for param in list.children(&mut list.walk()) {
                     if param.kind() == "..." {
-                        parameters.args.push(Type::new("...", line(param)));
+                        parameters.args.push(Type::new("...", line_of(param)));
                     } else if let Some(ty) =
                         declared_type(param, param.child_by_field_name("declarator"), source)
                         && !(list.named_child_count() == 1 && ty.name == "void")
@@ -240,7 +215,7 @@ fn declared_type(node: Node<'_>, declarator: Option<Node<'_>>, source: &str) -> 
                         parameters.args.push(ty);
                     }
                 }
-                let mut signature = Type::new("fn", line(d));
+                let mut signature = Type::new("fn", line_of(d));
                 signature.args = vec![parameters, ty];
                 ty = signature;
                 cursor = inner(d);
@@ -264,7 +239,7 @@ fn declared_type(node: Node<'_>, declarator: Option<Node<'_>>, source: &str) -> 
             }
             _ => break,
         };
-        let mut wrapper = Type::new(spelling, line(d))
+        let mut wrapper = Type::new(spelling, line_of(d))
             .formed(form)
             .shared(Sharing::Handle);
         wrapper.args.push(ty);
@@ -285,7 +260,7 @@ impl Reader<'_, '_> {
         public: bool,
     ) -> usize {
         let mut def = Def::new("", kind, &name);
-        def.line = line(node);
+        def.line = line_of(node);
         def.file = Some(self.out.path.clone());
         def.test = self.out.test;
         def.exported = public;
@@ -388,11 +363,10 @@ impl Reader<'_, '_> {
         );
         // Recorded so lookup knows a base may declare a name this class does not.
         let bases = children(node)
-            .into_iter()
             .filter(|n| n.kind() == "base_class_clause")
             .flat_map(children)
             .filter(|n| n.kind() != "access_specifier" && n.kind() != "attribute_declaration")
-            .map(|base| Type::new(text(base, self.source), line(base)))
+            .map(|base| Type::new(text(base, self.source), line_of(base)))
             .collect();
         self.out.decls[index].supertypes = bases;
         let mut visible = node.kind() == "struct_specifier";
@@ -442,7 +416,7 @@ impl Reader<'_, '_> {
             None
         };
         if let Some(owner) = owner.filter(|_| !is_static) {
-            let mut ty = Type::new(owner, line(node));
+            let mut ty = Type::new(owner, line_of(node));
             ty.symbol = ask();
             params.push(Param {
                 name: "this".into(),
@@ -492,7 +466,6 @@ impl Reader<'_, '_> {
             }
         }
         let qualifiers = children(function)
-            .into_iter()
             .filter(|n| matches!(n.kind(), "type_qualifier" | "ref_qualifier"))
             .map(|n| text(n, self.source))
             .collect::<String>();
@@ -502,12 +475,8 @@ impl Reader<'_, '_> {
         if let Some(body) = node.child_by_field_name("body") {
             let mut reader = body::Body::new(self.source, &params);
             let mut lowered = reader.expression(body);
-            if let Some(list) = children(node)
-                .into_iter()
-                .find(|n| n.kind() == "field_initializer_list")
-            {
+            if let Some(list) = children(node).find(|n| n.kind() == "field_initializer_list") {
                 let initializers = children(list)
-                    .into_iter()
                     .flat_map(children)
                     .filter(|n| matches!(n.kind(), "argument_list" | "initializer_list"))
                     .map(|n| reader.expression(n));

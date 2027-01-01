@@ -8,7 +8,7 @@ use super::{include_path, is_source, lower};
 use crate::Error;
 use crate::tree::NodeKind;
 use crate::treesitter::lang::{
-    DiscoveredFile, Language, WorkspaceLayout, read_text, relative_path,
+    DiscoveredFile, Language, WorkspaceLayout, file_stem, names_tests, read_text, relative_path,
 };
 
 fn foreign_build(dir: &Path) -> bool {
@@ -142,11 +142,9 @@ pub(super) fn discover(root: &Path, layout: &mut WorkspaceLayout) -> Result<(), 
         let file_name = parts.next_back().expect("source file has a name");
         for part in parts {
             module = layout.tree.child(module, NodeKind::Module, part);
-            test |= matches!(part, "test" | "tests");
+            test |= names_tests(part);
         }
-        let stem = file_name
-            .rsplit_once('.')
-            .map_or(file_name, |(stem, _)| stem);
+        let stem = file_stem(file_name);
         let is_test = test
             || stem.starts_with("test_")
             || stem.ends_with("_test")

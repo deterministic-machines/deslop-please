@@ -11,6 +11,7 @@
 mod bind;
 mod lang;
 mod lowered;
+mod syntax;
 
 use std::path::{Path, PathBuf};
 
@@ -22,7 +23,7 @@ use crate::treesitter::lang::Language;
 use crate::treesitter::lang::cpp::{self, CppFrontend};
 use crate::treesitter::lang::go::GoFrontend;
 use crate::treesitter::lang::jvm::JvmFrontend;
-use crate::treesitter::lang::python::PythonFrontend;
+use crate::treesitter::lang::python::{PythonFrontend, uv_workspace};
 use crate::treesitter::lang::rust::RustFrontend;
 use crate::treesitter::lang::swift::SwiftFrontend;
 use crate::treesitter::lang::typescript::TypeScriptFrontend;
@@ -172,7 +173,7 @@ fn workspace_root(start: &Path, languages: &[Language]) -> PathBuf {
                 })
                 .map_or_else(|| directory.to_path_buf(), Path::to_path_buf);
         }
-        if directory.join("go.work").is_file() || directory.join("go.mod").is_file() {
+        if GoFrontend.detect(directory) {
             return directory
                 .ancestors()
                 .find(|above| above.join("go.work").is_file())
@@ -237,12 +238,6 @@ fn declares_js_workspace(manifest: &Path) -> bool {
 /// Whether `manifest` is a `pyproject.toml` declaring `[tool.uv.workspace]`.
 fn declares_uv_workspace(manifest: &Path) -> bool {
     std::fs::read_to_string(manifest).is_ok_and(|text| {
-        toml::from_str::<toml::Value>(&text).is_ok_and(|value| {
-            value
-                .get("tool")
-                .and_then(|tool| tool.get("uv"))
-                .and_then(|uv| uv.get("workspace"))
-                .is_some()
-        })
+        toml::from_str::<toml::Value>(&text).is_ok_and(|value| uv_workspace(&value).is_some())
     })
 }

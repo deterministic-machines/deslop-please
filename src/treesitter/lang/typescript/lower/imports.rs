@@ -5,8 +5,9 @@
 use tree_sitter::Node;
 
 use crate::treesitter::lowered::{Import, ImportKind, Scope};
+use crate::treesitter::syntax::{all_of, children};
 
-use super::{Lowerer, all_of, children};
+use super::Lowerer;
 
 impl Lowerer<'_, '_> {
     /// The file's imports in the order they are written, and the exports
@@ -105,17 +106,7 @@ impl Lowerer<'_, '_> {
         ) else {
             return;
         };
-        if value.kind() != "call_expression"
-            || !value
-                .child_by_field_name("function")
-                .is_some_and(|f| f.kind() == "identifier" && self.text(f) == "require")
-        {
-            return;
-        }
-        let source = value
-            .child_by_field_name("arguments")
-            .and_then(|arguments| children(arguments).find(|argument| argument.kind() == "string"));
-        let Some(specifier) = self.string(source) else {
+        let Some(specifier) = self.string(self.required(value)) else {
             return;
         };
         let at = declarator.start_byte();

@@ -109,10 +109,11 @@ fn packages(layout: &WorkspaceLayout) -> Vec<NodeId> {
         .values()
         .copied()
         .filter(|&package| {
-            matches!(
-                layout.tree.node(package).language,
-                Some(Language::Java | Language::Kotlin)
-            )
+            layout
+                .tree
+                .node(package)
+                .language
+                .is_some_and(Language::is_jvm)
         })
         .collect();
     packages.sort_unstable();

@@ -9,21 +9,33 @@ use tree_sitter::Node;
 
 use crate::ir::{self, Form};
 use crate::treesitter::lowered::ask;
+use crate::treesitter::syntax::{child_of, children, has_child, line_of};
 
-use super::{Lowerer, children};
+use super::Lowerer;
 
-/// `ty` asking for no symbol anywhere in it.
-pub(super) fn unasked(mut ty: ir::Type) -> ir::Type {
-    ty.symbol = None;
-    ty.args = ty.args.into_iter().map(unasked).collect();
-    ty
+/// Whether the parentheses of `node` only group the one value or type in
+/// them, and make no tuple.
+pub(super) fn only_groups(node: Node<'_>, held: usize) -> bool {
+    held == 1 && !has_child(node, ",")
 }
 
 impl Lowerer<'_> {
+    /// The type written after a `:` in `node`.
+    pub(super) fn annotated(&mut self, node: Node<'_>) -> Option<ir::Type> {
+        let ty = child_of(node, &["type_annotation"])?;
+        Some(self.ty(ty))
+    }
+
+    /// The type `node` has as its `field`.
+    pub(super) fn ty_at(&mut self, node: Node<'_>, field: &str) -> Option<ir::Type> {
+        let ty = node.child_by_field_name(field)?;
+        Some(self.ty(ty))
+    }
+
     /// A Swift type written in a signature, field, alias, inheritance clause,
     /// or local annotation.
     pub(super) fn ty(&mut self, node: Node<'_>) -> ir::Type {
-        let line = self.line(node);
+        let line = line_of(node);
         let built = |name: &str, args: Vec<ir::Type>| {
             let mut ty = ir::Type::new(name, line);
             ty.args = args;
@@ -77,7 +89,7 @@ impl Lowerer<'_> {
                         _ => Some(self.ty(child)),
                     })
                     .collect();
-                if items.len() == 1 && !self.text(node).contains(',') {
+                if only_groups(node, items.len()) {
                     items.into_iter().next().unwrap()
                 } else {
                     built("()", items).formed(Form::Tuple)
@@ -91,9 +103,7 @@ impl Lowerer<'_> {
                     params.args.push(self.ty(param));
                 }
                 args.push(params);
-                if let Some(ret) = node.child_by_field_name("return_type") {
-                    args.push(self.ty(ret));
-                }
+                args.extend(self.ty_at(node, "return_type"));
                 built("fn", args)
             }
             "opaque_type" => {
@@ -136,7 +146,7 @@ impl Lowerer<'_> {
     }
 
     fn user_type(&mut self, node: Node<'_>) -> ir::Type {
-        let line = self.line(node);
+        let line = line_of(node);
         let mut segments = Vec::new();
         let mut args = Vec::new();
         for child in children(node) {
@@ -166,11 +176,9 @@ impl Lowerer<'_> {
     /// Best-effort type inference for a stored property without an explicit
     /// type annotation (e.g., `let queue = Queue(limit: 7)` or `var items = [Item]()`).
     pub(super) fn infer_property_type(&mut self, value: Node<'_>) -> Option<ir::Type> {
-        let line = self.line(value);
+        let line = line_of(value);
         match value.kind() {
-            "constructor_expression" => value
-                .child_by_field_name("constructed_type")
-                .map(|ty| self.ty(ty)),
+            "constructor_expression" => self.ty_at(value, "constructed_type"),
             "call_expression" => {
                 let callee = children(value).next()?;
                 let name = match callee.kind() {

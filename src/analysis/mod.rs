@@ -17,7 +17,9 @@ mod escape;
 mod fresh;
 mod items;
 mod lang;
+mod names;
 mod repeat;
+mod restate;
 mod wrappers;
 
 use std::collections::HashMap;
@@ -42,6 +44,16 @@ pub struct Program {
     pub clock_uses: Vec<ClockUse>,
     /// Every piece of work a function does again on what it did it on.
     pub repetitions: Vec<Repetition>,
+    /// Everything that several functions each write out.
+    pub restatements: Vec<Restatement>,
+}
+
+impl Program {
+    /// The type that `item` is declared in.
+    pub fn type_around(&self, item: ItemId) -> Option<ItemId> {
+        let parent = self.items[item.index()].parent?;
+        (self.items[parent.index()].kind == ItemKind::Type).then_some(parent)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -171,6 +183,20 @@ pub struct Repetition {
     pub again: Route,
 }
 
+/// What several functions each write out, though one of their own could say
+/// it for all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restatement {
+    /// What it is, as one of them writes it.
+    pub says: String,
+    /// The same with a letter for each local, whatever they call it.
+    pub key: String,
+    /// The functions that do just that, each with the line it is on.
+    pub named: Vec<(ItemId, u32)>,
+    /// The others.
+    pub written: Vec<(ItemId, u32)>,
+}
+
 /// How a function comes to run another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Route {
@@ -212,6 +238,7 @@ pub fn analyze(workspace: &ir::Workspace) -> Program {
     escape::mark(&mut program, &code);
     program.clock_uses = clock::uses(&program, &code);
     program.repetitions = repeat::find(&code);
+    program.restatements = restate::find(&program, &code);
     program
 }
 

@@ -54,7 +54,7 @@ fn projects(parent: &Node, node: &Node) -> bool {
     match parent.kind {
         Kind::Group => true,
         Kind::Field | Kind::Index | Kind::Deref | Kind::Propagate | Kind::View | Kind::Spread => {
-            first_of(parent, node)
+            node.is_first_of(parent)
         }
         _ => false,
     }
@@ -70,7 +70,7 @@ fn places<'w, 'a>(
         let (&parent, rest) = above.split_last()?;
         let wraps = through_wrappers
             && matches!(parent.kind, Kind::Ref | Kind::Address | Kind::Await)
-            && first_of(parent, node);
+            && node.is_first_of(parent);
         (projects(parent, node) || wraps).then_some((parent, rest))
     })
 }
@@ -81,7 +81,7 @@ pub(super) fn assignment<'w>(node: &'w Node, above: &[&'w Node]) -> Option<&'w N
     above
         .last()
         .copied()
-        .filter(|parent| parent.kind == Kind::Assign && first_of(parent, place))
+        .filter(|parent| parent.kind == Kind::Assign && place.is_first_of(parent))
 }
 
 /// Whether the code uses a part of the place and not the whole of it: a
@@ -145,7 +145,7 @@ pub(super) fn result_access(node: &Node, above: &[&Node], methods: &Methods) -> 
     let (&call, above) = above.split_last()?;
     Some(place_access(call, above, methods).unwrap_or_else(|| {
         if above.last().is_some_and(|parent| {
-            matches!(parent.kind, Kind::Field | Kind::Deref) && first_of(parent, call)
+            matches!(parent.kind, Kind::Field | Kind::Deref) && call.is_first_of(parent)
         }) {
             Access::CopyOrRead
         } else {
@@ -183,17 +183,7 @@ pub(super) fn access(
     }
 }
 
-/// Whether `node` is the first child of `parent`.
-pub(super) fn first_of(parent: &Node, node: &Node) -> bool {
-    parent
-        .children
-        .first()
-        .is_some_and(|first| std::ptr::eq(first, node))
-}
-
 /// Whether `node`, under `above`, is what a call calls.
 pub(super) fn is_callee(node: &Node, above: &[&Node]) -> bool {
-    above
-        .last()
-        .is_some_and(|parent| parent.kind == Kind::Call && first_of(parent, node))
+    node.leads(above, Kind::Call)
 }

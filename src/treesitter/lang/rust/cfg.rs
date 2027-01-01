@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::configuration::Configuration;
+use crate::ir::last;
 
 /// Whether code behind an attribute is built normally and/or for tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,7 +120,7 @@ impl Attr {
 
     /// Attributes that mark test code: `#[test]`, `#[tokio::test]`, ...
     pub(crate) fn is_test(&self) -> bool {
-        self.name == "test" || self.name.rsplit("::").next() == Some("test")
+        last(&self.name) == "test"
     }
 }
 
@@ -315,20 +316,18 @@ pub(crate) fn path_of(attrs: &[Attr], ctx: &CfgContext) -> Option<String> {
     None
 }
 
+/// What an item that is an attribute says.
+fn attribute_of(item: tree_sitter::Node<'_>, source: &[u8]) -> Option<Attr> {
+    Attr::parse(item.named_child(0)?.utf8_text(source).ok()?)
+}
+
 /// The inner attributes (`#![..]`) at the top of a file or inline module body.
 pub(crate) fn inner_attributes_of(node: tree_sitter::Node<'_>, source: &[u8]) -> Vec<Attr> {
     let mut attributes = Vec::new();
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         match child.kind() {
-            "inner_attribute_item" => {
-                if let Some(inner) = child.named_child(0)
-                    && let Ok(text) = inner.utf8_text(source)
-                    && let Some(attr) = Attr::parse(text)
-                {
-                    attributes.push(attr);
-                }
-            }
+            "inner_attribute_item" => attributes.extend(attribute_of(child, source)),
             "line_comment" | "block_comment" => {}
             _ => break,
         }
@@ -342,14 +341,7 @@ pub(crate) fn attributes_of(node: tree_sitter::Node<'_>, source: &[u8]) -> Vec<A
     let mut sibling = node.prev_named_sibling();
     while let Some(current) = sibling {
         match current.kind() {
-            "attribute_item" => {
-                if let Some(inner) = current.named_child(0)
-                    && let Ok(text) = inner.utf8_text(source)
-                    && let Some(attr) = Attr::parse(text)
-                {
-                    attributes.push(attr);
-                }
-            }
+            "attribute_item" => attributes.extend(attribute_of(current, source)),
             "line_comment" | "block_comment" => {}
             _ => break,
         }

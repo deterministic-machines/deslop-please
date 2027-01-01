@@ -15,6 +15,11 @@ pub enum Language {
 }
 
 impl Language {
+    /// Whether its files are in Java packages.
+    pub fn is_jvm(self) -> bool {
+        matches!(self, Language::Java | Language::Kotlin)
+    }
+
     /// The language `name` writes: its name, or the alias a flag or a file
     /// extension uses.
     pub fn parse(name: &str) -> Option<Language> {

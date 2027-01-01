@@ -17,8 +17,10 @@ use std::collections::HashSet;
 use tree_sitter::Node;
 
 use crate::ir::{self, DefKind, Kind};
-use crate::treesitter::lang::named_children;
-use crate::treesitter::lowered::{Binding, Decl, Import, ImportKind, Init, Lowered, Scope, ask};
+use crate::treesitter::lowered::{
+    Binding, Decl, Import, ImportKind, Init, Lowered, Scope, ask, unasked,
+};
+use crate::treesitter::syntax::line_of;
 
 /// Types whose values are not references to objects.
 const PRIMITIVES: [&str; 23] = [
@@ -27,22 +29,6 @@ const PRIMITIVES: [&str; 23] = [
     "Unit", "Nothing",
 ];
 
-/// The named children of `node`, comments left out.
-pub fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    named_children(node).filter(|child| !child.kind().contains("comment"))
-}
-
-/// Whether `node` has an unnamed child written `token`.
-pub fn has_token(node: Node<'_>, source: &str, token: &str) -> bool {
-    let mut cursor = node.walk();
-    node.children(&mut cursor)
-        .any(|child| !child.is_named() && source.get(child.byte_range()) == Some(token))
-}
-
-pub fn line(node: Node<'_>) -> u32 {
-    (node.start_position().row as u32).saturating_add(1)
-}
-
 /// The line a declaration is written on: where it starts after its
 /// annotations and modifiers, as an item after its attributes in Rust.
 pub fn def_line(node: Node<'_>) -> u32 {
@@ -50,17 +36,32 @@ pub fn def_line(node: Node<'_>) -> u32 {
     let start = node
         .children(&mut cursor)
         .find(|child| child.kind() != "modifiers" && !child.kind().contains("comment"));
-    start.map_or_else(|| line(node), line)
+    start.map_or_else(|| line_of(node), line_of)
 }
 
-/// A node of `kind` named `name`, holding `children`.
-pub fn tree(kind: Kind, line: u32, name: &str, children: Vec<ir::Node>) -> ir::Node {
-    ir::Node::named(kind, line, name).with(children)
+/// An assignment, of `value` by itself or as `operator` joins it to what was
+/// there: `+=`.
+pub fn assignment(
+    at: u32,
+    target: Option<ir::Node>,
+    operator: &str,
+    value: Option<ir::Node>,
+) -> ir::Node {
+    let value = match operator {
+        "=" => value,
+        _ => Some(ir::Node::tree(
+            Kind::Op,
+            at,
+            operator,
+            value.into_iter().collect(),
+        )),
+    };
+    ir::Node::new(Kind::Assign, at).with(target.into_iter().chain(value).collect())
 }
 
 /// A node that asks binding what it names.
 pub fn asking(kind: Kind, line: u32, name: &str, children: Vec<ir::Node>) -> ir::Node {
-    let mut found = tree(kind, line, name, children);
+    let mut found = ir::Node::tree(kind, line, name, children);
     found.symbol = ask();
     found
 }
@@ -83,15 +84,6 @@ pub fn named_type(name: &str, line: u32, args: Vec<ir::Type>) -> ir::Type {
     }
     ty.symbol = ask();
     ty.shared(ir::Sharing::Object)
-}
-
-/// `ty` with nothing in it asking for a symbol: a type written once and used
-/// again, as the second name of `int a, b` or a supertype an override
-/// satisfies.
-pub fn unasked(mut ty: ir::Type) -> ir::Type {
-    ty.symbol = None;
-    ty.args = ty.args.into_iter().map(unasked).collect();
-    ty
 }
 
 /// An import of `segments`: a package's members when `glob`, else the last
@@ -180,7 +172,7 @@ pub fn accessor(out: &mut Lowered, owner: usize, field: usize, name: &str, sette
         def.ty = ty;
         ir::Node::new(Kind::Return, at).with(vec![target])
     };
-    def.body = Some(ir::Node::new(Kind::Block, at).with(vec![statement]));
+    def.body = Some(ir::Node::block(at, vec![statement]));
     index
 }
 
@@ -355,7 +347,7 @@ impl Context {
         value: Option<ir::Node>,
     ) -> ir::Node {
         self.bind(name, ty.clone(), value.as_ref());
-        let mut lowered = tree(Kind::Let, at, name, value.into_iter().collect());
+        let mut lowered = ir::Node::tree(Kind::Let, at, name, value.into_iter().collect());
         lowered.ty = ty;
         lowered
     }

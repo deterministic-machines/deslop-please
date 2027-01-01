@@ -2,7 +2,7 @@
 //! the code for architecture checks; lookup uses each file's headers instead.
 
 use super::Binder;
-use crate::ir::{DefKind, Form, Kind, Node, Param, Type};
+use crate::ir::{DefKind, Form, Kind, Node, Param, Type, last};
 use crate::treesitter::lang::cpp::ANONYMOUS_NAMESPACE;
 use crate::treesitter::lowered::{Lowered, asks};
 use std::collections::HashMap;
@@ -197,7 +197,7 @@ impl Binder {
             // Type lookup inside a class finds its injected class name, even
             // when the class declares a constructor with the same spelling.
             if type_name
-                && outer.rsplit("::").next() == Some(name)
+                && last(outer) == name
                 && let Some(entry) = self.cpp_exact(position, outer).ok()?
                 && self.entries[entry].kind == DefKind::Type
             {
@@ -221,10 +221,7 @@ impl Binder {
     fn cpp_type(&self, position: Position, scope: &str, ty: &Type) -> Option<ValueType> {
         let mut ty = ty;
         let mut pointers = 0;
-        while matches!(
-            ty.form,
-            Some(Form::Reference | Form::MutableReference | Form::Pointer)
-        ) {
+        while ty.points() {
             pointers += usize::from(ty.form == Some(Form::Pointer));
             ty = ty.args.first()?;
         }

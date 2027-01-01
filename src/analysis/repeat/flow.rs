@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::names;
 use crate::analysis::items::Index;
+use crate::analysis::names;
 use crate::analysis::{ItemId, Route, lang};
 use crate::ir::{Def, DefKind, Form, Kind, Node, Param, Passing, Type};
 
@@ -135,11 +135,7 @@ impl<'a, 'w> Flow<'a, 'w> {
             left: false,
         };
         for param in &def.params {
-            let shared = param
-                .ty
-                .as_ref()
-                .is_some_and(|ty| ty.form == Some(Form::Reference));
-            flow.bind(&param.name, !shared, &Value::Other);
+            flow.bind(&param.name, !param.is_reference(), &Value::Other);
         }
         if let Some(body) = &def.body {
             flow.take(body);
@@ -347,17 +343,14 @@ impl<'a, 'w> Flow<'a, 'w> {
 
     fn arm(&mut self, arm: &'w Node, tested: &'w Node, value: &Value<'w>) {
         let start = self.runs.len();
-        self.region(|flow| {
-            let parts = arm.children.as_slice();
-            match parts.split_last() {
-                Some((body, pattern)) if arm.kind == Kind::Other && arm.name() == "arm" => {
-                    for part in pattern {
-                        flow.pattern(part, Some(tested), value);
-                    }
-                    flow.take(body);
+        self.region(|flow| match arm.as_arm() {
+            Some((pattern, body)) => {
+                for part in pattern {
+                    flow.pattern(part, Some(tested), value);
                 }
-                _ => flow.take(arm),
+                flow.take(body);
             }
+            None => flow.take(arm),
         });
         // What tells of a failure is worked out again rather than on every run.
         if gives_up(arm) {
@@ -455,15 +448,14 @@ impl<'a, 'w> Flow<'a, 'w> {
                 Value::Other
             }
             (Kind::Branch, [tested, arms @ ..]) => {
-                let bound = self.bindings.len();
+                let names = self.scope.len();
                 let value = self.visit(tested);
                 for arm in arms {
                     self.arm(arm, tested, &value);
                 }
-                // A `let` with an `else` binds for the code after it, and an
-                // `if let`, which reads the same here, does not.
-                for binding in &mut self.bindings[bound..] {
-                    binding.changeable = true;
+                // Only a `let` with an `else` binds for the code after it.
+                if node.name() != "let" {
+                    self.scope.truncate(names);
                 }
                 Value::Other
             }
@@ -689,11 +681,7 @@ fn is_copied(def: &Def) -> bool {
 
 /// Whether a call only lends what it gives `param`, to be read.
 fn is_lent_to_read(param: &Param) -> bool {
-    param.passing == Some(Passing::SharedBorrow)
-        || param
-            .ty
-            .as_ref()
-            .is_some_and(|ty| ty.form == Some(Form::Reference))
+    param.passing == Some(Passing::SharedBorrow) || param.is_reference()
 }
 
 fn constant(text: &str) -> Value<'_> {
@@ -711,9 +699,11 @@ fn holds_mutable(ty: &Type) -> bool {
 
 /// Whether `node` ends in a failure.
 fn gives_up(node: &Node) -> bool {
+    if let Some((_, body)) = node.as_arm() {
+        return gives_up(body);
+    }
     match (node.kind, node.children.as_slice()) {
         (Kind::Block, [.., last]) => gives_up(last),
-        (Kind::Other, [.., body]) if node.name() == "arm" => gives_up(body),
         (Kind::Return, [value]) => value
             .children
             .first()
