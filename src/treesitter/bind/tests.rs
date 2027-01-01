@@ -340,6 +340,64 @@ fn rust_import_paths_follow_reexported_modules_and_crate_aliases() {
 }
 
 #[test]
+fn a_renamed_dependency_names_its_package_only_for_the_depending_crate() {
+    let program = program_with(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"a\", \"b\", \"c\", \"d\"]\nresolver = \"3\"\n\n[workspace.dependencies]\na = { package = \"aa\", path = \"a\" }\n",
+            ),
+            (
+                "a/Cargo.toml",
+                "[package]\nname = \"aa\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "a/src/lib.rs",
+                "pub struct Q { pub items: Vec<u32>, limit: usize }\nimpl Q { pub fn full(&self) -> bool { self.items.len() >= self.limit } }\n",
+            ),
+            (
+                "b/Cargo.toml",
+                "[package]\nname = \"b\"\nversion = \"0.1.0\"\n[dependencies]\na = { package = \"aa\", path = \"../a\" }\n",
+            ),
+            (
+                "b/src/lib.rs",
+                "pub fn renamed(q: &mut a::Q) { q.items.push(1); }\n",
+            ),
+            (
+                "c/Cargo.toml",
+                "[package]\nname = \"c\"\nversion = \"0.1.0\"\n[dependencies]\na = { workspace = true }\n",
+            ),
+            (
+                "c/src/lib.rs",
+                "use a::Q;\npub fn inherited(q: &mut Q) { q.items.push(1); }\n",
+            ),
+            (
+                "d/Cargo.toml",
+                "[package]\nname = \"d\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "d/src/lib.rs",
+                "pub fn stranger(q: &mut a::Q) { q.items.push(1); }\n",
+            ),
+        ],
+        &[&RustFrontend],
+    );
+    let items = member(&program, "Q", "items");
+    for path in ["b/src/lib.rs", "c/src/lib.rs"] {
+        let references = written_in(&program, path);
+        assert!(
+            references.iter().any(|reference| reference.item == items),
+            "{path} should bind the field through the renamed dependency"
+        );
+    }
+    let references = written_in(&program, "d/src/lib.rs");
+    assert!(
+        references.iter().all(|reference| reference.item != items),
+        "a crate that did not rename the dependency cannot write its name"
+    );
+}
+
+#[test]
 fn rust_import_paths_cross_only_the_aliases_rust_lets_them_reach() {
     let program = program_with(
         &[
