@@ -160,10 +160,10 @@ error[repeated-work]: `app::summary` has `app::words` done twice on `text`
 Parse once, and let `is_short` take the words. An error means that:
 
 - one path through the function runs the work twice, directly or through one helper, and nothing in between changes the input;
-- one result would do for both: the first is only read, not changed or stored;
-- the work grows with its input and depends on nothing else, such as a file, a clock or a lock.
+- one result would do for both: the first is not changed, stored or given away before the second;
+- the work grows with its input and depends on nothing else, such as a file, a clock, a lock or another crate.
 
-It reads only Rust, where `mut` tells what may change.
+Where the code does not settle one of these, it stays quiet. It reads only Rust, where `mut` tells what may change.
 
 ## License
 

@@ -9,7 +9,7 @@ use std::ops::Range;
 use super::names;
 use crate::analysis::items::Index;
 use crate::analysis::{ItemId, Route, lang};
-use crate::ir::{Def, DefKind, Form, Kind, Node, Passing, Type};
+use crate::ir::{Def, DefKind, Form, Kind, Node, Param, Passing, Type};
 
 /// A name, and the fields from it: `self.queue.head`.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -52,11 +52,11 @@ pub(super) struct Way<'w> {
     pub route: Route,
     /// Where the flow has the run.
     run: usize,
-    /// The run always does it.
-    always: bool,
+    /// The function in between may leave it undone.
+    sometimes: bool,
     /// Whoever asked for the result changes it or keeps it, so needs one of
-    /// its own.
-    kept: bool,
+    /// its own, from before this run on.
+    kept: Option<usize>,
 }
 
 /// A call of a function of the workspace.
@@ -66,7 +66,12 @@ struct Run<'w> {
     types: Vec<(&'w str, usize)>,
     /// What it is given, where that is a place.
     inputs: Vec<Option<Place<'w>>>,
-    kept: bool,
+    /// As [`Way::kept`].
+    kept: Option<usize>,
+    /// The body can return before it.
+    skipped: bool,
+    /// The first run of the arm, loop or closure it is in.
+    arm: usize,
     /// How many writes come before it.
     writes: usize,
     /// The runs it can share a result with: those in the loops that write
@@ -82,6 +87,8 @@ struct Binding<'w> {
     alias: Option<(Place<'w>, usize)>,
     /// The place a pattern took it out of, which a write through it writes.
     within: Option<Place<'w>>,
+    /// The run that gave it, or what holds it.
+    result: Option<usize>,
 }
 
 /// What a node is worth to the code around it.
@@ -95,7 +102,7 @@ enum Value<'w> {
 }
 
 impl<'w> Value<'w> {
-    fn place(self) -> Option<Place<'w>> {
+    fn place(&self) -> Option<&Place<'w>> {
         match self {
             Value::Place(place) | Value::Within(place) => Some(place),
             Value::Result(_) | Value::Other => None,
@@ -112,6 +119,8 @@ pub(super) struct Flow<'a, 'w> {
     writes: Vec<Place<'w>>,
     /// The bindings that names mean now.
     scope: Vec<usize>,
+    /// The body can have returned by now.
+    left: bool,
 }
 
 impl<'a, 'w> Flow<'a, 'w> {
@@ -123,16 +132,17 @@ impl<'a, 'w> Flow<'a, 'w> {
             parameters: def.params.len(),
             writes: Vec::new(),
             scope: Vec::new(),
+            left: false,
         };
         for param in &def.params {
             let shared = param
                 .ty
                 .as_ref()
                 .is_some_and(|ty| ty.form == Some(Form::Reference));
-            flow.bind(&param.name, !shared, None, None);
+            flow.bind(&param.name, !shared, &Value::Other);
         }
         if let Some(body) = &def.body {
-            flow.visit(body);
+            flow.take(body);
         }
         flow
     }
@@ -153,7 +163,7 @@ impl<'a, 'w> Flow<'a, 'w> {
                     through,
                 },
                 run: at,
-                always: true,
+                sometimes: false,
                 kept: run.kept,
             };
             let inputs: Option<Vec<_>> = run.inputs.iter().cloned().collect();
@@ -170,8 +180,8 @@ impl<'a, 'w> Flow<'a, 'w> {
                 let types = [&inner.types[..], &run.types].concat();
                 let through = Some((run.target, inner.line));
                 ways.extend(inputs.map(|inputs| Way {
-                    always: inner.shares.end == usize::MAX,
-                    kept: inner.kept,
+                    sometimes: inner.skipped || inner.shares.end < usize::MAX,
+                    kept: inner.kept.map(|_| at),
                     ..way(inner.target, inputs, types, through)
                 }));
             }
@@ -184,9 +194,10 @@ impl<'a, 'w> Flow<'a, 'w> {
     pub fn repeats(&self, first: &Way<'w>, again: &Way<'w>) -> bool {
         let (before, after) = (&self.runs[first.run], &self.runs[again.run]);
         let written = |input| self.writes(input, before.writes..after.writes);
-        // Two runs that each do it only sometimes may never both do it.
-        (first.always || again.always)
-            && !first.kept
+        // What had the first done may be what keeps the other from it.
+        !(first.sometimes && (again.sometimes || first.run < after.arm))
+            // Given away after the other run, it was there to use for both.
+            && first.kept.is_none_or(|by| by > again.run && again.kept.is_none())
             && again.run != first.run
             && again.run < before.shares.end
             && first.run >= after.shares.start
@@ -243,20 +254,30 @@ impl<'a, 'w> Flow<'a, 'w> {
         self.writes.push(place);
     }
 
-    fn bind(
-        &mut self,
-        name: &'w str,
-        changeable: bool,
-        alias: Option<Place<'w>>,
-        within: Option<Place<'w>>,
-    ) {
-        self.scope.push(self.bindings.len());
+    /// Binds `name` to `value`, or to a part of it.
+    fn bind(&mut self, name: &'w str, changeable: bool, value: &Value<'w>) -> &mut Binding<'w> {
+        let at = self.bindings.len();
+        self.scope.push(at);
         self.bindings.push(Binding {
             name,
             changeable,
-            alias: alias.map(|place| (place, self.writes.len())),
-            within,
+            alias: None,
+            within: None,
+            result: self.result(value),
         });
+        &mut self.bindings[at]
+    }
+
+    /// The run that gave `value`.
+    fn result(&self, value: &Value<'w>) -> Option<usize> {
+        match value {
+            Value::Result(run) => Some(*run),
+            Value::Place(place) | Value::Within(place) => match place.root {
+                Root::Bound(at) => self.bindings[at].result,
+                Root::Constant(_) => None,
+            },
+            Value::Other => None,
+        }
     }
 
     fn local(&self, name: &str) -> Option<Place<'w>> {
@@ -286,11 +307,7 @@ impl<'a, 'w> Flow<'a, 'w> {
                 Kind::Local => self
                     .local(node.name())
                     .is_some_and(|place| self.is_changeable(&place)),
-                Kind::Field | Kind::Name => self
-                    .index
-                    .item(node.symbol.as_deref())
-                    .and_then(|item| self.index.def(item).ty.as_ref())
-                    .is_some_and(holds_mutable),
+                Kind::Field | Kind::Name => self.type_of(node).is_some_and(holds_mutable),
                 _ => false,
             };
         });
@@ -301,6 +318,12 @@ impl<'a, 'w> Flow<'a, 'w> {
         for node in nodes {
             self.visit(node);
         }
+    }
+
+    /// Visits `node`, whose value goes where it may be changed or kept.
+    fn take(&mut self, node: &'w Node) {
+        let value = self.visit(node);
+        self.keep(&value);
     }
 
     /// Runs `visit` on code with names of its own.
@@ -318,10 +341,11 @@ impl<'a, 'w> Flow<'a, 'w> {
         let end = self.runs.len();
         for run in &mut self.runs[start..] {
             run.shares.end = run.shares.end.min(end);
+            run.arm = run.arm.max(start);
         }
     }
 
-    fn arm(&mut self, arm: &'w Node, tested: &'w Node, value: Option<&Place<'w>>) {
+    fn arm(&mut self, arm: &'w Node, tested: &'w Node, value: &Value<'w>) {
         let start = self.runs.len();
         self.region(|flow| {
             let parts = arm.children.as_slice();
@@ -330,11 +354,9 @@ impl<'a, 'w> Flow<'a, 'w> {
                     for part in pattern {
                         flow.pattern(part, Some(tested), value);
                     }
-                    flow.visit(body);
+                    flow.take(body);
                 }
-                _ => {
-                    flow.visit(arm);
-                }
+                _ => flow.take(arm),
             }
         });
         // What tells of a failure is worked out again rather than on every run.
@@ -344,11 +366,14 @@ impl<'a, 'w> Flow<'a, 'w> {
     }
 
     /// Binds the names of a pattern that takes `source` apart.
-    fn pattern(&mut self, node: &'w Node, source: Option<&'w Node>, value: Option<&Place<'w>>) {
+    fn pattern(&mut self, node: &'w Node, source: Option<&'w Node>, value: &Value<'w>) {
         match node.kind {
             Kind::Let => {
                 let changeable = node.mutable || source.is_none_or(|it| self.lends_to_write(it));
-                self.bind(node.name(), changeable, None, value.cloned());
+                if node.mutable {
+                    self.keep(value);
+                }
+                self.bind(node.name(), changeable, value).within = value.place().cloned();
             }
             Kind::Bind | Kind::Group | Kind::Other | Kind::Ref | Kind::Name => {
                 for child in &node.children {
@@ -361,10 +386,33 @@ impl<'a, 'w> Flow<'a, 'w> {
         }
     }
 
-    /// The caller changes or keeps what `value` is.
+    /// Whoever gets `value` may change it or keep it.
     fn keep(&mut self, value: &Value<'w>) {
-        if let Value::Result(run) = value {
-            self.runs[*run].kept = true;
+        if let Some(run) = self.result(value) {
+            let now = self.runs.len();
+            self.runs[run].kept.get_or_insert(now);
+        }
+    }
+
+    /// `node` is handed to code that may write what it is lent to write.
+    fn hand(&mut self, node: &Node, value: &Value<'w>) {
+        if node.kind != Kind::Ref
+            && let Some(place) = value.place()
+            && self.is_changeable(place)
+        {
+            self.write(place.clone());
+        }
+    }
+
+    /// What a macro is given, which it reads, or writes where it can.
+    fn expand(&mut self, nodes: &'w [Node]) {
+        for node in nodes {
+            if matches!(node.kind, Kind::Other | Kind::Group) {
+                self.expand(&node.children);
+            } else {
+                let value = self.visit(node);
+                self.hand(node, &value);
+            }
         }
     }
 
@@ -377,8 +425,11 @@ impl<'a, 'w> Flow<'a, 'w> {
             },
             (Kind::Lit, []) => constant(node.name()),
             (Kind::Name, []) => constant(node.symbol.as_deref().unwrap_or(node.name())),
-            (Kind::Block, _) => {
-                self.scoped(|flow| flow.all(children));
+            (Kind::Block, [statements @ .., last]) => {
+                self.scoped(|flow| {
+                    flow.all(statements);
+                    flow.take(last);
+                });
                 Value::Other
             }
             (Kind::Let, _) => {
@@ -388,27 +439,26 @@ impl<'a, 'w> Flow<'a, 'w> {
                 if node.mutable {
                     self.keep(&value);
                 }
-                let alias = match value {
-                    Value::Place(place) if !node.mutable => Some(place),
-                    _ => None,
-                };
-                self.bind(node.name(), node.mutable || lent, alias, None);
+                let since = self.writes.len();
+                let binding = self.bind(node.name(), node.mutable || lent, &value);
+                if let Value::Place(place) = value
+                    && !node.mutable
+                {
+                    binding.alias = Some((place, since));
+                }
                 Value::Other
             }
             (Kind::Bind, [source @ .., pattern]) => {
                 let source = source.first();
                 let value = source.map_or(Value::Other, |source| self.visit(source));
-                if pattern.children.iter().any(|part| part.mutable) {
-                    self.keep(&value);
-                }
-                self.pattern(pattern, source, value.place().as_ref());
+                self.pattern(pattern, source, &value);
                 Value::Other
             }
             (Kind::Branch, [tested, arms @ ..]) => {
                 let bound = self.bindings.len();
-                let value = self.visit(tested).place();
+                let value = self.visit(tested);
                 for arm in arms {
-                    self.arm(arm, tested, value.as_ref());
+                    self.arm(arm, tested, &value);
                 }
                 // A `let` with an `else` binds for the code after it, and an
                 // `if let`, which reads the same here, does not.
@@ -418,9 +468,9 @@ impl<'a, 'w> Flow<'a, 'w> {
                 Value::Other
             }
             (Kind::Loop, [over, names, body]) => {
-                let value = self.visit(over).place();
+                let value = self.visit(over);
                 self.turns(|flow| {
-                    flow.pattern(names, Some(over), value.as_ref());
+                    flow.pattern(names, Some(over), &value);
                     flow.visit(body);
                 });
                 Value::Other
@@ -430,37 +480,34 @@ impl<'a, 'w> Flow<'a, 'w> {
                 Value::Other
             }
             (Kind::Closure, [parameters @ .., body]) => {
+                let left = self.left;
                 self.region(|flow| {
                     for parameter in parameters {
-                        flow.pattern(parameter, None, None);
+                        flow.pattern(parameter, None, &Value::Other);
                     }
-                    flow.visit(body);
+                    flow.take(body);
                 });
+                self.left = left;
                 Value::Other
             }
             (Kind::Call, [callee, arguments @ ..]) => self.call(node.line, callee, arguments),
             (Kind::Assign, [place, value @ ..]) => {
                 for value in value {
-                    let value = self.visit(value);
-                    self.keep(&value);
+                    self.take(value);
                 }
                 if let Some(place) = self.visit(place).place() {
-                    self.write(place);
+                    self.write(place.clone());
                 }
-                Value::Other
-            }
-            (Kind::Init, [value]) => {
-                let value = self.visit(value);
-                self.keep(&value);
                 Value::Other
             }
             (Kind::Ref | Kind::Deref | Kind::Propagate | Kind::Await, [value]) => {
                 let value = self.visit(value);
                 if node.name() == "&mut"
-                    && let Value::Place(place) | Value::Within(place) = &value
+                    && let Some(place) = value.place()
                 {
                     self.write(place.clone());
                 }
+                self.left |= node.kind == Kind::Propagate;
                 value
             }
             (Kind::Field, [holder]) => match self.visit(holder) {
@@ -468,23 +515,20 @@ impl<'a, 'w> Flow<'a, 'w> {
                     place.fields.push(node.name());
                     Value::Place(place)
                 }
-                Value::Within(place) => Value::Within(place),
-                Value::Result(_) | Value::Other => Value::Other,
+                Value::Result(_) if self.type_of(node).is_some_and(|ty| self.is_shared(ty)) => {
+                    Value::Other
+                }
+                value => value,
             },
             (Kind::Index, [holder, bounds @ ..]) => {
-                let holder = self.visit(holder).place();
+                let holder = self.visit(holder);
                 self.all(bounds);
-                holder.map_or(Value::Other, Value::Within)
+                holder.place().cloned().map_or(Value::Other, Value::Within)
             }
             // A check that a release leaves out costs it nothing.
             (Kind::Op, _) if node.name().starts_with("debug_assert") => Value::Other,
-            (Kind::Op, _) if matches!(node.name(), "write!" | "writeln!") => {
-                self.all(children);
-                let arguments = children.first().map_or(children, |all| &all.children);
-                let to = arguments.first().filter(|to| to.kind == Kind::Local);
-                if let Some(place) = to.and_then(|to| self.local(to.name())) {
-                    self.write(place);
-                }
+            (Kind::Op, _) if node.name().ends_with('!') && node.name() != "!" => {
+                self.expand(children);
                 Value::Other
             }
             (Kind::Op, [first, rest @ ..]) if node.name() == "||" => {
@@ -492,8 +536,15 @@ impl<'a, 'w> Flow<'a, 'w> {
                 self.region(|flow| flow.all(rest));
                 Value::Other
             }
-            _ => {
+            (Kind::Op, _) if names::compares(node.name()) => {
                 self.all(children);
+                Value::Other
+            }
+            _ => {
+                for child in children {
+                    self.take(child);
+                }
+                self.left |= node.kind == Kind::Return;
                 Value::Other
             }
         }
@@ -527,43 +578,48 @@ impl<'a, 'w> Flow<'a, 'w> {
                 None
             }
         };
-        let given: Vec<Value<'w>> = receiver
-            .into_iter()
-            .chain(arguments)
-            .map(|input| self.visit(input))
-            .collect();
-        let Some(target) = self.index.item(callee.symbol.as_deref()) else {
-            return match given.into_iter().next().filter(|_| receiver.is_some()) {
-                // What it gives may hold the result: `unwrap`.
-                Some(Value::Result(run)) => Value::Result(run),
-                Some(Value::Place(place) | Value::Within(place)) if self.is_changeable(&place) => {
-                    self.write(place);
-                    Value::Other
+        let inputs: Vec<&'w Node> = receiver.into_iter().chain(arguments).collect();
+        let given: Vec<Value<'w>> = inputs.iter().map(|input| self.visit(input)).collect();
+        let before = self.writes.len();
+        let target = self.index.item(callee.symbol.as_deref());
+        let def = target.map(|target| self.index.def(target));
+        let params = def.map_or(&[][..], |def| &def.params);
+        for (at, (node, value)) in inputs.iter().zip(&given).enumerate() {
+            match params.get(at) {
+                Some(param) if is_lent_to_read(param) => {}
+                Some(param) if param.ty.as_ref().is_some_and(|ty| self.is_shared(ty)) => {}
+                None if at == 0 && receiver.is_some() => {
+                    if !names::only_reads(callee.name()) {
+                        self.hand(node, value);
+                    }
+                }
+                _ => {
+                    self.hand(node, value);
+                    if node.kind != Kind::Ref {
+                        self.keep(value);
+                    }
+                }
+            }
+        }
+        let (Some(target), Some(def)) = (target, def) else {
+            return match given.into_iter().next() {
+                // What it gives may hold the result, as `unwrap` does.
+                Some(Value::Result(run))
+                    if receiver.is_some() && !names::only_reads(callee.name()) =>
+                {
+                    Value::Result(run)
                 }
                 _ => Value::Other,
             };
         };
-        let def = self.index.def(target);
-        if def.kind != DefKind::Function {
-            for value in &given {
-                self.keep(value);
-            }
-            return Value::Other;
-        }
-        let before = self.writes.len();
-        for (value, param) in given.iter().zip(&def.params) {
-            let lent = param.passing == Some(Passing::MutableBorrow)
-                || param.ty.as_ref().is_some_and(holds_mutable);
-            if lent && let Value::Place(place) | Value::Within(place) = value {
-                self.write(place.clone());
-            }
-        }
-        if given.len() != def.params.len() {
-            return Value::Other;
-        }
         let mut types = Vec::new();
         for ty in written {
             lang::walk(ty, &mut |ty, _| types.push((ty.name(), ty.children.len())));
+        }
+        let is_settled =
+            !types.is_empty() && types.iter().all(|(name, _)| *name != "_") || self.settles(def);
+        if def.kind != DefKind::Function || given.len() != params.len() || !is_settled {
+            return Value::Other;
         }
         let inputs = given.into_iter().map(|value| match value {
             Value::Place(place) => Some(place),
@@ -574,12 +630,70 @@ impl<'a, 'w> Flow<'a, 'w> {
             line,
             types,
             inputs: inputs.collect(),
-            kept: false,
+            kept: None,
+            skipped: self.left,
+            arm: 0,
             writes: before,
             shares: 0..usize::MAX,
         });
+        if def.ty.as_ref().is_some_and(|ty| self.is_shared(ty)) {
+            return Value::Other;
+        }
         Value::Result(self.runs.len() - 1)
     }
+
+    /// The type of what `node` names, if the workspace declares it.
+    fn type_of(&self, node: &Node) -> Option<&'w Type> {
+        let item = self.index.item(node.symbol.as_deref())?;
+        self.index.def(item).ty.as_ref()
+    }
+
+    /// Whether any number of holders can have one `ty`, as they can a number.
+    fn is_shared(&self, ty: &Type) -> bool {
+        match ty.form {
+            Some(Form::Reference) => true,
+            Some(Form::Tuple) => ty.args.iter().all(|part| self.is_shared(part)),
+            Some(_) => false,
+            None if ty.name == "Option" => ty.args.iter().all(|held| self.is_shared(held)),
+            None => match self.index.item(ty.symbol.as_deref()) {
+                Some(item) => is_copied(self.index.def(item)),
+                None => names::is_fixed(&ty.name),
+            },
+        }
+    }
+
+    /// Whether what `def` is given settles every type it is for. Two calls of
+    /// `parse` on one text can ask for different ones.
+    fn settles(&self, def: &Def) -> bool {
+        let named = |ty: &Type| ty.symbol.is_none() && ty.form.is_none();
+        let given = def.params.iter().filter_map(|param| param.ty.as_ref());
+        let given: Vec<&Type> = given.flat_map(Type::walk).collect();
+        let asked: Vec<&Type> = def.ty.iter().flat_map(Type::walk).collect();
+        let holds = |all: &[&Type], ty: &Type| all.iter().any(|held| held.name == ty.name);
+        let holder = self.index.item(def.of.as_deref());
+        let bare = |holder: ItemId| !self.index.def(holder).bounds.iter().any(named);
+        def.bounds
+            .iter()
+            .all(|ty| !named(ty) || !holds(&asked, ty) || holds(&given, ty))
+            && (def.params.iter().any(|param| param.receiver) || holder.is_none_or(bare))
+    }
+}
+
+fn is_copied(def: &Def) -> bool {
+    let mut copied = false;
+    for annotation in &def.annotations {
+        lang::walk(annotation, &mut |node, _| copied |= node.name() == "Copy");
+    }
+    copied
+}
+
+/// Whether a call only lends what it gives `param`, to be read.
+fn is_lent_to_read(param: &Param) -> bool {
+    param.passing == Some(Passing::SharedBorrow)
+        || param
+            .ty
+            .as_ref()
+            .is_some_and(|ty| ty.form == Some(Form::Reference))
 }
 
 fn constant(text: &str) -> Value<'_> {

@@ -1,8 +1,15 @@
 use std::fmt::Write;
 
 use crate::work::{
-    Page, every, first, hex, is_short, last, letters, listed, parsed, shorten, words,
+    Board, Cursor, Node, Page, Parser, Source, counted, every, fetched, first, hex, is_short,
+    last, letters, listed, numbered, parsed, read_from, shorten, split, strict, taken, words,
 };
+
+macro_rules! cut {
+    ($text:expr) => {
+        $text.pop()
+    };
+}
 
 pub fn changed_by_a_method(mut text: String) -> usize {
     let before = words(&text).len();
@@ -123,4 +130,74 @@ pub fn for_another_type(text: &str) -> usize {
 
 pub fn by_an_iterator(text: &str) -> usize {
     letters(text).count() + letters(text).count()
+}
+
+pub fn given_to_what_is_unknown(text: &mut String, change: &dyn Fn(&mut String)) -> usize {
+    let before = words(text).len();
+    change(text);
+    before + words(text).len()
+}
+
+pub fn given_to_a_macro(mut text: String) -> usize {
+    let before = words(&text).len();
+    cut!(text);
+    before + words(&text).len()
+}
+
+pub fn a_part_each_time_to_change(text: &str) -> usize {
+    let mut short = split(text).1;
+    short.pop();
+    let mut long = split(text).1;
+    long.push("a");
+    short.len() + long.len()
+}
+
+pub fn each_time_to_keep(text: &str) -> (Vec<&str>, Vec<&str>) {
+    let one = words(text);
+    let two = words(text);
+    (one, two)
+}
+
+pub fn each_time_to_give_away<'a>(text: &'a str, all: &mut Vec<Vec<&'a str>>) -> usize {
+    all.push(words(text));
+    all.push(words(text));
+    taken(words(text)) + taken(words(text))
+}
+
+pub fn in_a_helper_or_here(text: &str, short: bool) -> usize {
+    let checked = counted(text, short);
+    if short { checked } else { words(text).len() }
+}
+
+pub fn here_when_the_helper_fails(text: &str) -> usize {
+    match strict(text) {
+        Ok(count) => count,
+        Err(_) => words(text).len(),
+    }
+}
+
+pub fn on_what_others_change(node: Node, board: &Board, source: &dyn Source) -> usize {
+    let before = node.bytes().len() + board.lines().len() + read_from(source, "a").len();
+    node.add(1);
+    before + node.bytes().len() + board.lines().len() + read_from(source, "a").len()
+}
+
+pub fn by_what_counts_its_calls(text: &str) -> bool {
+    numbered(text) == numbered(text)
+}
+
+pub fn over_the_network(client: &reqwest::blocking::Client) -> bool {
+    fetched(client, "a") == fetched(client, "a")
+}
+
+pub fn through_a_borrow_it_holds(mut cursor: Cursor<'_>) -> usize {
+    let before = cursor.rest().len();
+    cursor.step();
+    before + cursor.rest().len()
+}
+
+pub fn for_another_type_of_its_own(text: &str) -> usize {
+    let numbers: Parser<u8> = Parser::new(text);
+    let letters: Parser<char> = Parser::new(text);
+    numbers.items.len() + letters.items.len()
 }

@@ -557,7 +557,7 @@ fn work_is_repeated_when_one_result_would_do_for_both_times() {
         "error[repeated-work]: `repeated_work::twice::after_a_check` has `repeated_work::work::words` \
          done twice on `text`\n\
          \x20 --> src/twice.rs:11:1\n\
-         \x20 = note: src/twice.rs:8:1: `is_short`, which calls `words` at src/work.rs:26:1\n\
+         \x20 = note: src/twice.rs:8:1: `is_short`, which calls `words` at src/work.rs:29:1\n\
          \x20 = note: src/twice.rs:11:1: `words`\n\
          \x20   repeated_work::twice::after_a_check\n\
          \x20     ┣━▶  8  is_short ━▶ words\n\
