@@ -17,6 +17,7 @@ mod escape;
 mod fresh;
 mod items;
 mod lang;
+mod repeat;
 mod wrappers;
 
 use std::collections::HashMap;
@@ -39,6 +40,8 @@ pub struct Program {
     pub wrappers: HashMap<ItemId, Wrapper>,
     /// Every call in test code that waits on the real clock or reads it.
     pub clock_uses: Vec<ClockUse>,
+    /// Every piece of work a function does again on what it did it on.
+    pub repetitions: Vec<Repetition>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -156,6 +159,28 @@ pub enum Wrapper {
     },
 }
 
+/// Work that one path through a function does twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repetition {
+    pub caller: ItemId,
+    /// The function that does the work.
+    pub work: ItemId,
+    /// What it works on both times, as the caller writes it.
+    pub inputs: Vec<String>,
+    pub first: Route,
+    pub again: Route,
+}
+
+/// How a function comes to run another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    /// The line of its call.
+    pub line: u32,
+    /// The function it calls instead, and the line at which that one calls
+    /// the other.
+    pub through: Option<(ItemId, u32)>,
+}
+
 impl FileId {
     pub fn new(index: usize) -> FileId {
         FileId(u32::try_from(index).expect("fewer than 2^32 files"))
@@ -186,6 +211,7 @@ pub fn analyze(workspace: &ir::Workspace) -> Program {
     wrappers::relax(&mut program, &code, &accesses);
     escape::mark(&mut program, &code);
     program.clock_uses = clock::uses(&program, &code);
+    program.repetitions = repeat::find(&code);
     program
 }
 

@@ -91,7 +91,7 @@ impl<'s> Lowerer<'s> {
 
     /// `import a.b.C;`, `import a.b.*;`, `import static a.b.C.f;`.
     fn import(&mut self, node: Node<'_>) {
-        let parts = children(node);
+        let parts: Vec<Node<'_>> = children(node).collect();
         let glob = parts.iter().any(|part| part.kind() == "asterisk");
         let Some(path) = parts
             .iter()
@@ -110,9 +110,7 @@ impl<'s> Lowerer<'s> {
     }
 
     fn modifiers(node: Node<'_>) -> Option<Node<'_>> {
-        children(node)
-            .into_iter()
-            .find(|child| child.kind() == "modifiers")
+        children(node).find(|child| child.kind() == "modifiers")
     }
 
     fn has_modifier(&self, node: Node<'_>, word: &str) -> bool {
@@ -131,7 +129,7 @@ impl<'s> Lowerer<'s> {
     fn annotations(&mut self, node: Node<'_>) -> (Vec<ir::Node>, bool) {
         let mut found = Vec::new();
         let mut overrides = false;
-        for annotation in Self::modifiers(node).map(children).unwrap_or_default() {
+        for annotation in Self::modifiers(node).into_iter().flat_map(children) {
             if !matches!(annotation.kind(), "marker_annotation" | "annotation") {
                 continue;
             }
@@ -171,7 +169,6 @@ impl<'s> Lowerer<'s> {
             }
             "element_value_array_initializer" => {
                 let values = children(node)
-                    .into_iter()
                     .map(|value| self.element_value(value))
                     .collect();
                 ir::Node::named(Kind::Other, at, "{}").with(values)
@@ -211,10 +208,10 @@ impl<'s> Lowerer<'s> {
         let mut supertypes = Vec::new();
         for child in children(node) {
             match child.kind() {
-                "superclass" => supertypes.extend(children(child).first().map(|ty| self.ty(*ty))),
+                "superclass" => supertypes.extend(children(child).next().map(|ty| self.ty(ty))),
                 "super_interfaces" | "extends_interfaces" => {
                     for list in children(child) {
-                        supertypes.extend(children(list).into_iter().map(|ty| self.ty(ty)));
+                        supertypes.extend(children(list).map(|ty| self.ty(ty)));
                     }
                 }
                 _ => {}
@@ -227,19 +224,17 @@ impl<'s> Lowerer<'s> {
         );
         let members: Vec<Node<'_>> = node
             .child_by_field_name("body")
-            .map(children)
-            .unwrap_or_default()
             .into_iter()
+            .flat_map(children)
             .flat_map(|member| match member.kind() {
-                "enum_body_declarations" => children(member),
+                "enum_body_declarations" => children(member).collect(),
                 _ => vec![member],
             })
             .collect();
         let components: Vec<Node<'_>> = node
             .child_by_field_name("parameters")
-            .map(children)
-            .unwrap_or_default()
             .into_iter()
+            .flat_map(children)
             .filter(|component| component.kind() == "formal_parameter")
             .collect();
         let mut class = self.class(path, &members, interface);
@@ -358,9 +353,8 @@ impl<'s> Lowerer<'s> {
     /// with its package.
     fn annotated(&self, node: Node<'_>, names: &[&str]) -> bool {
         Self::modifiers(node)
-            .map(children)
-            .unwrap_or_default()
             .into_iter()
+            .flat_map(children)
             .filter(|annotation| matches!(annotation.kind(), "marker_annotation" | "annotation"))
             .filter_map(|annotation| annotation.child_by_field_name("name"))
             .any(|name| {
@@ -554,9 +548,7 @@ impl<'s> Lowerer<'s> {
         let mut variadic = false;
         if let Some(list) = node.child_by_field_name("parameters") {
             params.extend(self.parameters(list));
-            variadic = children(list)
-                .iter()
-                .any(|parameter| parameter.kind() == "spread_parameter");
+            variadic = children(list).any(|parameter| parameter.kind() == "spread_parameter");
         }
         // A compact constructor's parameters are its record's components.
         if node.kind() == "compact_constructor_declaration" {
@@ -593,7 +585,7 @@ impl<'s> Lowerer<'s> {
                 ),
                 // `Item... items` is an array of them.
                 "spread_parameter" => {
-                    let parts = children(parameter);
+                    let parts: Vec<Node<'_>> = children(parameter).collect();
                     let name = parts
                         .iter()
                         .find(|part| part.kind() == "variable_declarator")
@@ -634,7 +626,6 @@ impl<'s> Lowerer<'s> {
     /// The types a method's `throws` clause names.
     fn thrown(&mut self, node: Node<'_>) -> Vec<ir::Type> {
         children(node)
-            .into_iter()
             .filter(|child| child.kind() == "throws")
             .flat_map(children)
             .map(|ty| self.ty(ty))
@@ -650,7 +641,7 @@ impl<'s> Lowerer<'s> {
         for parameter in children(list) {
             for bound in children(parameter) {
                 if bound.kind() == "type_bound" {
-                    bounds.extend(children(bound).into_iter().map(|ty| self.ty(ty)));
+                    bounds.extend(children(bound).map(|ty| self.ty(ty)));
                 }
             }
         }
@@ -661,7 +652,7 @@ impl<'s> Lowerer<'s> {
     /// one: an `other` named `class` holding what its members run, each
     /// method as a closure. Its members are reached through its own `this`.
     pub fn anonymous(&mut self, body: Node<'_>) -> ir::Node {
-        let members = children(body);
+        let members: Vec<Node<'_>> = children(body).collect();
         let class = self.class(self.code.class_path(), &members, false);
         self.code.enter_class(class);
         let mut parts = Vec::new();

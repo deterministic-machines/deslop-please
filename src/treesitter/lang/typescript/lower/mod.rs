@@ -31,7 +31,7 @@ use tree_sitter::Node;
 
 use crate::ir::{self, DefKind, Kind};
 use crate::language::Language;
-use crate::treesitter::lang::DiscoveredFile;
+use crate::treesitter::lang::{DiscoveredFile, named_children};
 use crate::treesitter::line_count;
 use crate::treesitter::lowered::{Binding, Decl, Init, Lowered, Scope};
 
@@ -125,11 +125,8 @@ struct Lowerer<'s, 't> {
 }
 
 /// The named children of `node` that are code, comments left out.
-fn children(node: Node<'_>) -> Vec<Node<'_>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .filter(|child| !matches!(child.kind(), "comment" | "hash_bang_line"))
-        .collect()
+fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    named_children(node).filter(|child| !matches!(child.kind(), "comment" | "hash_bang_line"))
 }
 
 /// Every node under `node` of one of `kinds`, in the order they are written.
@@ -140,7 +137,7 @@ fn all_of<'t>(node: Node<'t>, kinds: &[&str]) -> Vec<Node<'t>> {
         if kinds.contains(&current.kind()) {
             found.push(current);
         }
-        let mut next = children(current);
+        let mut next: Vec<Node<'_>> = children(current).collect();
         next.reverse();
         stack.extend(next);
     }
@@ -209,8 +206,8 @@ impl<'s, 't> Lowerer<'s, 't> {
 
     fn file(&mut self, root: Node<'t>) {
         for node in all_of(root, &["namespace_import"]) {
-            if let Some(alias) = children(node).first() {
-                self.namespaces.insert(self.text(*alias).to_owned());
+            if let Some(alias) = children(node).next() {
+                self.namespaces.insert(self.text(alias).to_owned());
             }
         }
         self.declarations(root);
@@ -246,7 +243,6 @@ impl<'s, 't> Lowerer<'s, 't> {
 
     fn string_value(&self, node: Node<'_>) -> String {
         let value: String = children(node)
-            .into_iter()
             .filter(|child| child.kind() == "string_fragment")
             .map(|child| self.text(child))
             .collect();
@@ -511,7 +507,6 @@ impl<'s, 't> Lowerer<'s, 't> {
         match node.kind() {
             "identifier" => vec![self.text(node).to_owned()],
             "object_pattern" => children(node)
-                .into_iter()
                 .filter_map(|child| match child.kind() {
                     "shorthand_property_identifier_pattern" => Some(self.text(child).to_owned()),
                     "pair_pattern" => child
@@ -524,7 +519,6 @@ impl<'s, 't> Lowerer<'s, 't> {
                 })
                 .collect(),
             "array_pattern" => children(node)
-                .into_iter()
                 .filter(|child| child.kind() == "identifier")
                 .map(|child| self.text(child).to_owned())
                 .collect(),
@@ -540,7 +534,7 @@ impl<'s, 't> Lowerer<'s, 't> {
                 .is_some_and(|f| f.kind() == "identifier" && self.text(f) == "require")
             && value
                 .child_by_field_name("arguments")
-                .and_then(|arguments| children(arguments).first().copied())
+                .and_then(|arguments| children(arguments).next())
                 .is_some_and(|argument| argument.kind() == "string")
     }
 
@@ -575,11 +569,7 @@ impl<'s, 't> Lowerer<'s, 't> {
         let mut found = Vec::new();
         for child in children(node) {
             if child.kind() == "decorator" {
-                found.extend(
-                    children(child)
-                        .into_iter()
-                        .map(|d| self.expr(d, Role::Plain)),
-                );
+                found.extend(children(child).map(|d| self.expr(d, Role::Plain)));
             }
         }
         found
@@ -758,8 +748,8 @@ impl<'s, 't> Lowerer<'s, 't> {
             };
             let name = match pattern.kind() {
                 "rest_pattern" => children(pattern)
-                    .first()
-                    .map(|inner| self.text(*inner).to_owned())
+                    .next()
+                    .map(|inner| self.text(inner).to_owned())
                     .unwrap_or_default(),
                 _ => self.text(pattern).to_owned(),
             };
@@ -798,7 +788,7 @@ impl<'s, 't> Lowerer<'s, 't> {
             if current.id() != body.id() && scope::is_function(current.kind()) {
                 continue;
             }
-            let mut next = children(current);
+            let mut next: Vec<Node<'_>> = children(current).collect();
             next.reverse();
             stack.extend(next);
         }

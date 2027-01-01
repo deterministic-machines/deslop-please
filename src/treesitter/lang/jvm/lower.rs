@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use tree_sitter::Node;
 
 use crate::ir::{self, DefKind, Kind};
+use crate::treesitter::lang::named_children;
 use crate::treesitter::lowered::{Binding, Decl, Import, ImportKind, Init, Lowered, Scope, ask};
 
 /// Types whose values are not references to objects.
@@ -27,11 +28,8 @@ const PRIMITIVES: [&str; 23] = [
 ];
 
 /// The named children of `node`, comments left out.
-pub fn children(node: Node<'_>) -> Vec<Node<'_>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .filter(|child| !child.kind().contains("comment"))
-        .collect()
+pub fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    named_children(node).filter(|child| !child.kind().contains("comment"))
 }
 
 /// Whether `node` has an unnamed child written `token`.

@@ -32,8 +32,8 @@ impl Lowerer<'_> {
         match node.kind() {
             "type_annotation" => match node.child_by_field_name("type") {
                 Some(inner) => self.ty(inner),
-                None => match children(node).first() {
-                    Some(inner) => self.ty(*inner),
+                None => match children(node).next() {
+                    Some(inner) => self.ty(inner),
                     None => built("", Vec::new()),
                 },
             },
@@ -46,7 +46,7 @@ impl Lowerer<'_> {
             "optional_type" => {
                 let args = node
                     .child_by_field_name("wrapped")
-                    .or_else(|| children(node).into_iter().next())
+                    .or_else(|| children(node).next())
                     .map(|inner| vec![self.ty(inner)])
                     .unwrap_or_default();
                 built("?", args).formed(Form::Optional)
@@ -54,7 +54,7 @@ impl Lowerer<'_> {
             "array_type" => {
                 let args = node
                     .child_by_field_name("element")
-                    .or_else(|| children(node).into_iter().next())
+                    .or_else(|| children(node).next())
                     .map(|element| vec![self.ty(element)])
                     .unwrap_or_default();
                 built("[]", args).formed(Form::Array)
@@ -69,7 +69,6 @@ impl Lowerer<'_> {
             }
             "tuple_type" => {
                 let items: Vec<ir::Type> = children(node)
-                    .into_iter()
                     .filter_map(|child| match child.kind() {
                         "tuple_type_item" => child
                             .child_by_field_name("type")
@@ -98,23 +97,23 @@ impl Lowerer<'_> {
                 built("fn", args)
             }
             "opaque_type" => {
-                let args = children(node).into_iter().map(|c| self.ty(c)).collect();
+                let args = children(node).map(|c| self.ty(c)).collect();
                 built("some", args)
             }
             "existential_type" => {
-                let args = children(node).into_iter().map(|c| self.ty(c)).collect();
+                let args = children(node).map(|c| self.ty(c)).collect();
                 built("any", args)
             }
             "protocol_composition_type" => {
-                let args = children(node).into_iter().map(|c| self.ty(c)).collect();
+                let args = children(node).map(|c| self.ty(c)).collect();
                 built("&", args).formed(Form::Intersection)
             }
             "metatype" => {
-                let args = children(node).into_iter().map(|c| self.ty(c)).collect();
+                let args = children(node).map(|c| self.ty(c)).collect();
                 built("Type", args)
             }
             "bracket_qualified_type" => {
-                let mut parts = children(node);
+                let mut parts: Vec<Node<'_>> = children(node).collect();
                 if let Some(first) = parts.first().copied() {
                     let mut base = self.ty(first);
                     for rest in parts.drain(1..) {
@@ -127,8 +126,8 @@ impl Lowerer<'_> {
             }
             "inheritance_specifier" => match node.child_by_field_name("inherits_from") {
                 Some(inner) => self.ty(inner),
-                None => match children(node).first() {
-                    Some(inner) => self.ty(*inner),
+                None => match children(node).next() {
+                    Some(inner) => self.ty(inner),
                     None => built("", Vec::new()),
                 },
             },
@@ -173,7 +172,7 @@ impl Lowerer<'_> {
                 .child_by_field_name("constructed_type")
                 .map(|ty| self.ty(ty)),
             "call_expression" => {
-                let callee = children(value).into_iter().next()?;
+                let callee = children(value).next()?;
                 let name = match callee.kind() {
                     "simple_identifier" => self.text(callee).to_owned(),
                     "navigation_expression" => self.dotted_path(callee)?,

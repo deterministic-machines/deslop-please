@@ -211,13 +211,14 @@ runs first is deepest.
 | `symbol` | what `name` stands for, when the producer is sure |
 | `qualifier` | on a name used to qualify a member, `import` for an imported name or `namespace` for a namespace import |
 | `type` | the type written on a binding, write, declaration or assertion, the type arguments of a call, the return type of a closure, or the types a node carries |
+| `mutable` | on a `let`: it is declared so that the code after it may change it, as Rust's `mut` does |
 | `children` | its parts, in the order the kind gives |
 
 ### Kinds
 
 | Kind | Is | `name` | Children |
 |---|---|---|---|
-| `name` | a def named by its path | the path | the types written in the path: `Vec::<u32>::new` holds `u32` |
+| `name` | a def named by its path | the path | the types written in the path, and the literals among them: `Vec::<u32>::new` holds `u32`, and `lanes::<8>` holds `8` |
 | `local` | a local, a parameter or the receiver | its name | none |
 | `lit` | a literal, including a string with expressions to fill | its text or the string operator | the expressions or string parts, if any |
 | `field` | a member of a value: a field, or a method named to be called | the member | the value |

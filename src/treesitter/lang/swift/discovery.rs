@@ -398,8 +398,9 @@ fn inspect_manifest_call(
     let Some(callee) = manifest_callee_name(node, source) else {
         return false;
     };
+    let arguments = manifest_arguments(node);
     if callee == "Package" && parsed.package_name.is_none() {
-        parsed.package_name = find_string_arg(node, source, "name");
+        parsed.package_name = find_string_arg(&arguments, source, "name");
         return false;
     }
     if matches!(callee, "plugin" | "binaryTarget" | "systemLibrary") {
@@ -413,15 +414,15 @@ fn inspect_manifest_call(
     if is_dependency_target_call(node, source) {
         return true;
     }
-    let Some(name) = find_string_arg(node, source, "name") else {
+    let Some(name) = find_string_arg(&arguments, source, "name") else {
         return true;
     };
     if !seen_targets.insert(name.clone()) {
         return true;
     }
-    let path = find_string_arg(node, source, "path");
-    let excludes = find_string_array_arg(node, source, "exclude");
-    let sources = find_string_array_arg(node, source, "sources");
+    let path = find_string_arg(&arguments, source, "path");
+    let excludes = find_string_array_arg(&arguments, source, "exclude");
+    let sources = find_string_array_arg(&arguments, source, "sources");
     parsed.targets.push(RawTarget {
         name,
         path,
@@ -485,8 +486,8 @@ fn arg_label<'s>(arg: Node<'_>, source: &'s str) -> Option<&'s str> {
     source.get(name.byte_range())
 }
 
-fn find_string_arg(call: Node<'_>, source: &str, label: &str) -> Option<String> {
-    for arg in manifest_arguments(call) {
+fn find_string_arg(arguments: &[Node<'_>], source: &str, label: &str) -> Option<String> {
+    for &arg in arguments {
         if arg_label(arg, source) == Some(label)
             && let Some(value) = arg.child_by_field_name("value")
         {
@@ -496,9 +497,9 @@ fn find_string_arg(call: Node<'_>, source: &str, label: &str) -> Option<String> 
     None
 }
 
-fn find_string_array_arg(call: Node<'_>, source: &str, label: &str) -> Vec<String> {
+fn find_string_array_arg(arguments: &[Node<'_>], source: &str, label: &str) -> Vec<String> {
     let mut items = Vec::new();
-    for arg in manifest_arguments(call) {
+    for &arg in arguments {
         if arg_label(arg, source) == Some(label)
             && let Some(value) = arg.child_by_field_name("value")
             && value.kind() == "array_literal"

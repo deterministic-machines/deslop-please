@@ -109,6 +109,7 @@ deslop-please --from-ir workspace.ir.jsonl
     - `module-cycle` & `tangle`: what is the indented layer of abstraction? Which module should be at which layer?
     - `field-leak` & `shallow-module`: Why we have these fields/functions at all? What are the patterns of use? Can they be hidden behind a narrow interface? Don't fix each leak one at a time, fix them holistically.
     - `time-in-test`: what is the test waiting for? Wait for that itself, or pass the clock in and let the test set it.
+    - `repeated-work`: who works it out first, and how can its interface hand over the result? A check can give the parsed value, and a helper can take it.
     - Draw a diagram to help user understand the before and proposed after structure.
 ```
 
@@ -141,6 +142,28 @@ Deep modules hide the details from you and your agents, so you only need to care
 A test that sleeps or reads the clock is guessing at a timing the interface doesn't tell it.
 
 ![time-in-test: before, the test drains starts its work and sleeps 100 ms, hoping the work is done; after, it joins the thread the work runs on and waits exactly as long as the work takes](docs/time-in-test.svg)
+
+### repeated-work
+
+When a function has the same work done twice on the same input, some interface on the way threw the result away. Here `is_short` parses `text` to check it, and `summary` parses it again:
+
+```
+error[repeated-work]: `app::summary` has `app::words` done twice on `text`
+  --> src/lib.rs:15:1
+  = note: src/lib.rs:12:1: `is_short`, which calls `words` at src/lib.rs:9:1
+  = note: src/lib.rs:15:1: `words`
+    app::summary
+      ┣━▶ 12  is_short ━▶ words
+      ┗━▶ 15  words
+```
+
+Parse once, and let `is_short` take the words. An error means that:
+
+- one path through the function runs the work twice, directly or through one helper, and nothing in between changes the input;
+- one result would do for both: the first is only read, not changed or stored;
+- the work grows with its input and depends on nothing else, such as a file, a clock or a lock.
+
+It reads only Rust, where `mut` tells what may change.
 
 ## License
 

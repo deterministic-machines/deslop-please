@@ -71,8 +71,8 @@ usage: {TOOL} [crate_or_mod] [--allow <path>] [--update-allow <path>]
        [--json | --sarif] [--write-ir <path> | --from-ir <path>]
 
 Runs the lints (module-cycle, tangle, field-leak, shallow-module,
-wide-directory, long-file, time-in-test) on the Rust, TypeScript/JavaScript,
-Go, Python, Swift, Java, Kotlin and C++ workspace.
+wide-directory, long-file, time-in-test, repeated-work) on the Rust,
+TypeScript/JavaScript, Go, Python, Swift, Java, Kotlin and C++ workspace.
 
 options:
   <crate_or_mod>               check only one crate, package, or module
@@ -193,7 +193,7 @@ fn parse_arguments(arguments: &[String]) -> Result<Options, String> {
                         format!(
                             "'{name}' is not a lint: use 'module-cycle', 'tangle', \
                              'field-leak', 'shallow-module', 'wide-directory', \
-                             'long-file' or 'time-in-test'"
+                             'long-file', 'time-in-test' or 'repeated-work'"
                         )
                     })?;
                     if !options.ignored_lints.contains(&lint) {

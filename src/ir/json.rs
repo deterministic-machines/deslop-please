@@ -333,6 +333,7 @@ fn node_value(node: &Node) -> Value {
         };
         map.insert("qualifier".into(), json!(name));
     }
+    put_flag(&mut map, "mutable", node.mutable);
     put_list(&mut map, "children", node.children.iter().map(node_value));
     Value::Object(map)
 }
@@ -349,6 +350,7 @@ fn read_node(value: &Value) -> Result<Node, String> {
             Some("namespace") => Some(Qualifier::Namespace),
             _ => None,
         },
+        mutable: flag(value, "mutable"),
         children: list(value, "children", read_node)?,
     })
 }

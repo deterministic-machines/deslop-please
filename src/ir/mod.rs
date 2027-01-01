@@ -251,6 +251,8 @@ pub struct Node {
     /// casts or holds types, those types.
     pub ty: Option<Type>,
     pub qualifier: Option<Qualifier>,
+    /// For a `let`: it is declared so that the code after it may change it.
+    pub mutable: bool,
     pub children: Vec<Node>,
 }
 
@@ -263,6 +265,7 @@ impl Node {
             symbol: None,
             ty: None,
             qualifier: None,
+            mutable: false,
             children: Vec::new(),
         }
     }
@@ -302,7 +305,7 @@ impl Node {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// A def named by its path; its children are the type arguments written
-    /// on the path, each a `Name`.
+    /// on the path, each a `Name`, or a `Lit` for a constant.
     Name,
     /// A local, a parameter or the receiver.
     Local,

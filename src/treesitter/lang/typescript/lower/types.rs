@@ -52,8 +52,8 @@ impl Lowerer<'_, '_> {
         let line = self.line(node);
         let kind = node.kind();
         if ANNOTATIONS.contains(&kind) {
-            return match children(node).first() {
-                Some(&inner) => self.ty(inner),
+            return match children(node).next() {
+                Some(inner) => self.ty(inner),
                 None => ir::Type::new(self.text(node), line),
             };
         }
@@ -73,8 +73,8 @@ impl Lowerer<'_, '_> {
                 }
                 ty
             }
-            "parenthesized_type" => match children(node).first() {
-                Some(&inner) => self.ty(inner),
+            "parenthesized_type" => match children(node).next() {
+                Some(inner) => self.ty(inner),
                 None => ir::Type::new("()", line),
             },
             "array_type" => applied("[]", line, self.types(node))
@@ -99,7 +99,6 @@ impl Lowerer<'_, '_> {
             }
             "type_query" => {
                 let args = children(node)
-                    .into_iter()
                     .map(|query| {
                         let named = match query.kind() {
                             "instantiation_expression" => {
@@ -112,8 +111,8 @@ impl Lowerer<'_, '_> {
                     .collect();
                 let mut ty = applied("typeof", line, args);
                 ty.query = children(node)
-                    .first()
-                    .and_then(|query| self.type_query(*query))
+                    .next()
+                    .and_then(|query| self.type_query(query))
                     .map(Box::new);
                 ty
             }
@@ -165,7 +164,7 @@ impl Lowerer<'_, '_> {
             "identifier" => Some(ir::Node::named(ir::Kind::Name, line, self.text(node))),
             "this" => Some(ir::Node::named(ir::Kind::Local, line, self.text(node))),
             "member_expression" => {
-                let parts = children(node);
+                let parts: Vec<Node<'_>> = children(node).collect();
                 let [object, property] = parts.as_slice() else {
                     return None;
                 };
@@ -182,7 +181,6 @@ impl Lowerer<'_, '_> {
     /// The types written as the named children of `node`.
     pub(super) fn types(&self, node: Node<'_>) -> Vec<ir::Type> {
         children(node)
-            .into_iter()
             .filter(|child| is_type(child.kind()))
             .map(|child| self.ty(child))
             .collect()
@@ -208,7 +206,6 @@ impl Lowerer<'_, '_> {
             .child_by_field_name("parameters")
             .map(|parameters| {
                 children(parameters)
-                    .into_iter()
                     .filter_map(|parameter| parameter.child_by_field_name("type"))
                     .map(|ty| self.ty(ty))
                     .collect()

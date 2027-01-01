@@ -11,6 +11,8 @@ pub mod typescript;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use tree_sitter::Node;
+
 use crate::Error;
 use crate::configuration::Configuration;
 pub use crate::language::Language;
@@ -247,6 +249,18 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         }
     }
     pattern[at..].iter().all(|ch| *ch == '*')
+}
+
+/// The named children of `node`, each found when it is asked for.
+fn named_children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    let mut cursor = node.walk();
+    let mut more = cursor.goto_first_child();
+    std::iter::from_fn(move || {
+        let child = more.then(|| cursor.node())?;
+        more = cursor.goto_next_sibling();
+        Some(child)
+    })
+    .filter(Node::is_named)
 }
 
 #[cfg(test)]
