@@ -4,6 +4,7 @@
 //! wait of zero, which only yields, and a benchmark's, which times what it
 //! runs as its work.
 
+use super::access::assignment;
 use super::code::{Code, Place};
 use super::lang::{self, is_callee};
 use super::{ClockUse, FileId, ItemId, Language, Program};
@@ -304,6 +305,17 @@ fn calls<'w>(code: &Code<'w>, place: &Place<'w>) -> Vec<Found<'w>> {
             else {
                 return;
             };
+            // Monkey-patching a clock (`Date.now = stub`, `time.time = stub`)
+            // writes to the slot and does not read the real clock.
+            if assignment(node, above).is_some() {
+                return;
+            }
+            // Every JS/TS real-clock entry (`Date.now`, `performance.now`,
+            // `setTimeout`, ...) is a function; saving or inspecting it without
+            // calling it (`const orig = Date.now`) does not invoke the clock.
+            if language == Language::TypeScript && clock == Real && !is_callee(node, above) {
+                return;
+            }
             let call_args = is_callee(node, above)
                 .then(|| above.last().and_then(|call| call.children.get(1..)))
                 .flatten();
